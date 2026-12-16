@@ -11,4 +11,7 @@ export type PictogramName =
     | "rss"
     | "linkedin"
     | "github"
+    | "link"
+    | "x"
+    | "bluesky"
     | "here";
