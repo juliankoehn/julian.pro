@@ -1,6 +1,6 @@
 ---
 title: Datenschutz
-description: Hier findest du alle rechtlichen Informationen zu dieser Website.
+description: Wie auf julian.pro personenbezogene Daten verarbeitet werden.
 ---
 
 Diese Datenschutzerklärung gilt für die Nutzung der Webseite unter der Domain julian.pro (nachfolgend "Webseite").
@@ -9,8 +9,15 @@ Diese Datenschutzerklärung gilt für die Nutzung der Webseite unter der Domain 
 
 Verantwortlich im Sinne der Datenschutzgesetze ist:
 
-Julian Köhn,
-Unterjörn 19a, 24536 Neumünster
+Julian Köhn  
+Unterjörn 19a, 24536 Neumünster  
+E-Mail: me[at]julian.pro
+
+## Datenschutzbeauftragter
+
+Kopexa GmbH  
+Schauenburgerstraße 116, 24118 Kiel  
+[kopexa.com](https://kopexa.com)
 
 ## Erfassung und Verarbeitung personenbezogener Daten
 
@@ -18,7 +25,7 @@ Die Nutzung unserer Webseite ist in der Regel ohne Angabe personenbezogener Date
 
 Wir weisen darauf hin, dass die Datenübertragung im Internet (z.B. bei der Kommunikation per E-Mail) Sicherheitslücken aufweisen kann. Ein lückenloser Schutz der Daten vor dem Zugriff durch Dritte ist nicht möglich.
 
-# Hosting und Logfiles
+## Hosting und Logfiles
 
 Unser Hoster erhebt in sog. Logfiles folgende Daten, die dein Browser übermittelt:
 
@@ -56,13 +63,13 @@ Die Verarbeitung der unter diesem Abschnitt angegebenen Daten ist weder gesetzli
 GitHub hat Compliance-Maßnahmen für internationale Datenübermittlungen umgesetzt. Diese gelten für alle weltweiten Aktivitäten, bei denen GitHub personenbezogene Daten von natürlichen Personen in der EU verarbeitet. Diese Maßnahmen basieren auf den EU-Standardvertragsklauseln (SCCs). Weitere Informationen findest du unter: [GitHub Data Protection Addendum](https://docs.github.com/en/free-pro-team@latest/github/site-policy/github-data-protection-addendum#attachment-1–the-standard-contractual-clauses-processors)
 
 
-## Kontaktformular und web3forms
+## Kontakt per E-Mail
 
-Wir verwenden auf unserer Webseite ein Kontaktformular, das von [web3forms](https://web3forms.com/privacy) bereitgestellt wird. Das Kontaktformular ermöglicht es unseren Besuchern, uns direkt über die Webseite zu kontaktieren. Die von Nutzern über das Kontaktformular eingegebenen Daten werden an uns per E-Mail weitergeleitet, aber nicht auf unserem Server gespeichert.
+Wenn du mir eine E-Mail schreibst, verarbeite ich deine Angaben, um deine Anfrage zu beantworten (Art. 6 Abs. 1 S. 1 lit. b bzw. lit. f DSGVO). Die Daten lösche ich, sobald sie dafür nicht mehr nötig sind und keine gesetzlichen Aufbewahrungspflichten bestehen.
 
 ## Deine Rechte
 
-Du hast jederzeit das Recht auf Auskunft über die gespeicherten personenbezogenen Daten, deren Herkunft und Empfänger sowie den Zweck der Datenverarbeitung. Du hast zudem ein Recht auf Berichtigung, Sperrung oder Löschung dieser Daten. Hierzu sowie zu weiteren Fragen zum Thema Datenschutz kannst du dich jederzeit unter me[at]julian.pro an uns wenden.
+Du hast jederzeit das Recht auf Auskunft über die gespeicherten personenbezogenen Daten, deren Herkunft und Empfänger sowie den Zweck der Datenverarbeitung. Du hast zudem ein Recht auf Berichtigung, Sperrung oder Löschung dieser Daten. Hierzu sowie zu weiteren Fragen zum Thema Datenschutz kannst du dich jederzeit unter me[at]julian.pro oder an den Datenschutzbeauftragten wenden. Außerdem hast du das Recht, dich bei einer Datenschutz-Aufsichtsbehörde zu beschweren, zum Beispiel beim Unabhängigen Landeszentrum für Datenschutz Schleswig-Holstein.
 
 ## Cookies
 
@@ -72,4 +79,4 @@ Unsere Webseite verwendet keine Cookies.
 
 Diese Datenschutzerklärung kann angepasst werden, um Änderungen unserer Webseite oder gesetzliche Anforderungen zu berücksichtigen. Die aktuelle Datenschutzerklärung findest du stets auf unserer Webseite.
 
-(Datum der letzten Aktualisierung: 04.11.2023)
+(Datum der letzten Aktualisierung: 16.12.2026)

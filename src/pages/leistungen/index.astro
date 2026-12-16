@@ -1,101 +1,239 @@
 ---
+/**
+ * Leistungen: was Julian für andere Unternehmen übernimmt.
+ * Jede Leistung verweist auf Projekte, die sie belegen – keine Behauptung ohne Beleg.
+ */
 import Layout from "@/layouts/layout.astro";
 import PageSign from "@/components/page-sign.astro";
 import Pictogram from "@/components/pictogram.astro";
+import { person } from "@/config";
 import { getSinglePage } from "@/lib/content-parser.astro";
-import { type CollectionEntry, getEntry } from "astro:content";
 
-const allToolings = await getSinglePage("tooling");
-const services = await getSinglePage("services");
+const cases = await getSinglePage("cases");
+const caseBySlug = new Map(cases.map((c) => [c.slug, c]));
 
-const categories = new Map<string, CollectionEntry<"categories">>();
-for (const tooling of allToolings) {
-    const id = tooling.data.category?.id;
-    if (id && !categories.has(id)) {
-        const c = await getEntry("categories", id);
-        if (c) categories.set(id, c);
-    }
-}
+type Service = {
+    id: string;
+    title: string;
+    text: string;
+    points: string[];
+    evidence: string[];
+};
+
+const services: Service[] = [
+    {
+        id: "cto",
+        title: "Technische Führung auf Zeit",
+        text: "Ich übernehme die technische Verantwortung, wo sie gerade fehlt oder neu aufgestellt werden muss – als CTO auf Zeit oder als Sparringspartner der Geschäftsführung.",
+        points: [
+            "Technische Gesamtausrichtung und Roadmap",
+            "Teams aufbauen, führen und übergeben",
+            "Entscheidungen zwischen Geschäftsführung und Entwicklung übersetzen",
+        ],
+        evidence: ["kopexa-compliance-plattform", "velcure-arbeitsschutz", "classy-vaper-ecommerce"],
+    },
+    {
+        id: "architektur",
+        title: "Architektur und Cloud-Plattformen",
+        text: "Ich entwerfe Systeme, die unter Last und über Jahre tragen – und prüfe bestehende Architekturen, bevor sie teuer werden.",
+        points: [
+            "Cloud-native Architekturen mit Kubernetes und Go",
+            "Souveräne Cloud und Betrieb in Deutschland",
+            "Architektur-Reviews und Modernisierung",
+        ],
+        evidence: ["ionos-sovereign-cloud-itz-bund", "open-source-kubernetes-anthos", "kit-group-event-plattform"],
+    },
+    {
+        id: "compliance",
+        title: "Compliance als Engineering",
+        text: "Sicherheit und Compliance gehören in die Systeme, nicht in Ordner. Ich verbinde ISO 27001, NIS2 und Co. mit dem, was technisch tatsächlich läuft.",
+        points: [
+            "Nachweise aus dem Systemzustand statt aus Tabellen",
+            "Policy-as-Code für Kubernetes und Cloud",
+            "Informationssicherheit in regulierten Umfeldern",
+        ],
+        evidence: ["kopexa-compliance-plattform", "dataport-beratung"],
+    },
+    {
+        id: "produkt",
+        title: "Produkte von Grund auf",
+        text: "Von der ersten Skizze bis zum Betrieb: Ich konzipiere Produkte und baue sie selbst mit – im Code, nicht nur auf Folien.",
+        points: [
+            "Produktkonzept, Datenmodell und API-Design",
+            "Umsetzung in Go, TypeScript und React",
+            "Vom Prototyp in den stabilen Betrieb",
+        ],
+        evidence: ["velcure-arbeitsschutz", "knk-content-management-solutions", "mode-centrum-hamburg-digital-signage"],
+    },
+];
 ---
 
 <Layout
     title="Leistungen"
-    description="Profitiere von unserem umfassenden Leistungsspektrum - von der Beratung über Design bis hin zur Entwicklung und Optimierung deiner Digitalprojekte."
+    description="Was Julian Köhn übernimmt: technische Führung auf Zeit, Architektur und Cloud-Plattformen, Compliance als Engineering und Produkte von Grund auf."
 >
     <PageSign
         title="Leistungen"
-        lead="Web-Entwicklung, App-Entwicklung, Individualsoftware, SEO-Optimierung und Prozesssoftware – maßgeschneiderte Lösungen für deine IT-Anforderungen."
+        icon="work"
+        lead="Neben Kopexa und Velcure übernehme ich ausgewählte Mandate. Hier steht, wobei ich helfe – und wo ich es schon getan habe."
     />
 
-    <section class="wrap py-14 sm:py-20" aria-labelledby="was">
-        <h2 id="was" class="mb-6 text-[clamp(2rem,4vw,3rem)] font-extrabold tracking-[-0.03em]">Was wir machen</h2>
-        <ul class="board" role="list">
+    <nav class="wrap mt-10" aria-label="Leistungen auf dieser Seite">
+        <ul class="flex flex-wrap gap-2" role="list">
             {
-                services.map((service) => (
+                services.map((s) => (
                     <li>
-                        <a href={`/leistungen/${service.slug}`} class="board-row service-row">
-                            <span class="text-[clamp(1.25rem,2.2vw,1.5rem)] font-extrabold leading-tight tracking-[-0.015em]">
-                                {service.data.name}
-                            </span>
-                            <span class="board-meta leading-snug">{service.data.shortDescription}</span>
-                            <span class="hidden sm:block">
-                                <Pictogram name="arrow" size={28} class="arrow-go" />
-                            </span>
+                        <a href={`#${s.id}`} class="target">
+                            <Pictogram name="arrow-down" size={18} />
+                            <span>{s.title}</span>
                         </a>
                     </li>
                 ))
             }
         </ul>
-    </section>
+    </nav>
 
-    <section class="wrap pb-20 sm:pb-28" aria-labelledby="womit">
-        <h2 id="womit" class="mb-8 text-[clamp(2rem,4vw,3rem)] font-extrabold tracking-[-0.03em]">
-            Womit wir gerne arbeiten
-        </h2>
-        <dl class="border-t-[3px] border-ink">
+    <div class="wrap py-14 sm:py-20">
+        <ol class="services" role="list">
             {
-                Array.from(categories.values()).map((category) => (
-                    <div class="grid gap-3 border-b-2 border-ink py-6 lg:grid-cols-[16rem_1fr] lg:gap-8">
-                        <dt class="text-xl font-extrabold">{category.data.name}</dt>
-                        <dd>
-                            <p class="text-slate max-w-[62ch]">{category.data.description}</p>
-                            <ul class="mt-4 flex flex-wrap gap-2" role="list">
-                                {allToolings
-                                    .filter((t) => t.data.category?.id === category.id)
-                                    .map((tool) => (
-                                        <li>
-                                            <a href={`/tooling/${tool.slug}`} class="target tool-chip">
-                                                {tool.data.name}
+                services.map((s, i) => (
+                    <li class="service" id={s.id}>
+                        <span class="service-no tnum" aria-hidden="true">
+                            {String(i + 1).padStart(2, "0")}
+                        </span>
+                        <div class="service-main">
+                            <h2 class="text-[clamp(1.75rem,3.6vw,2.75rem)] font-extrabold leading-[1.05] tracking-[-0.03em]">
+                                {s.title}
+                            </h2>
+                            <p class="mt-4 max-w-[52ch] text-[1.1875rem] leading-[1.55]">{s.text}</p>
+                            <ul class="service-points mt-6" role="list">
+                                {s.points.map((p) => (
+                                    <li>{p}</li>
+                                ))}
+                            </ul>
+                        </div>
+                        <div class="service-evidence">
+                            <h3 class="text-[0.9375rem] font-extrabold">Belegt in</h3>
+                            <ul class="mt-3 border-t-2 border-ink" role="list">
+                                {s.evidence
+                                    .map((slug) => caseBySlug.get(slug))
+                                    .filter((c) => c !== undefined)
+                                    .map((c) => (
+                                        <li class="border-b-2 border-ink">
+                                            <a href={`/cases/${c!.slug}`} class="evidence-link">
+                                                <span>
+                                                    <span class="block font-bold leading-snug">{c!.data.kunde}</span>
+                                                    <span class="board-meta block text-[0.9375rem]">{c!.data.laufzeit}</span>
+                                                </span>
+                                                <Pictogram name="arrow" size={22} class="arrow-go shrink-0" />
                                             </a>
                                         </li>
                                     ))}
                             </ul>
-                        </dd>
-                    </div>
+                        </div>
+                    </li>
                 ))
             }
-        </dl>
+        </ol>
+    </div>
+
+    <section class="border-t-[3px] border-ink bg-wash" aria-labelledby="anfrage">
+        <div class="wrap grid gap-8 py-16 sm:py-20 lg:grid-cols-[1fr_auto] lg:items-end">
+            <div>
+                <h2 id="anfrage" class="text-[clamp(2rem,4.5vw,3.25rem)] font-extrabold leading-[1.02] tracking-[-0.03em]">
+                    Passt das zum Vorhaben?
+                </h2>
+                <p class="mt-4 max-w-[52ch] text-[1.1875rem] leading-[1.55]">
+                    Eine kurze E-Mail, worum es geht, genügt. Ich antworte persönlich – auch wenn ich nicht der
+                    Richtige bin.
+                </p>
+            </div>
+            <a href={`mailto:${person.email}`} class="target target-lg">
+                <Pictogram name="mail" size={22} />
+                <span>{person.email}</span>
+            </a>
+        </div>
     </section>
 </Layout>
 
 <style>
-    .service-row {
-        grid-template-columns: minmax(0, 1fr);
-        row-gap: 0.35rem;
-        padding-block: 1.1rem;
+    .services {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        border-top: 3px solid var(--ink);
     }
 
-    @media (min-width: 768px) {
-        .service-row {
-            grid-template-columns: 18rem minmax(0, 1fr) 2.25rem;
-            column-gap: 1.5rem;
-            padding: 1.25rem 1rem;
+    .service {
+        display: grid;
+        gap: 1.5rem;
+        padding: 2.5rem 0;
+        border-bottom: 3px solid var(--ink);
+        scroll-margin-top: 1.5rem;
+    }
+
+    .service-no {
+        font-weight: 800;
+        font-size: 1.25rem;
+        color: var(--slate);
+    }
+
+    .service-points {
+        list-style: none;
+        padding: 0;
+        display: grid;
+        gap: 0.6rem;
+    }
+
+    .service-points li {
+        position: relative;
+        padding-left: 1.4rem;
+    }
+
+    .service-points li::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        top: 0.7em;
+        width: 0.8rem;
+        height: 4px;
+        background: var(--ink);
+    }
+
+    .evidence-link {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1rem;
+        padding: 0.8rem 0.5rem;
+        min-height: 3rem;
+        transition: background-color 160ms var(--ease-out);
+    }
+
+    .evidence-link:hover,
+    .evidence-link:focus-visible {
+        background: var(--signal);
+    }
+
+    .evidence-link:hover .board-meta {
+        color: var(--ink);
+    }
+
+    .target-lg {
+        min-height: 3.25rem;
+        padding: 0.6rem 1.1rem;
+        font-size: 1.125rem;
+    }
+
+    @media (min-width: 1024px) {
+        .service {
+            grid-template-columns: 4rem minmax(0, 1fr) 20rem;
+            gap: 2.5rem;
+            padding: 3.5rem 0;
         }
-    }
 
-    .tool-chip {
-        min-height: 2.5rem;
-        padding: 0.35rem 0.7rem;
-        font-size: 0.9375rem;
+        .service-no {
+            padding-top: 0.6rem;
+        }
     }
 </style>

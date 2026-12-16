@@ -33,10 +33,6 @@ Für Bestmed360 habe ich ein SaaS-basiertes Survey-System entwickelt, das Untern
 
 Das System ermöglicht es, gezielte Umfragen und Assessments zur Arbeitssituation und Zufriedenheit der Mitarbeiter durchzuführen. Die Ergebnisse werden ausgewertet und fließen in Handlungsempfehlungen für einen gesünderen und motivierenden Arbeitsplatz ein.
 
-Ich habe das System als Cloud-native Lösung mit React, Go, Kubernetes und PostgreSQL umgesetzt. Durch einen Microservice-Ansatz und die Containerisierung ist es hochskalierbar und ausfallsicher.
+Ich habe das System als Cloud-native Lösung mit React, Go, Kubernetes und PostgreSQL umgesetzt. Microservices und Container machen es skalierbar und ausfallsicher.
 
-Als leitender Entwickler war ich verantwortlich für die Planung und Umsetzung des gesamten Tech-Stacks sowie die agile Projektführung des Entwicklungsteams. Enge Abstimmung mit Bestmed360 und Pilotkunden wie der VBG sicherten den Projekterfolg.
-
-Das System punktet mit benutzerfreundlichen Erhebungs- und Auswertungsmöglichkeiten und liefert wertvolle Insights für einen psychologisch gesunden Arbeitsplatz.
-
-Gerne bringe ich meine Expertise im Bereich cloudbasierter Survey-Lösungen in Ihr Projekt ein. Ich freue mich auf Ihr Feedback!
+Als leitender Entwickler war ich verantwortlich für die Planung und Umsetzung des gesamten Tech-Stacks sowie die agile Projektführung des Entwicklungsteams. Abgestimmt habe ich mich eng mit Bestmed360 und Pilotkunden wie der VBG.

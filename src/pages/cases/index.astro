@@ -7,7 +7,7 @@ import { getSinglePage } from "@/lib/content-parser.astro";
 const cases = await getSinglePage("cases");
 // Laufende Projekte zuerst, dann nach Startjahr absteigend
 const startYear = (laufzeit: string) => Number(laufzeit.match(/\d{4}/)?.[0] ?? 0);
-const isOngoing = (laufzeit: string) => /laufend|heute/i.test(laufzeit);
+const isOngoing = (laufzeit: string) => /laufend|heute|seit/i.test(laufzeit);
 cases.sort(
     (a, b) =>
         Number(isOngoing(b.data.laufzeit)) - Number(isOngoing(a.data.laufzeit)) ||
@@ -43,7 +43,7 @@ cases.sort(
                                 </h2>
                                 <span class="board-meta mt-1.5 block max-w-[64ch] leading-snug">{c.data.description}</span>
                                 <span class="board-meta mt-2 block text-[0.9375rem]">
-                                    {[c.data.branche, ...c.data.tags].filter((t) => t && t.trim() !== "-").slice(0, 5).join(" · ")}
+                                    {[...new Set([c.data.branche, ...c.data.tags])].filter((t) => t && t.trim() !== "-").slice(0, 5).join(" · ")}
                                 </span>
                             </span>
                             <span class="case-arrow hidden sm:block">

@@ -70,7 +70,7 @@ const { Content } = await entry.render();
                             <ul class="flex flex-wrap gap-2" role="list">
                                 {tools.map((tool) => (
                                     <li>
-                                        <a href={`/tooling/${tool.slug}`} class="target tool-chip">
+                                        <a href={`/tooling#${tool.slug}`} class="target tool-chip">
                                             {tool.data.name}
                                         </a>
                                     </li>
