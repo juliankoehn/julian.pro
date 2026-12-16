@@ -245,6 +245,24 @@ For **OpenStack** the adapter is short. Nova accepts base64-encoded `user_data` 
 
 For **VMware** the adapter writes `guestinfo.metadata`, `guestinfo.userdata` and `guestinfo.vendordata` with the encoding `gzip+base64` into the VM's `extraConfig` before it starts. A `redact` list in the metadata makes cloud-init overwrite the values with `---` after reading them; according to the documentation, guestinfo keys cannot be removed entirely.
 
+### Two configurations: platform and customer
+
+Two configurations meet in every machine. The **user data** belongs to the customer: packages, users, their deployment. But the platform also has to set up the machine itself, before or while the customer gets going: trust in the SSH CA, the guest agent, the region's NTP and package mirrors, perhaps later an agent for metrics. Mixing both into one file fails for the reasons above: the platform would have to understand and merge foreign cloud-config, shell scripts and MIME multipart.
+
+cloud-init has a channel of its own for the second half, **`vendor-data`**. NoCloud reads it as a separate file from the seed, OpenStack as `vendor_data.json`, VMware as `guestinfo.vendordata`. The adapter fills it from `BootConfig.VendorData`, independently of the user data.
+
+The catch is in cloud-init's documentation: vendor data is a **suggestion**, not a requirement. If the user data sets the same module, the customer wins. And with `vendor_data: {enabled: false}` in their cloud-config, the customer switches vendor data off entirely. That is intended: it is their machine. For the platform it means that nothing it has to rely on may live in the vendor data alone.
+
+So the controller splits the platform configuration into three tiers:
+
+1. **In the image**, built by the pipeline from part 8: guest agent, the file for `TrustedUserCAKeys` as a fallback, baseline hardening. What is in the image works even if the customer switches vendor data off.
+2. **In `meta-data` and `network-config`**: SSH keys, hostname, address and gateway. The user data cannot switch these files off, only override them later.
+3. **In the vendor data**: everything that is a sensible default but that the platform does not depend on, such as mirrors, time zone or the current CA list.
+
+Many providers go one step further and put an init step or agent of their own into the image, which runs independently of cloud-init and maintains the platform configuration after the first boot as well. That also removes a limit of cloud-init: vendor data only acts on first boot, while an agent can roll out a new CA later. But it is a piece of software in every customer VM that has to be maintained, signed and updated, and it only works in the platform's images. For the PoC the three tiers are enough; the agent is the way forward once they are not.
+
+Customers' own images (part 8) have neither tier 1 nor an agent. For them the platform only guarantees what is in `meta-data` and `network-config` – that belongs in the service description.
+
 ### Rules for user data
 
 User data is **not** a place for secrets. It sits in plain text in etcd, in the seed in Ceph (or in vCenter, in Nova's database) and inside the machine – on OpenStack with a metadata service, for any process that speaks HTTP. With Proxmox's built-in support, `GET /nodes/{node}/qemu/{vmid}/cloudinit/dump` would even return the generated configuration with just `VM.Audit`, so to the exporter from part 7 as well; Proxmox masks only passwords.
