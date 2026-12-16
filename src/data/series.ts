@@ -33,8 +33,8 @@ export const series: Series[] = [
             {
                 part: 2,
                 title: {
-                    de: "Der Hypervisor-Driver: Proxmox, KVM und andere hinter einem Interface",
-                    en: "The hypervisor driver: Proxmox, KVM and friends behind one interface",
+                    de: "Der Hypervisor-Driver: Proxmox als Adapter, Credentials mit OpenBao",
+                    en: "The hypervisor driver: Proxmox as an adapter, credentials with OpenBao",
                 },
             },
             {
@@ -47,15 +47,29 @@ export const series: Series[] = [
             {
                 part: 4,
                 title: {
-                    de: "Die Public API: Tenants, Permissions und Metering",
-                    en: "The public API: tenants, permissions and metering",
+                    de: "Zero Trust für die Infrastruktur: Workload-Identität, mTLS und Policies",
+                    en: "Zero trust for the infrastructure: workload identity, mTLS and policies",
                 },
             },
             {
                 part: 5,
                 title: {
-                    de: "Day 2 Operations: Drift, Upgrades und Scaling",
-                    en: "Day 2 operations: drift, upgrades and scaling",
+                    de: "Die Public API: Tenants, Permissions und Metering",
+                    en: "The public API: tenants, permissions and metering",
+                },
+            },
+            {
+                part: 6,
+                title: {
+                    de: "Observability: Logging, Metriken, Tracing und Alerts",
+                    en: "Observability: logging, metrics, tracing and alerts",
+                },
+            },
+            {
+                part: 7,
+                title: {
+                    de: "Day 2 Operations: Upgrades, Scaling und Ausfälle",
+                    en: "Day 2 operations: upgrades, scaling and failures",
                 },
             },
         ],

@@ -52,8 +52,8 @@ const { title, description, index = true, seo } = Astro.props;
         description: description ?? metaData.description,
       }}
       {...seo}
-      title={title ?? metaData.title}
-      titleDefault="Julian Köhn"
+      title={title}
+      titleDefault="Julian Köhn – Geschäftsführer & CTO"
       titleTemplate="%s – Julian Köhn"
       description={description ?? metaData.description}
       noindex={!index}

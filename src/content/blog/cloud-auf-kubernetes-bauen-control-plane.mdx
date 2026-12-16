@@ -233,7 +233,7 @@ type Driver interface {
 }
 ```
 
-Der **stabile Key** ist der unscheinbarste und wichtigste Teil. Angenommen, der Controller legt die Maschine an und stürzt ab, bevor er die `providerID` in den Status schreiben kann. Ohne Key würde er beim nächsten Durchlauf eine zweite Maschine anlegen. Mit Key – wir nehmen die `UID` der Custom Resource, die Kubernetes für jedes Objekt einmalig vergibt – findet er die bereits angelegte Maschine wieder. Proxmox kann diesen Key zum Beispiel als Tag an der VM speichern. So wird jeder Schritt **idempotent**: Er darf beliebig oft laufen, das Ergebnis bleibt dasselbe.
+Der **stabile Key** ist der unscheinbarste und wichtigste Teil. Angenommen, der Controller legt die Maschine an und stürzt ab, bevor er die `providerID` in den Status schreiben kann. Ohne Key würde er beim nächsten Durchlauf eine zweite Maschine anlegen. Mit Key – wir nehmen die `UID` der Custom Resource, die Kubernetes für jedes Objekt einmalig vergibt – findet er die bereits angelegte Maschine wieder. Wo der Hypervisor diesen Key speichert, klärt [Teil 2](/blog/cloud-auf-kubernetes-bauen-hypervisor-driver) – es ist kniffliger, als es aussieht. So wird jeder Schritt **idempotent**: Er darf beliebig oft laufen, das Ergebnis bleibt dasselbe.
 
 ### Der Reconcile-Loop
 
@@ -383,7 +383,9 @@ Dass das Public Interface und die Custom Resource zwei verschiedene Schemata sin
 
 Dieser Teil hat die Control Plane aufgebaut. Die nächsten Teile füllen sie:
 
-- **Teil 2** baut den Proxmox-Driver: API-Tokens, asynchrone Tasks, Tags als stabile Keys – und wie dasselbe Interface OpenStack oder libvirt aufnimmt.
-- **Teil 3** ergänzt Netzwerke und Virtual Private Clouds als eigene Ressourcen mit Abhängigkeiten zwischen ihnen.
-- **Teil 4** widmet sich der Public API: Tenants, Permissions, Quotas und Metering.
-- **Teil 5** geht in den Betrieb (Day 2): Drift, Upgrades, Sharding und was passiert, wenn ein Hypervisor ausfällt.
+- **[Teil 2](/blog/cloud-auf-kubernetes-bauen-hypervisor-driver)** baut den Proxmox-Adapter nach dem Muster Ports & Adapters: asynchrone Tasks, stabile Keys – und API-Tokens, die in OpenBao liegen und ohne Ausfall rotieren.
+- **Teil 3** ergänzt Netzwerke und Virtual Private Clouds als eigene Ressourcen – mit Abhängigkeiten, `ownerReferences` und Proxmox SDN.
+- **Teil 4** bringt Zero Trust in die Infrastruktur: Jede Komponente hat eine eigene Workload-Identität, spricht nur per mTLS und nur mit dem, was eine Policy erlaubt – auch innerhalb des Clusters und bis zum Hypervisor.
+- **Teil 5** widmet sich der Public API: Tenants, Permissions, Quotas und Metering.
+- **Teil 6** macht die Plattform beobachtbar: strukturierte Logs, Metriken des Controllers, Tracing vom API-Request bis zum Proxmox-Task und Alerts, die auf Symptome statt auf Ursachen zielen.
+- **Teil 7** geht in den Betrieb (Day 2): Upgrades, geplante Neustarts, Sharding und was passiert, wenn ein Hypervisor ausfällt.

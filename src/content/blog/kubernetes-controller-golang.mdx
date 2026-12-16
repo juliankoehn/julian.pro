@@ -233,7 +233,7 @@ type Driver interface {
 }
 ```
 
-The **stable key** is the least conspicuous and most important part. Suppose the controller creates the machine and crashes before it can write the `providerID` into the status. Without a key, the next pass would create a second machine. With a key – we use the custom resource's `UID`, which Kubernetes assigns uniquely to every object – it finds the machine it already created. Proxmox can store this key as a tag on the VM, for example. That makes every step **idempotent**: it may run any number of times and the result stays the same.
+The **stable key** is the least conspicuous and most important part. Suppose the controller creates the machine and crashes before it can write the `providerID` into the status. Without a key, the next pass would create a second machine. With a key – we use the custom resource's `UID`, which Kubernetes assigns uniquely to every object – it finds the machine it already created. Where the hypervisor stores this key is settled in [part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver) – it is trickier than it looks. That makes every step **idempotent**: it may run any number of times and the result stays the same.
 
 ### The reconcile loop
 
@@ -383,7 +383,9 @@ That the public interface and the custom resource are two different schemas is i
 
 This part built the control plane. The next parts fill it in:
 
-- **Part 2** builds the Proxmox driver: API tokens, asynchronous tasks, tags as stable keys – and how the same interface takes on OpenStack or libvirt.
-- **Part 3** adds networks and virtual private clouds as resources of their own, with dependencies between them.
-- **Part 4** is about the public API: tenants, permissions, quotas and metering.
-- **Part 5** goes into operations: drift, upgrades, sharding and what happens when a hypervisor fails.
+- **[Part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver)** builds the Proxmox adapter following ports & adapters: asynchronous tasks, stable keys – and API tokens that live in OpenBao and rotate without downtime.
+- **Part 3** adds networks and virtual private clouds as resources of their own – with dependencies, `ownerReferences` and Proxmox SDN.
+- **Part 4** brings zero trust to the infrastructure: every component has its own workload identity, talks only over mTLS and only to what a policy allows – inside the cluster too, all the way to the hypervisor.
+- **Part 5** is about the public API: tenants, permissions, quotas and metering.
+- **Part 6** makes the platform observable: structured logs, controller metrics, tracing from the API request down to the Proxmox task, and alerts that target symptoms rather than causes.
+- **Part 7** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.

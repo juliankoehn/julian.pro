@@ -1,0 +1,564 @@
+---
+language: en
+translationKey: cloud-on-kubernetes-2
+series:
+  id: cloud-on-kubernetes
+  part: 2
+title: "Building a cloud on Kubernetes, part 2: The hypervisor driver"
+description: "Ports & adapters in the IaaS controller: a Proxmox adapter with asynchronous tasks and stable keys – and API tokens that live in OpenBao, carry minimal rights and rotate without downtime."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - security
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes logo"
+date: 2026-12-16
+---
+
+import DriverArchitecture from "../../components/diagrams/driver-architecture.astro";
+
+In [part 1](/blog/kubernetes-controller-golang) we built the control plane: a public API, custom resources and an IaaS controller that reconciles desired state with actual state. The controller talked to a driver interface – what sits behind it was left open.
+
+In this part we fill in the interface. We build an adapter for Proxmox VE 9.3 and learn along the way why the interface from part 1 was too simple. And because an adapter needs credentials, we also settle where they live, who may read them and how they rotate. Compliance is not bolted on at the end; it is part of the architecture.
+
+## Ports & adapters
+
+The driver interface is a **port** in the sense of hexagonal architecture. The controller is the domain core: it knows what a virtual machine is, when it is created, when it is deleted and what counts as drift. It does not know how to talk to a particular hypervisor. That is the job of **adapters** that implement the port.
+
+<DriverArchitecture lang="en" />
+
+This buys three things:
+
+- **Replaceability.** Proxmox today, OpenStack in a second data centre later, or libvirt for edge sites. The controller stays the same; a new adapter is added.
+- **Testability.** A fake adapter that keeps machines in a map is enough for tests with envtest. Crashes, timeouts and drift can be injected on purpose, without a real hypervisor.
+- **A clear security boundary.** Only the adapter knows the hypervisor's addresses, certificates and tokens. The domain core has nothing to do with them – and cannot log them by accident.
+
+### The interface becomes asynchronous
+
+In part 1 the interface was synchronous: `Create` creates a machine and returns it. Real hypervisors work differently. Proxmox accepts a clone, start or delete request and answers immediately with a **task ID** (a UPID). The actual work runs in the background, sometimes for seconds, sometimes for minutes.
+
+A controller must not wait for it. It would block a worker, and a restart would lose the progress. So the port adopts tasks into its language:
+
+```go
+package driver
+
+// Task is a running job in the hypervisor. An empty ID means: nothing to wait for.
+type Task struct {
+	ID string
+}
+
+// Owner describes the custom resource a machine belongs to.
+type Owner struct {
+	Key       string // stable key: the custom resource's UID
+	Namespace string
+	Name      string
+}
+
+type Driver interface {
+	// Lookup finds a machine by its stable key.
+	Lookup(ctx context.Context, key string) (*Machine, error)
+	// Create creates a machine. Afterwards the key must be visible to Lookup.
+	Create(ctx context.Context, owner Owner, spec computev1alpha1.VirtualMachineSpec) (Task, error)
+	Update(ctx context.Context, id string, spec computev1alpha1.VirtualMachineSpec) (Task, error)
+	Delete(ctx context.Context, id string) (Task, error)
+	// TaskStatus reports whether a task is done – and whether it failed.
+	TaskStatus(ctx context.Context, t Task) (done bool, err error)
+}
+```
+
+The controller remembers the running task in the resource's status, in a new field `pendingTask`. That way it survives any restart (the section "Traceability" below shows how this becomes evidence):
+
+```go
+// Is a task from an earlier pass still running?
+if vm.Status.PendingTask != "" {
+	done, err := r.Driver.TaskStatus(ctx, driver.Task{ID: vm.Status.PendingTask})
+	if err == nil && !done {
+		return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
+	}
+	// Done or failed: the pass starts again at Lookup – idempotent.
+	vm.Status.PendingTask = ""
+	if err != nil {
+		r.setReady(&vm, metav1.ConditionFalse, "TaskFailed", err.Error())
+		_ = r.Status().Update(ctx, &vm)
+		return ctrl.Result{}, err
+	}
+}
+```
+
+Wherever the controller calls `Create`, `Update` or `Delete`, the same rule applies: if a task comes back, it is written to `pendingTask`, the status is saved and the pass ends with `RequeueAfter`. The next pass checks on it. No more state machine than that is needed.
+
+## The Proxmox adapter
+
+For Go there is a maintained client, [go-proxmox](https://github.com/luthermonson/go-proxmox) (currently v0.12). For this article we call the REST API directly – that keeps every call visible and the adapter small.
+
+### Connection, token and TLS
+
+Proxmox authenticates API tokens through a header of the form `PVEAPIToken=USER@REALM!TOKENID=SECRET`. Responses come as JSON, wrapped in a `data` field.
+
+```go
+package proxmox
+
+type Credentials struct {
+	TokenID string // e.g. "iaas-controller@pve!ctrl-20261216"
+	Secret  string
+}
+
+// CredentialSource returns the currently valid token. Where from is up to the source.
+type CredentialSource interface {
+	Get(ctx context.Context) (Credentials, error)
+	Invalidate()
+}
+
+type Adapter struct {
+	BaseURL  string // e.g. "https://pve1.example.cloud:8006/api2/json"
+	Node     string // node on which new machines are created
+	Template int    // VMID of the template
+	Pool     string // resource pool the token is authorised for
+	HTTP     *http.Client
+	Creds    CredentialSource
+}
+
+func (a *Adapter) call(ctx context.Context, method, path string, form url.Values, out any) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		creds, err := a.Creds.Get(ctx)
+		if err != nil {
+			return err
+		}
+		var body io.Reader
+		if form != nil {
+			body = strings.NewReader(form.Encode())
+		}
+		req, err := http.NewRequestWithContext(ctx, method, a.BaseURL+path, body)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "PVEAPIToken="+creds.TokenID+"="+creds.Secret)
+		if form != nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		resp, err := a.HTTP.Do(req)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			// The token was probably rotated: read it again and retry exactly once.
+			resp.Body.Close()
+			a.Creds.Invalidate()
+			continue
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			return fmt.Errorf("proxmox %s %s: %s: %s", method, path, resp.Status, msg)
+		}
+		if out == nil {
+			return nil
+		}
+		return json.NewDecoder(resp.Body).Decode(&struct {
+			Data any `json:"data"`
+		}{out})
+	}
+	return errors.New("proxmox: unauthorized after refreshing credentials")
+}
+```
+
+On TLS: every Proxmox cluster creates its own CA and signs its nodes' certificates with it. The CA lives on every node at `/etc/pve/pve-root-ca.pem`; there is deliberately no API to fetch it. You copy it once over a trusted channel, store it as a ConfigMap and hand it to the `http.Client` as `RootCAs`. `InsecureSkipVerify` has no place in a controller that sends production tokens.
+
+### The stable key belongs in the name
+
+The obvious choice would be to store the stable key as a tag on the VM. Proxmox has tags – but not at the right moment. The clone call accepts `newid`, `name`, `description`, `pool` and a few storage options, **but no tags**. Tags can only be set once the clone has finished.
+
+Right in between lies the risk from part 1: the controller starts the clone, crashes, and the new VM carries no key. On the next pass `Lookup` finds nothing – and a second machine is created.
+
+The fix: the key lives in the **name**, which is set in the same call that creates the VM. A name like `k8s-3f2c9a1e-…` is a valid DNS name and, at 40 characters, short enough. In addition the adapter later sets the tag `k8s-managed`, so admins can see in the UI who manages the machine. Proxmox allows letters, digits, `_`, `-`, `+` and `.` in tags – colons and `=` are not allowed, so `k8s:uid=…` is out.
+
+```go
+type resource struct {
+	VMID     int     `json:"vmid"`
+	Name     string  `json:"name"`
+	Node     string  `json:"node"`
+	Status   string  `json:"status"`
+	MaxCPU   float64 `json:"maxcpu"`
+	MaxMem   int64   `json:"maxmem"`
+	Template int     `json:"template"`
+}
+
+func vmName(key string) string { return "k8s-" + key }
+
+func (a *Adapter) Lookup(ctx context.Context, key string) (*driver.Machine, error) {
+	var vms []resource
+	if err := a.call(ctx, http.MethodGet, "/cluster/resources?type=vm", nil, &vms); err != nil {
+		return nil, err
+	}
+	for _, vm := range vms {
+		if vm.Template == 0 && vm.Name == vmName(key) {
+			return &driver.Machine{
+				ID:        fmt.Sprintf("%s/%d", vm.Node, vm.VMID),
+				Cores:     int32(vm.MaxCPU),
+				MemoryMiB: int32(vm.MaxMem / 1024 / 1024),
+				Running:   vm.Status == "running",
+			}, nil
+		}
+	}
+	return nil, driver.ErrNotFound
+}
+```
+
+`/cluster/resources` returns every VM in the cluster in one call, across all nodes. With very many machines a cache refreshed once per pass over all resources pays off – more on that in part 7.
+
+### Creating means cloning – the drift check does the rest
+
+```go
+func (a *Adapter) Create(ctx context.Context, owner driver.Owner, spec computev1alpha1.VirtualMachineSpec) (driver.Task, error) {
+	var next json.Number
+	if err := a.call(ctx, http.MethodGet, "/cluster/nextid", nil, &next); err != nil {
+		return driver.Task{}, err
+	}
+	form := url.Values{
+		"newid": {next.String()},
+		"name":  {vmName(owner.Key)}, // the stable key – in the same call that creates the VM
+		"pool":  {a.Pool},
+		"full":  {"0"}, // linked clone: done almost instantly, initially uses no space
+		// the way back from the hypervisor to Kubernetes, see "Traceability"
+		"description": {fmt.Sprintf("Managed by iaas-controller – do not edit.\n\nnamespace: %s\nname: %s\nuid: %s",
+			owner.Namespace, owner.Name, owner.Key)},
+	}
+	var upid string
+	path := fmt.Sprintf("/nodes/%s/qemu/%d/clone", a.Node, a.Template)
+	if err := a.call(ctx, http.MethodPost, path, form, &upid); err != nil {
+		// e.g. the VMID was taken in the meantime: the next pass fetches a new one.
+		return driver.Task{}, err
+	}
+	return driver.Task{ID: upid}, nil
+}
+```
+
+Two details:
+
+- **`/cluster/nextid` is not a lock.** The ID is only free at the moment of the query. If someone else creates a VM at the same time, the clone fails. That is no special case to handle: the error goes back into the work queue, and the next attempt fetches a new ID.
+- **`Create` sets neither cores nor memory.** The clone takes the template's values. On the next pass `Lookup` finds the machine, the drift check from part 1 sees the difference to the spec – and calls `Update`. Creation is just a special case of drift correction. Less code, fewer paths to test.
+
+```go
+func (a *Adapter) Update(ctx context.Context, id string, spec computev1alpha1.VirtualMachineSpec) (driver.Task, error) {
+	node, vmid, err := splitID(id)
+	if err != nil {
+		return driver.Task{}, err
+	}
+	base := fmt.Sprintf("/nodes/%s/qemu/%d", node, vmid)
+
+	// PUT on the config is synchronous; POST would be the asynchronous variant.
+	form := url.Values{
+		"cores":  {strconv.Itoa(int(spec.Cores))},
+		"memory": {strconv.Itoa(int(spec.MemoryMiB))},
+		"tags":   {"k8s-managed"},
+	}
+	if err := a.call(ctx, http.MethodPut, base+"/config", form, nil); err != nil {
+		return driver.Task{}, err
+	}
+
+	var st struct {
+		Status string `json:"status"`
+	}
+	if err := a.call(ctx, http.MethodGet, base+"/status/current", nil, &st); err != nil {
+		return driver.Task{}, err
+	}
+	wantRunning := spec.PowerState != "Stopped"
+	if wantRunning == (st.Status == "running") {
+		return driver.Task{}, nil
+	}
+	action := "start"
+	if !wantRunning {
+		action = "shutdown" // clean shutdown; "stop" would be the hard way
+	}
+	var upid string
+	err = a.call(ctx, http.MethodPost, base+"/status/"+action, url.Values{}, &upid)
+	return driver.Task{ID: upid}, err
+}
+```
+
+An honest note: more cores or memory on a **running** VM only take effect immediately with hotplug enabled. Otherwise Proxmox records the change as "pending", and it applies after the next restart. The controller should not restart on its own then – this is exactly the kind of correction part 1 described as "report, don't act". Planned restarts are a topic for part 7.
+
+### Polling tasks
+
+```go
+func (a *Adapter) TaskStatus(ctx context.Context, t driver.Task) (bool, error) {
+	// A UPID looks like "UPID:<node>:<pid>:<pstart>:<starttime>:<type>:<id>:<user>:"
+	parts := strings.Split(t.ID, ":")
+	if len(parts) < 3 || parts[0] != "UPID" {
+		return true, fmt.Errorf("invalid task id %q", t.ID)
+	}
+	var st struct {
+		Status     string `json:"status"`
+		ExitStatus string `json:"exitstatus"`
+	}
+	path := fmt.Sprintf("/nodes/%s/tasks/%s/status", parts[1], url.PathEscape(t.ID))
+	if err := a.call(ctx, http.MethodGet, path, nil, &st); err != nil {
+		return false, err
+	}
+	if st.Status != "stopped" {
+		return false, nil // still running
+	}
+	if st.ExitStatus != "OK" && !strings.HasPrefix(st.ExitStatus, "WARNINGS") {
+		return true, fmt.Errorf("task %s failed: %s", t.ID, st.ExitStatus)
+	}
+	return true, nil
+}
+```
+
+A finished task has the status `stopped`; whether it succeeded is in `exitstatus`. `OK` is unambiguous. Tasks that end with warnings are treated as success by go-proxmox as well – we follow that.
+
+### Teardown
+
+```go
+func (a *Adapter) Delete(ctx context.Context, id string) (driver.Task, error) {
+	node, vmid, err := splitID(id)
+	if err != nil {
+		return driver.Task{}, err
+	}
+	base := fmt.Sprintf("/nodes/%s/qemu/%d", node, vmid)
+
+	var st struct {
+		Status string `json:"status"`
+	}
+	if err := a.call(ctx, http.MethodGet, base+"/status/current", nil, &st); err != nil {
+		return driver.Task{}, err
+	}
+	var upid string
+	if st.Status == "running" {
+		// A running VM cannot be deleted. Stop it first – the next pass deletes.
+		err := a.call(ctx, http.MethodPost, base+"/status/stop", url.Values{}, &upid)
+		return driver.Task{ID: upid}, err
+	}
+	// purge: also remove it from backup, replication and HA configuration.
+	// destroy-unreferenced-disks: clean up orphaned disks with this VMID too.
+	err = a.call(ctx, http.MethodDelete, base+"?purge=1&destroy-unreferenced-disks=1", nil, &upid)
+	return driver.Task{ID: upid}, err
+}
+```
+
+The pattern shows again: the adapter does not try to do everything in one call. It takes the next sensible step and returns a task. The finalizer from part 1 stays in place until `Lookup` no longer finds the machine.
+
+### Traceability: from request to UPID
+
+A UPID is more than a claim ticket. It is the record of what happened in the hypervisor – and it should always be traceable to a custom resource, and the other way round. The obvious idea is to write it as an annotation into `metadata`. That is the wrong place:
+
+- Anyone who may edit the resource may change annotations – the public API as well as an admin with `kubectl`. That makes them useless as evidence.
+- The status, on the other hand, may only be written by the controller. We set up that separation deliberately in part 1 with the status subresource.
+- Every change to `metadata` triggers a watch event and competes with the API's writes to the same resource.
+
+So tasks belong in the status. `pendingTask` becomes a small object, and next to it `lastTask` records what happened last:
+
+```go
+// TaskRecord records what the controller triggered in the hypervisor.
+type TaskRecord struct {
+	ID        string `json:"id"`        // the UPID
+	Operation string `json:"operation"` // clone, update, stop, delete
+	// +optional
+	Result string `json:"result,omitempty"` // Succeeded or Failed
+	// +optional
+	FinishedAt *metav1.Time `json:"finishedAt,omitempty"`
+}
+
+type VirtualMachineStatus struct {
+	// … fields from part 1 …
+
+	// +optional
+	PendingTask *TaskRecord `json:"pendingTask,omitempty"`
+	// +optional
+	LastTask *TaskRecord `json:"lastTask,omitempty"`
+}
+```
+
+In addition, the controller emits a **Kubernetes event** for every task. The status only shows the latest state; the events form the history:
+
+```go
+func (r *VirtualMachineReconciler) startTask(ctx context.Context, vm *computev1alpha1.VirtualMachine,
+	op string, task driver.Task) (ctrl.Result, error) {
+	vm.Status.PendingTask = &computev1alpha1.TaskRecord{ID: task.ID, Operation: op}
+	r.Recorder.Eventf(vm, corev1.EventTypeNormal, "TaskStarted", "%s %s", op, task.ID)
+	// If this update fails, the task still runs. The next pass starts at
+	// Lookup and finds whatever the task created – idempotent.
+	if err := r.Status().Update(ctx, vm); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
+}
+
+func (r *VirtualMachineReconciler) finishTask(vm *computev1alpha1.VirtualMachine, taskErr error) {
+	t := vm.Status.PendingTask
+	t.FinishedAt = &metav1.Time{Time: time.Now()}
+	if taskErr != nil {
+		t.Result = "Failed"
+		r.Recorder.Eventf(vm, corev1.EventTypeWarning, "TaskFailed", "%s %s: %v", t.Operation, t.ID, taskErr)
+	} else {
+		t.Result = "Succeeded"
+		r.Recorder.Eventf(vm, corev1.EventTypeNormal, "TaskSucceeded", "%s %s", t.Operation, t.ID)
+	}
+	vm.Status.LastTask = t
+	vm.Status.PendingTask = nil
+}
+```
+
+`kubectl describe vm web-1` now shows the recent tasks including their UPIDs, and `kubectl get vm web-1 -o yaml` the latest state. One catch: by default Kubernetes only keeps events for about an hour. For evidence over months they have to go into central logging – that is the topic of part 6.
+
+That leaves the **way back**. Anyone looking at a VM or a failed task in Proxmox should find the matching resource without searching. So the adapter writes namespace, name and UID into the VM's `description` field when cloning – the clone call accepts it directly, and Proxmox shows it as a note in the UI. On top of that comes the Proxmox task log: because every purpose has its own token, it shows which token triggered a task.
+
+That closes the chain: API request → custom resource → event with UPID → task in Proxmox → VM pointing back to the custom resource. In part 6, tracing joins these links into a single trace.
+
+## Credentials: rights, storage, rotation
+
+The adapter needs a Proxmox token. How that token is created, where it lives and how long it is valid decides whether the platform passes an audit – and how much damage is done if it ever leaks.
+
+### One token per purpose, with minimal rights
+
+The controller gets its own Proxmox user, its own role and tokens with **privilege separation**. That is the Proxmox default: such a token only has the rights assigned to it by ACL – and only the intersection with its user's rights.
+
+```bash
+# A role with exactly the rights the adapter needs
+pveum role add IaaSController -privs "VM.Allocate VM.Clone VM.Audit VM.Config.CPU VM.Config.Memory VM.Config.Options VM.Config.Network VM.Config.Disk VM.PowerMgmt Datastore.AllocateSpace Datastore.Audit SDN.Use"
+
+# A dedicated user, authorised only on the platform's pool
+pveum user add iaas-controller@pve
+pveum acl modify /pool/iaas -user iaas-controller@pve -role IaaSController
+
+# A token with an expiry date and its own ACL
+pveum user token add iaas-controller@pve ctrl-20261216 --privsep 1 --expire "$(date -d '+14 days' +%s)"
+pveum acl modify /pool/iaas -token 'iaas-controller@pve!ctrl-20261216' -role IaaSController
+```
+
+The same ACLs are added for the storage (`/storage/<id>`) and the bridge or VNet in use under `/sdn`. The template lives in the pool too, so `VM.Clone` applies.
+
+Two Proxmox features help further:
+
+- **Expiry.** A token with `expire` is rejected after that date. Even a forgotten token does not live forever.
+- **Cluster token policy.** The cluster options can enforce that every token has an expiry date and privilege separation and does not exceed a maximum lifetime. That is the safety net in case someone creates a token by hand.
+
+### Where the token lives: OpenBao
+
+The token belongs neither in the spec nor in Git nor in an environment variable of the deployment. It belongs in a secret store. [OpenBao](https://openbao.org/) is a good fit: the open-source fork of HashiCorp Vault, created after the 2023 licence change to BSL, now an OpenSSF project under MPL-2.0. The current version is 2.7.
+
+The token lives in a **KV v2** engine. Every write creates a new version, and old versions are kept (ten by default). That helps with rotation and with the audit question: which token was valid on 3 March?
+
+The controller logs in to OpenBao with its **Kubernetes service account**. So there is no static OpenBao token that would itself have to be stored somewhere. OpenBao checks the service account token via the Kubernetes TokenReview API and issues a short-lived token of its own – with a policy that may read exactly one path.
+
+```bash
+bao secrets enable -path=secret -version=2 kv
+bao auth enable kubernetes
+bao write auth/kubernetes/config kubernetes_host="https://kubernetes.default.svc"
+
+bao policy write iaas-controller - <<'EOF'
+path "secret/data/iaas/proxmox/*" {
+  capabilities = ["read"]
+}
+EOF
+
+bao write auth/kubernetes/role/iaas-controller \
+    bound_service_account_names=iaas-controller \
+    bound_service_account_namespaces=iaas-system \
+    token_policies=iaas-controller \
+    token_ttl=5m
+```
+
+In the controller this becomes a `CredentialSource` that caches the token for one minute. A rotation reaches the controller within a minute, without a restart. The client is the Go module `github.com/openbao/openbao/api/v2`.
+
+```go
+type BaoSource struct {
+	Client *bao.Client
+	Role   string // role in auth/kubernetes
+	Mount  string // "secret"
+	Path   string // "iaas/proxmox/pve1"
+
+	mu      sync.Mutex
+	cached  proxmox.Credentials
+	fetched time.Time
+}
+
+func (s *BaoSource) Get(ctx context.Context) (proxmox.Credentials, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if time.Since(s.fetched) < time.Minute {
+		return s.cached, nil
+	}
+	// The OpenBao token only lives for minutes. With one read per minute,
+	// a fresh login is the simplest option.
+	jwt, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/token")
+	if err != nil {
+		return proxmox.Credentials{}, err
+	}
+	login, err := s.Client.Logical().WriteWithContext(ctx, "auth/kubernetes/login", map[string]any{
+		"role": s.Role,
+		"jwt":  string(jwt),
+	})
+	if err != nil || login == nil || login.Auth == nil {
+		return proxmox.Credentials{}, fmt.Errorf("openbao login failed: %w", err)
+	}
+	s.Client.SetToken(login.Auth.ClientToken)
+
+	secret, err := s.Client.KVv2(s.Mount).Get(ctx, s.Path)
+	if err != nil {
+		return proxmox.Credentials{}, fmt.Errorf("openbao read failed: %w", err)
+	}
+	id, _ := secret.Data["token_id"].(string)
+	value, _ := secret.Data["secret"].(string)
+	s.cached = proxmox.Credentials{TokenID: id, Secret: value}
+	s.fetched = time.Now()
+	return s.cached, nil
+}
+
+func (s *BaoSource) Invalidate() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fetched = time.Time{}
+}
+```
+
+There are other ways to get the token into the pod: OpenBao's agent injector, the CSI provider, or the External Secrets Operator, which has had its own OpenBao provider since 2026. Reading directly has one advantage: the token never becomes a Kubernetes secret and therefore never lands in etcd. If you use the External Secrets Operator, you need encryption at rest for secrets – which you should have anyway.
+
+### Rotation without downtime
+
+For databases or cloud providers, OpenBao can create and rotate credentials itself. For Proxmox there is no maintained secrets engine; an old community plugin is no longer developed and issues tokens without privilege separation. Rotation is therefore handled by a dedicated **rotation job**, for example a Kubernetes CronJob:
+
+1. Create a new Proxmox token, e.g. `ctrl-20261230`, with privilege separation and an expiry 14 days out.
+2. Grant the new token the `IaaSController` role on pool, storage and SDN via ACL.
+3. Write token ID and secret as a new version to `secret/iaas/proxmox/pve1` – with check-and-set, so two runs cannot overwrite each other.
+4. Wait for a grace period, say one hour. The controller re-reads within a minute.
+5. Delete the old token in Proxmox.
+
+The order matters: create, distribute, **then** delete. Proxmox does offer `regenerate` to renew the secret of an existing token. But that invalidates the old secret immediately – every controller that still has it cached would get a 401. With two overlapping tokens there is no such window, and the retry in the adapter covers the rest.
+
+The expiry date is the safety net. If rotation fails, the token still expires after 14 days. To keep that from becoming an outage, add an alert: when the currently valid token is older than seven days.
+
+One point not to overlook: **the rotation job is the most privileged part of the system.** It needs `User.Modify` on the controller user's group and `Permissions.Modify` on the paths where it sets ACLs. So it gets its own Proxmox user and its own OpenBao role with write access to exactly one path, and it runs rarely and separately from the controller.
+
+### Provable: audit
+
+OpenBao records every access in audit devices – as a file, via syslog, a socket or HTTP. Secrets do not appear in plain text but as HMACs; to check whether a particular value was requested, you can hash it via the API and compare. And: if no audit device can record a request, OpenBao does not answer it. Access without a trace is ruled out.
+
+Together with the Proxmox task log and the Kubernetes audit log, this yields an unbroken chain: which service account read which token when, and what was done with it in the hypervisor?
+
+## Compliance from the start
+
+None of this is extra work "for the audit". It is architecture that happens to map onto common controls:
+
+| Measure | ISO/IEC 27001:2022, Annex A | BSI C5:2020 |
+| --- | --- | --- |
+| Dedicated user and token per purpose, privilege separation, own role | 8.2 Privileged access rights | IDM-06 |
+| Token only in OpenBao, never in spec, Git or etcd | 5.17 Authentication information | IDM-08 |
+| Login via service account, short-lived OpenBao tokens | 8.5 Secure authentication | IDM-09 |
+| Rotation every 14 days, expiry as a safety net | 5.17, 8.24 Use of cryptography | CRY-04 |
+| Audit in OpenBao, Proxmox and Kubernetes | 8.15 Logging | – |
+
+Meanwhile the BSI has published the successor C5:2026, with dedicated criteria for rotating and storing cryptographic keys. The measures stay the same; only the numbers change. Such a table does not replace an ISMS – but it turns claims into verifiable evidence.
+
+## What comes next
+
+The controller can now create, adjust and tear down real machines in Proxmox without a long-lived secret lying around anywhere. What is still missing is the network these machines live in.
+
+- **Part 3** adds networks and virtual private clouds as resources of their own – with dependencies, `ownerReferences` and Proxmox SDN.
+- **Part 4** brings zero trust to the infrastructure: every component has its own workload identity, talks only over mTLS and only to what a policy allows – inside the cluster too, all the way to the hypervisor.
+- **Part 5** is about the public API: tenants, permissions, quotas and metering.
+- **Part 6** makes the platform observable: structured logs, controller metrics, tracing from the API request down to the Proxmox task, and alerts that target symptoms rather than causes.
+- **Part 7** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.
