@@ -1,0 +1,84 @@
+---
+/** FAQ als aufklappbare Einträge (native <details>, voll tastaturbedienbar). */
+import { marked } from "marked";
+
+interface Props {
+    heading: string;
+    questions: { question: string; answer: string }[];
+}
+
+const { heading, questions } = Astro.props;
+---
+
+<section class="wrap py-16 sm:py-24" aria-labelledby="faq">
+    <h2 id="faq" class="mb-8 max-w-[24ch] text-[clamp(1.75rem,3.5vw,2.5rem)] font-extrabold tracking-[-0.025em]">
+        {heading}
+    </h2>
+    <div class="max-w-[60rem] border-t-[3px] border-ink" itemscope itemtype="https://schema.org/FAQPage">
+        {
+            questions.map((q) => (
+                <details
+                    class="faq-item border-b-2 border-ink"
+                    itemscope
+                    itemprop="mainEntity"
+                    itemtype="https://schema.org/Question"
+                >
+                    <summary class="flex cursor-pointer items-start justify-between gap-6 px-1 py-5 text-lg font-bold">
+                        <span itemprop="name">{q.question}</span>
+                        <span class="faq-mark" aria-hidden="true" />
+                    </summary>
+                    <div
+                        class="prose-jk pb-6 px-1 text-[1.0625rem]"
+                        itemscope
+                        itemprop="acceptedAnswer"
+                        itemtype="https://schema.org/Answer"
+                    >
+                        <div itemprop="text" set:html={marked.parse(q.answer)} />
+                    </div>
+                </details>
+            ))
+        }
+    </div>
+</section>
+
+<style>
+    summary {
+        list-style: none;
+    }
+
+    summary::-webkit-details-marker {
+        display: none;
+    }
+
+    summary:hover {
+        background: var(--signal);
+    }
+
+    .faq-mark {
+        position: relative;
+        flex-shrink: 0;
+        width: 1.25rem;
+        height: 1.25rem;
+        margin-top: 0.2rem;
+    }
+
+    .faq-mark::before,
+    .faq-mark::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        margin: auto;
+        background: var(--ink);
+        width: 100%;
+        height: 3px;
+    }
+
+    .faq-mark::after {
+        transform: rotate(90deg);
+        transition: transform 200ms var(--ease-out);
+    }
+
+    details[open] .faq-mark::after {
+        transform: rotate(0deg);
+    }
+</style>

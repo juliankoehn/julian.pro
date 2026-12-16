@@ -1,34 +1,40 @@
 ---
-import Hero from '@/components/hero.astro';
-import Layout from '@/layouts/layout.astro';
-import { getSinglePage } from '@/lib/content-parser.astro';
+import Layout from "@/layouts/layout.astro";
+import PageSign from "@/components/page-sign.astro";
+import { getSinglePage } from "@/lib/content-parser.astro";
 import type { GetStaticPaths } from "astro";
-import type { CollectionEntry, ContentCollectionKey } from 'astro:content';
+import type { CollectionEntry } from "astro:content";
 
-export const getStaticPaths = ( async () => {
+export const getStaticPaths = (async () => {
     const pages = await getSinglePage("pages");
-    
-    const paths = pages.map((page) => ({
-        params: {
-            regular: page.slug,
-        },
+    return pages.map((page) => ({
+        params: { regular: page.slug },
         props: { page },
     }));
-    return paths;
 }) satisfies GetStaticPaths;
 
-export type Props = {
-    page: CollectionEntry<"pages">
-}
+export type Props = { page: CollectionEntry<"pages"> };
 
 const { page } = Astro.props;
-const { title, description} = page.data;
+const { title, description } = page.data;
 const { Content } = await page.render();
 ---
 
-<Layout title={title}>
-    <Hero heading={title} description={description} />
-    <section class="relative w-full grid grid-cols-4 gap-x-4 md:grid-cols-8 lg:grid-cols-12 lg:gap-x-6 mx-auto max-w-7xl prose-invert prose prose-stone mb-24 wrap-break-word dark:prose-dark px-5vw">
-        <Content />
-    </section>
+<Layout title={title} description={description}>
+    <PageSign title={title} long lead={description} />
+    <div class="wrap py-14 sm:py-20">
+        <div class="prose-jk legal">
+            <Content />
+        </div>
+    </div>
 </Layout>
+
+<style>
+    .legal {
+        font-size: 1.0625rem;
+    }
+
+    .legal :global(h2) {
+        font-size: 1.5rem;
+    }
+</style>

@@ -1,0 +1,42 @@
+---
+/** Themen als Kontur-Ziele; das aktuelle Thema ist gefüllt. */
+interface Props {
+    topics: { name: string; count: number }[];
+    current?: string;
+    label?: string;
+}
+
+const { topics, current, label = "Themen" } = Astro.props;
+---
+
+<nav aria-label={label}>
+    <ul class="flex flex-wrap gap-2" role="list">
+        {
+            topics.map((t) => (
+                <li>
+                    <a
+                        href={`/blog/topics/${t.name}`}
+                        class="target topic"
+                        aria-current={t.name === current ? "page" : undefined}
+                    >
+                        {t.name}
+                        <span class="count">{t.count}</span>
+                    </a>
+                </li>
+            ))
+        }
+    </ul>
+</nav>
+
+<style>
+    .topic {
+        min-height: 2.5rem;
+        padding: 0.35rem 0.7rem;
+        font-size: 0.9375rem;
+    }
+
+    .count {
+        font-weight: 400;
+        opacity: 0.75;
+    }
+</style>

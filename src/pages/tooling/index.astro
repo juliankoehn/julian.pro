@@ -1,0 +1,159 @@
+---
+/**
+ * Werkzeuge: womit Julian baut, nach Kategorie.
+ * Zu jedem Werkzeug stehen die Projekte, in denen es eingesetzt wurde.
+ */
+import Layout from "@/layouts/layout.astro";
+import PageSign from "@/components/page-sign.astro";
+import { getEntry, type CollectionEntry } from "astro:content";
+import { getSinglePage } from "@/lib/content-parser.astro";
+
+const tools = await getSinglePage("tooling");
+const cases = await getSinglePage("cases");
+
+// Kategorien in fester Reihenfolge – vom Kern nach außen
+const order = ["languages", "frameworks", "infrastructure", "databases", "hosting", "cms", "shops", "collaboration"];
+const groups = new Map<string, { name: string; tools: CollectionEntry<"tooling">[] }>();
+for (const id of order) {
+    const c = await getEntry("categories", id);
+    groups.set(id, { name: id === "languages" ? "Sprachen" : (c?.data.name ?? id), tools: [] });
+}
+for (const t of tools) {
+    const id = t.data.category?.id ?? "other";
+    if (!groups.has(id)) groups.set(id, { name: "Weitere", tools: [] });
+    groups.get(id)!.tools.push(t);
+}
+
+const usedIn = (slug: string) => cases.filter((c) => (c.data.tooling ?? []).some((r) => r.id === slug));
+
+// Am häufigsten eingesetzt zuerst, dann alphabetisch
+for (const g of groups.values()) {
+    g.tools.sort((a, b) => usedIn(b.slug).length - usedIn(a.slug).length || a.data.name.localeCompare(b.data.name, "de"));
+}
+const visible = [...groups.entries()].filter(([, g]) => g.tools.length > 0);
+---
+
+<Layout
+    title="Werkzeuge"
+    description="Womit Julian Köhn baut: Sprachen, Frameworks, Infrastruktur und Plattformen – jeweils mit den Projekten, in denen sie im Einsatz waren."
+>
+    <PageSign
+        title="Werkzeuge"
+        icon="work"
+        lead="Ich folge keinen Trends. Hier steht, womit ich gebaut habe – und in welchen Projekten."
+    />
+
+    <div class="wrap py-14 sm:py-20">
+        {
+            visible.map(([id, g]) => (
+                <section class="tool-group" aria-labelledby={`k-${id}`}>
+                    <h2 id={`k-${id}`} class="text-[clamp(1.5rem,2.8vw,2rem)] font-extrabold tracking-[-0.02em]">
+                        {g.name}
+                    </h2>
+                    <ul class="tool-list" role="list">
+                        {g.tools.map((t) => {
+                            const used = usedIn(t.slug);
+                            return (
+                                <li class="tool" id={t.slug}>
+                                    <span class="tool-name">{t.data.name}</span>
+                                    {used.length > 0 ? (
+                                        <ul class="tool-cases" role="list">
+                                            {used.map((c) => (
+                                                <li>
+                                                    <a href={`/cases/${c.slug}`} class="tool-case">
+                                                        {c.data.kunde}
+                                                    </a>
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    ) : (
+                                        <span class="board-meta">Aus früheren Projekten</span>
+                                    )}
+                                </li>
+                            );
+                        })}
+                    </ul>
+                </section>
+            ))
+        }
+    </div>
+</Layout>
+
+<style>
+    .tool-group {
+        display: grid;
+        gap: 1rem;
+        padding: 2rem 0;
+        border-top: 3px solid var(--ink);
+    }
+
+    .tool-group:last-child {
+        border-bottom: 3px solid var(--ink);
+    }
+
+    .tool-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+    }
+
+    .tool {
+        display: grid;
+        gap: 0.35rem;
+        padding: 0.85rem 0;
+        border-bottom: 2px solid var(--rule);
+        scroll-margin-top: 1.5rem;
+    }
+
+    .tool:last-child {
+        border-bottom: 0;
+    }
+
+    .tool:target {
+        background: var(--signal);
+        padding-inline: 0.75rem;
+    }
+
+    .tool-group h2 {
+        hyphens: auto;
+        overflow-wrap: break-word;
+    }
+
+    .tool-name {
+        font-weight: 800;
+        font-size: 1.1875rem;
+    }
+
+    .tool-cases {
+        list-style: none;
+        padding: 0;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.25rem 1.25rem;
+    }
+
+    .tool-case {
+        text-decoration: underline;
+        text-decoration-thickness: 2px;
+        text-underline-offset: 0.2em;
+        color: var(--slate);
+    }
+
+    .tool-case:hover {
+        background: var(--signal);
+        color: var(--ink);
+    }
+
+    @media (min-width: 900px) {
+        .tool-group {
+            grid-template-columns: 16rem minmax(0, 1fr);
+            gap: 2rem;
+        }
+
+        .tool {
+            grid-template-columns: 14rem minmax(0, 1fr);
+            gap: 1.5rem;
+            align-items: baseline;
+        }
+    }
+</style>

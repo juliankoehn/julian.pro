@@ -14,10 +14,7 @@
     "@astrojs/react": "^4.4.2",
     "@astrojs/rss": "^4.0.14",
     "@astrojs/sitemap": "^3.6.0",
-    "@calcom/atoms": "^2.3.2",
-    "@fontsource/ibm-plex-sans": "^5.2.8",
-    "@fontsource/inter": "^5.2.8",
-    "@fontsource/merriweather": "^5.2.11",
+    "@fontsource-variable/atkinson-hyperlegible-next": "^5.3.1",
     "@iconify-json/bi": "^1.2.7",
     "@iconify-json/devicon": "^1.2.56",
     "@iconify-json/fluent": "^1.2.36",
@@ -36,7 +33,6 @@
     "github-slugger": "^2.0.0",
     "marked": "^17.0.1",
     "mdast-util-to-string": "^4.0.0",
-    "posthog-js": "^1.311.0",
     "react": "^19.2.3",
     "react-dom": "^19.2.3",
     "reading-time": "^1.5.0",
@@ -46,7 +42,6 @@
     "tailwindcss": "^4.1.18"
   },
   "devDependencies": {
-    "@tailwindcss/typography": "^0.5.19",
     "schema-dts": "^1.1.5"
   }
 }

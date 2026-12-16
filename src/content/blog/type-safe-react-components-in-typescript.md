@@ -1,4 +1,5 @@
 ---
+language: en
 title: Type-Safe React Components in TypeScript
 description: Learn how to write reusable, type-safe React components in TypeScript to build robust, scalable user interfaces.
 author: "Julian Köhn"

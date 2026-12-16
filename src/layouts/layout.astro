@@ -1,28 +1,31 @@
 ---
 import type { Person, WithContext } from "schema-dts";
 import { SEO, type Props as SEOProps } from "astro-seo";
-import { ViewTransitions } from 'astro:transitions';
 import Navbar from "@/components/navbar.astro";
 import Footer from "@/components/footer.astro";
+import { person } from "@/config";
+import "@fontsource-variable/atkinson-hyperlegible-next";
+import "@fontsource-variable/atkinson-hyperlegible-next/wght-italic.css";
 import "@/styles/globals.css";
-import "@fontsource/merriweather";
-import "@fontsource/ibm-plex-sans";
 
 const metaData = {
-  title: "Julian Koehn",
-  summary: "I'm a software engineer, currently working at Astro.",
+  title: "Julian Köhn",
+  summary:
+    "Geschäftsführer & CTO. Technische Gesamtausrichtung, Architektur und Führung – und selbst im Code.",
   get description() {
-    return `${this.title} - ${this.summary}`;
+    return `${this.title} – ${this.summary}`;
   },
 };
 
 const jsonLd: WithContext<Person> = {
   "@context": "https://schema.org",
   "@type": "Person",
-  name: "Julian Koehn",
-  alternateName: "Julian",
+  name: person.name,
+  alternateName: "Julian Koehn",
+  jobTitle: "CTO",
   description: metaData.summary,
-  email: "me@julian.pro",
+  email: person.email,
+  sameAs: [person.linkedin, person.github],
 };
 
 if (Astro.site) {
@@ -31,11 +34,10 @@ if (Astro.site) {
 }
 
 export interface Props {
-	title?: string;
-	description?: string;
-	index?: boolean;
-    children: any;
-    seo?: SEOProps;
+  title?: string;
+  description?: string;
+  index?: boolean;
+  seo?: SEOProps;
 }
 
 const { title, description, index = true, seo } = Astro.props;
@@ -44,74 +46,40 @@ const { title, description, index = true, seo } = Astro.props;
 <html lang="de">
   <head prefix="og: https://ogp.me/ns# profile: https://ogp.me/ns/profile#">
     <SEO
-        twitter={{
-            card: "summary_large_image",
-            title: title ?? metaData.title,
-            description: description ?? metaData.description,
-        }}
-        {...seo}
-        title={title ?? metaData.title}
-        titleDefault="Julian Koehn"
-        titleTemplate="%s - Julian Koehn"
-        description={description ?? metaData.description}
-        noindex={!index}
-        nofollow={false}
-        charset='utf-8'
+      twitter={{
+        card: "summary_large_image",
+        title: title ?? metaData.title,
+        description: description ?? metaData.description,
+      }}
+      {...seo}
+      title={title ?? metaData.title}
+      titleDefault="Julian Köhn"
+      titleTemplate="%s – Julian Köhn"
+      description={description ?? metaData.description}
+      noindex={!index}
+      nofollow={false}
+      charset="utf-8"
     />
-    <!-- Common head tags -->
-    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#ffffff" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="generator" content={Astro.generator} />
     <link rel="sitemap" href="/sitemap-index.xml" />
+    <link rel="alternate" type="application/rss+xml" title="Julian Köhn – Texte" href="/blog-feed.xml" />
 
-    <!-- Open Graph -->
     <meta property="og:type" content="profile" />
     <meta property="profile:first_name" content="Julian" />
-    <meta property="profile:last_name" content="Koehn" />
+    <meta property="profile:last_name" content="Köhn" />
     <meta property="profile:username" content="juliankoehn" />
-    <meta property="profile:gender" content="male" />
-    <ViewTransitions />
+    <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
 
-    <script src="https://statsy.observer/clnuimax10007ql0hx056h19p.js" defer
-    ></script>
-    <script>
-        !function(t,e){var o,n,p,r;e.__SV||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.async=!0,p.src=s.api_host+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+".people (stub)"},o="capture identify alias people.set people.set_once set_config register register_once unregister opt_out_capturing has_opted_out_capturing opt_in_capturing reset isFeatureEnabled onFeatureFlags getFeatureFlag getFeatureFlagPayload reloadFeatureFlags group updateEarlyAccessFeatureEnrollment getEarlyAccessFeatures getActiveMatchingSurveys getSurveys".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);
-        posthog.init('phc_tKwmU2L3Y3PR38jnL42mOrQiv7sfdZ6GLWqDL4lPjBF',{api_host:'https://app.posthog.com'})
-    </script>
   </head>
-  <body class="mt-3 bg-background text-foreground">
-    <div id="top" />
-    
-    <!-- Cinematic Background Effects -->
-    <div class="fixed inset-0 z-0 pointer-events-none">
-        <!-- Noise Texture -->
-        <div class="absolute inset-0 opacity-[0.03] text-transparent" style="background-image: url('data:image/svg+xml,%3Csvg viewBox=%220 0 200 200%22 xmlns=%22http://www.w3.org/2000/svg%22%3E%3Cfilter id=%22noiseFilter%22%3E%3CfeTurbulence type=%22fractalNoise%22 baseFrequency=%220.65%22 numOctaves=%223%22 stitchTiles=%22stitch%22/%3E%3C/filter%3E%3Crect width=%22100%25%22 height=%22100%25%22 filter=%22url(%23noiseFilter)%22/%3E%3C/svg%3E');"></div>
-        
-        <!-- Ambient Glows -->
-        <div class="absolute top-[-10%] left-[-10%] w-[40vw] h-[40vw] rounded-full bg-secondary opacity-10 blur-[120px] animate-pulse-slow"></div>
-        <div class="absolute bottom-[-10%] right-[-10%] w-[40vw] h-[40vw] rounded-full bg-blue-900 opacity-20 blur-[120px] animate-pulse-slow" style="animation-delay: 2s;"></div>
-    </div>
-
-    <!-- Main Content wrapper with z-index to sit above background -->
-    <div class="relative z-10 w-full flex flex-col items-center">
-        <Navbar />
-        <main class="flex items-center flex-col w-full">
+  <body id="top" class="flex min-h-screen flex-col">
+    <a class="skip-link" href="#inhalt">Zum Inhalt springen</a>
+    <Navbar />
+    <main id="inhalt" tabindex="-1" class="flex-1 outline-none">
       <slot />
     </main>
     <Footer />
-    </div> <!-- Close main content wrapper -->
   </body>
 </html>
-
-<style>
-    :global(html) {
-        scroll-behavior: smooth;
-    }
-
-    @media (prefers-reduced-motion: reduce) {
-     :global(html) {
-       scroll-behavior: auto;
-     }
-   }
-</style>

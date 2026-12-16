@@ -1,4 +1,5 @@
 ---
+language: en
 title: Decouple Your Code - How to Separate Business Logic from UI  
 description: Learn proven techniques like custom hooks, HOCs and redux to decouple React business logic from UI code for cleaner, more maintainable apps.
 author: "Julian Köhn"

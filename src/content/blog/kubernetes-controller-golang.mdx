@@ -1,0 +1,389 @@
+---
+language: en
+translationKey: cloud-on-kubernetes-1
+series:
+  id: cloud-on-kubernetes
+  part: 1
+title: "Building a cloud on Kubernetes, part 1: The control plane"
+description: "How to build your own cloud provider with Kubernetes as the control plane: a public API, custom resources and an IaaS controller that drives hypervisors such as Proxmox – with current Kubebuilder code."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes logo"
+date: 2026-12-16
+---
+
+import IaasArchitecture from "../../components/diagrams/iaas-architecture.astro";
+
+If you want to run your own cloud today – as a data centre, a systems integrator or for your own public administration – there is no shortage of hypervisors. Proxmox VE has just shipped version 9.3 and is the first choice for many. OpenStack has been running large clouds for years. Underneath, it is almost always KVM. Each of them is good in its own way.
+
+What is missing is rarely the hypervisor. What is missing is the layer on top: an API through which customers order machines and networks, which checks permissions and quotas, records usage for billing – and which makes sure that what was ordered actually runs. Permanently, not just at the moment of ordering.
+
+In this series I build that layer with Kubernetes as the control plane. Not because the virtual machines should run in Kubernetes – they don't – but because Kubernetes is a mature tool for exactly one problem: recording a desired state and pulling the world towards it until it matches.
+
+This first part describes the architecture and builds the core: an IaaS controller in Go, using Kubebuilder v4.16 and controller-runtime v0.25. Platform services (PaaS) such as managed databases are a topic of their own and come later.
+
+## The architecture
+
+<IaasArchitecture lang="en" />
+
+From top to bottom there are four layers:
+
+1. **Public API.** Customers, a portal, a CLI or Terraform talk to a dedicated API service. Its interface is described with OpenAPI: what a virtual machine looks like, what a network looks like, how a virtual private cloud is defined. The service runs inside the Kubernetes cluster. Authentication, authorization, quotas and metering are middlewares every request passes through. The decisions themselves are made by separate services next to it: an identity service (AuthN) checks who is asking, for example via OIDC and tokens. A policy service (AuthZ) decides whether they are allowed to, using roles and policies. Together they form the IAM. To start with, this can be a single service; with a serious IAM concept it pays to split them, because identities and permissions evolve independently. The metering middleware sends usage events to a billing service.
+2. **Custom resources.** The API translates every order into a custom resource – a `VirtualMachine`, a `Network`, a `VPC` – and writes it to the Kubernetes API. The desired state lives in its `spec` field.
+3. **IaaS controller.** The controller watches these resources. It compares the desired with the actual state and applies the difference. It writes the actual state back to the `status` field.
+4. **Hypervisor.** Behind a driver interface sit the actual systems: Proxmox, OpenStack, libvirt. The controller does not know which one it is talking to.
+
+The API reads the status back and passes it on to the customer. A call like “give me a machine with four cores” is therefore not executed immediately but recorded as an order. The API answers with `202 Accepted` and a location where progress can be checked.
+
+## Why this pattern
+
+You could let the API talk to the hypervisor directly. One request, one call to Proxmox, done. That works exactly until something goes wrong – and in a cloud, something is always going wrong. The controller pattern solves a whole set of problems at once.
+
+### One clear source of truth
+
+The custom resource is the binding statement of what should run. Not a row in some API database, not the current state in the hypervisor, not what an admin changed by hand yesterday. More precisely, there are two truths, cleanly separated: the **desired state** lives in `spec` in etcd. The **actual state** lives in the hypervisor and is mirrored into `status`. The controller is the only component that brings the two together.
+
+And this source of truth scales. etcd is a distributed, consistent key-value store using Raft consensus and runs as a cluster of three or five nodes. A single cluster does not carry unlimited data, though: the etcd docs recommend at most 8 GiB, and long before that fills up, the watch cache and `LIST` calls in the API server slow things down. The official Kubernetes thresholds are 150,000 pods per cluster – a good order of magnitude for objects that change often.
+
+So you do not control millions of machines with one huge etcd, but with many small ones: one control plane per cell, for example per region or availability zone. Each cell has its own API server, its own etcd and its own controller. The public API knows which project lives in which cell and routes requests there. Every cell stays small and fast, a failure only hits some customers, and more capacity simply means another cell. The large cloud providers build exactly like this: cells instead of a global monolith.
+
+### Reconciliation instead of event handling
+
+A controller does not process events (“machine created”, “memory increased”) but states. The Kubernetes API conventions call this *level-based* rather than *edge-based*. On every pass the controller asks: what should be? What is? What is missing?
+
+That sounds like a detail, but it is the most important advantage. If the controller misses an event – because it restarted, because the network was down, because three changes arrived within one second – it does not matter. On the next pass it sees the current desired state and works towards it. It never needs to know the intermediate steps.
+
+### Build-up and teardown with finalizers
+
+Reconciliation works in both directions. On **build-up** the controller creates whatever is missing: first the network, then the disk, then the machine. Every step is idempotent, so an interruption halfway is no problem – the next pass continues where the last one stopped.
+
+**Teardown** is harder. When a customer deletes a `VirtualMachine`, the custom resource must not disappear until the machine is really gone from the hypervisor. That is what finalizers are for: an entry in `metadata.finalizers` that stops Kubernetes from deleting the object for good. Kubernetes only sets a `deletionTimestamp`; the controller sees it, cleans up in the hypervisor – machine, disks, IP addresses – and only then removes its finalizer. Without finalizers you get orphaned VMs that cost money and that nobody sees any more.
+
+Dependencies between resources are handled by `ownerReferences`: when a `VPC` is deleted, Kubernetes garbage collection removes its `Network` objects and their machines – and each of them passes through its own finalizer. Teardown happens in the right order without anyone writing a deletion script.
+
+### Drift is detected and corrected
+
+Someone changes a machine directly in the Proxmox UI. A host fails. A script goes wrong. In a classic architecture nobody notices until a customer calls.
+
+The controller checks the actual state in the hypervisor regularly – even without a trigger. If it has drifted, the controller pulls it back to the desired state. This drift correction is not an add-on you have to build; it falls out of the pattern.
+
+What the correction looks like depends on the deviation:
+
+- **Machine stopped but should be running:** start it.
+- **Cores or memory changed by hand:** reset to the spec.
+- **Machine deleted in the hypervisor:** create it again – the stable key shows that it is missing.
+- **Machine with our key but no custom resource:** an orphan. It is torn down after a grace period.
+
+Not every correction should run automatically. Anything that can destroy data, such as shrinking a disk or rebuilding a machine, is better only reported: through a condition like `Drifted=True` with a reason, plus an alert. A human then decides.
+
+### Retrying without repeating yourself
+
+The hypervisor is unreachable right now? The controller puts the item back into its work queue and tries again later, with growing intervals: client-go's default queue waits 5 milliseconds after the first failure and doubles up to 1,000 seconds, capped at 10 items per second overall. Any given resource is only ever processed by one worker at a time. Nobody has to write their own retry logic.
+
+### Status everyone can read
+
+The controller reports progress through standard conditions with `observedGeneration`: it says not just “ready” but also which version of the order that refers to. The API, a dashboard, `kubectl wait` – they all understand the same format.
+
+### Scaling and availability
+
+Several replicas of the controller run side by side; with leader election one of them is active and the others take over if it fails. Within one replica, `MaxConcurrentReconciles` controls how many resources are processed in parallel. If one instance is eventually not enough, resources can be spread across several controllers – controller-runtime does not ship this yet, but there are proven approaches such as [kubernetes-controller-sharding](https://github.com/timebertt/kubernetes-controller-sharding).
+
+### Independent of the hypervisor
+
+The driver interface decouples control from the hypervisor. Proxmox today, OpenStack in a second data centre tomorrow: the API, the resources and the logic stay the same. Only the driver is added.
+
+### The ecosystem for free
+
+RBAC, audit logging, namespaces, `kubectl`, GitOps with Argo CD or Flux for your own operations, envtest for testing against a real API server: all of this works with custom resources without a single extra line of code.
+
+## The limits – and why the API sits in front
+
+Kubernetes is not a database for arbitrary data. If you use this pattern, know its limits. They also explain why a dedicated API sits between the customer and Kubernetes.
+
+- **Don't expose the Kubernetes API directly.** Customers would see Kubernetes paths, namespaces and `kubectl` semantics. For a public cloud, namespaces are a weak tenant boundary. A dedicated API also decouples the public interface from the internal one: the custom resource can change without customers noticing.
+- **Asynchronous is mandatory.** A controller is *eventually consistent*. If you need synchronous answers or transactions across several objects, custom resources are the wrong tool – the Kubernetes documentation says so explicitly. The API must accept orders and report status, not promise results.
+- **etcd has limits.** By default a single request may be at most 1.5 MiB, storage is limited to 2 GiB, and 8 GiB is the suggested maximum. Custom resources fit many small objects that change rarely – machines, networks, volumes. They do not fit usage data. **Metering belongs in a separate store**, for example a time-series database, fed from status transitions.
+- **No secrets in the spec.** Hypervisor credentials belong in a Secret or an external vault, not in the custom resource. Without extra configuration, Secrets are stored unencrypted in etcd – encryption at rest is a must.
+- **The hypervisor has its own pace.** Proxmox runs long operations asynchronously and returns a task ID. The controller must not wait but check back later. And it should limit its parallelism so it does not overload the hypervisor API.
+
+## What already exists
+
+Before building something, look at existing projects. They solve related but different problems:
+
+- **[KubeVirt](https://kubevirt.io/)** runs virtual machines *inside* Kubernetes, on the cluster's nodes. Ideal when VMs and containers should share one platform – not when you want to drive an existing Proxmox or OpenStack estate.
+- **[Cluster API](https://cluster-api.sigs.k8s.io/)** with the [Proxmox provider CAPMOX](https://github.com/ionos-cloud/cluster-api-provider-proxmox) creates Kubernetes clusters on Proxmox. The goal is clusters, not general-purpose machines for customers.
+- **[Crossplane](https://www.crossplane.io/)** follows exactly this pattern for cloud resources of every kind and is a serious alternative to your own controller. There is, however, no maintained Proxmox provider for it.
+- **[kcp](https://www.kcp.io/)** is a Kubernetes-like control plane with separate workspaces for many tenants – interesting once tenant isolation becomes more important.
+
+For a lean IaaS layer of your own on top of an existing hypervisor, a custom controller is often the most direct route. That is what we build now.
+
+## The scaffold with Kubebuilder
+
+[Kubebuilder](https://book.kubebuilder.io/) is still the standard tool for controllers in Go. The current version 4.16 scaffolds projects with controller-runtime v0.25 for Kubernetes 1.37 and requires **Go 1.26** – the quick-start page still lists an older version, the generated `go.mod` does not. The Operator SDK builds on Kubebuilder but lags several versions behind; for plain Go controllers, Kubebuilder is the direct route.
+
+```bash
+kubebuilder init --domain example.cloud --repo example.cloud/iaas-controller
+kubebuilder create api --group compute --version v1alpha1 --kind VirtualMachine --resource --controller
+```
+
+Among other things, this creates:
+
+- `cmd/main.go` – the manager with leader election (`--leader-elect`) and metrics served over HTTPS,
+- `api/v1alpha1/virtualmachine_types.go` – the resource types,
+- `internal/controller/virtualmachine_controller.go` – the controller including an envtest test scaffold,
+- `config/` – CRDs, RBAC and the deployment as Kustomize manifests.
+
+### Describing the resource
+
+The spec contains only what a customer is allowed to order. Validation lives as markers right in the code and ends up in the CRD's OpenAPI schema when generating. Invalid orders are rejected by the Kubernetes API itself.
+
+```go
+// VirtualMachineSpec describes the desired machine.
+type VirtualMachineSpec struct {
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=64
+	Cores int32 `json:"cores"`
+
+	// +kubebuilder:validation:Minimum=512
+	MemoryMiB int32 `json:"memoryMiB"`
+
+	// Name of the image from the catalogue, e.g. "debian-13".
+	// +kubebuilder:validation:MinLength=1
+	Image string `json:"image"`
+
+	// Network the machine is attached to.
+	// +optional
+	NetworkRef string `json:"networkRef,omitempty"`
+
+	// +kubebuilder:validation:Enum=Running;Stopped
+	// +kubebuilder:default=Running
+	// +optional
+	PowerState string `json:"powerState,omitempty"`
+}
+
+// VirtualMachineStatus describes what the controller actually found.
+type VirtualMachineStatus struct {
+	// Identifier of the machine in the hypervisor.
+	// +optional
+	ProviderID string `json:"providerID,omitempty"`
+
+	// +optional
+	IPAddresses []string `json:"ipAddresses,omitempty"`
+
+	// Spec generation this status refers to.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+```
+
+On the type itself, two more markers enable a separate status subresource and readable `kubectl get` output:
+
+```go
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Cores",type=integer,JSONPath=`.spec.cores`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+```
+
+The status subresource matters: spec and status are written and authorized separately. The public API may change the spec, but only the controller writes the status.
+
+### The driver interface
+
+The controller knows no hypervisor, only an interface. Part 2 of this series builds the Proxmox driver.
+
+```go
+package driver
+
+import (
+	"context"
+	"errors"
+
+	computev1alpha1 "example.cloud/iaas-controller/api/v1alpha1"
+)
+
+var ErrNotFound = errors.New("machine not found")
+
+// Machine is the actual state of a machine in the hypervisor.
+type Machine struct {
+	ID        string
+	Cores     int32
+	MemoryMiB int32
+	Running   bool
+	IPs       []string
+}
+
+type Driver interface {
+	// Lookup finds a machine by a stable key.
+	Lookup(ctx context.Context, key string) (*Machine, error)
+	// Create creates a machine and labels it with the key.
+	Create(ctx context.Context, key string, spec computev1alpha1.VirtualMachineSpec) (*Machine, error)
+	Update(ctx context.Context, id string, spec computev1alpha1.VirtualMachineSpec) error
+	Delete(ctx context.Context, id string) error
+}
+```
+
+The **stable key** is the least conspicuous and most important part. Suppose the controller creates the machine and crashes before it can write the `providerID` into the status. Without a key, the next pass would create a second machine. With a key – we use the custom resource's `UID`, which Kubernetes assigns uniquely to every object – it finds the machine it already created. Proxmox can store this key as a tag on the VM, for example. That makes every step **idempotent**: it may run any number of times and the result stays the same.
+
+### The reconcile loop
+
+```go
+const finalizer = "compute.example.cloud/cleanup"
+
+func (r *VirtualMachineReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var vm computev1alpha1.VirtualMachine
+	if err := r.Get(ctx, req.NamespacedName, &vm); err != nil {
+		// Already gone: nothing to do.
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	key := string(vm.UID)
+
+	// Deletion: clean up in the hypervisor first, then remove the finalizer.
+	if !vm.DeletionTimestamp.IsZero() {
+		if !controllerutil.ContainsFinalizer(&vm, finalizer) {
+			return ctrl.Result{}, nil
+		}
+		machine, err := r.Driver.Lookup(ctx, key)
+		switch {
+		case err == nil:
+			if err := r.Driver.Delete(ctx, machine.ID); err != nil {
+				return ctrl.Result{}, err
+			}
+		case !errors.Is(err, driver.ErrNotFound):
+			return ctrl.Result{}, err
+		}
+		controllerutil.RemoveFinalizer(&vm, finalizer)
+		return ctrl.Result{}, r.Update(ctx, &vm)
+	}
+
+	// Without a finalizer the resource could vanish before the machine is gone.
+	if controllerutil.AddFinalizer(&vm, finalizer) {
+		if err := r.Update(ctx, &vm); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	// Read the actual state – or create the machine.
+	machine, err := r.Driver.Lookup(ctx, key)
+	if errors.Is(err, driver.ErrNotFound) {
+		machine, err = r.Driver.Create(ctx, key, vm.Spec)
+	}
+	if err != nil {
+		r.setReady(&vm, metav1.ConditionFalse, "HypervisorError", err.Error())
+		_ = r.Status().Update(ctx, &vm)
+		return ctrl.Result{}, err // back into the queue, with backoff
+	}
+
+	// Drift: if the actual state differs from the spec, correct it.
+	if machine.Cores != vm.Spec.Cores || machine.MemoryMiB != vm.Spec.MemoryMiB ||
+		machine.Running != (vm.Spec.PowerState != "Stopped") {
+		if err := r.Driver.Update(ctx, machine.ID, vm.Spec); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	vm.Status.ProviderID = machine.ID
+	vm.Status.IPAddresses = machine.IPs
+	vm.Status.ObservedGeneration = vm.Generation
+	r.setReady(&vm, metav1.ConditionTrue, "Reconciled", "machine matches the spec")
+	if err := r.Status().Update(ctx, &vm); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// Check back regularly even without changes – this is how drift is noticed.
+	return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+}
+
+func (r *VirtualMachineReconciler) setReady(vm *computev1alpha1.VirtualMachine, status metav1.ConditionStatus, reason, msg string) {
+	meta.SetStatusCondition(&vm.Status.Conditions, metav1.Condition{
+		Type:               "Ready",
+		Status:             status,
+		Reason:             reason,
+		Message:            msg,
+		ObservedGeneration: vm.Generation,
+	})
+}
+```
+
+A few things that are easy to miss in this loop:
+
+- **There is no “create” case.** The loop always asks the hypervisor first. Whether the resource is brand new or has existed for months makes no difference.
+- **The finalizer** keeps Kubernetes from deleting the resource while the machine is still running in the hypervisor. Otherwise you get orphans that cost money and that nobody sees anymore.
+- **`RequeueAfter`** is the drift detection. The older `Requeue` field has been deprecated since controller-runtime v0.21; new Kubebuilder scaffolds only use `RequeueAfter`.
+- **Returning the error** is enough. The work queue takes care of retries and backoff.
+
+For larger resources, server-side apply is worth it. controller-runtime has supported it natively since v0.22 (`client.Apply`), and Kubebuilder prepares it with `create api --ssa`. For getting started, a plain `Update` is enough.
+
+### Registering the controller
+
+```go
+func (r *VirtualMachineReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&computev1alpha1.VirtualMachine{},
+			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 4}).
+		Named("virtualmachine").
+		Complete(r)
+}
+```
+
+The `GenerationChangedPredicate` makes the controller react only to spec changes, not to each of its own status updates – for custom resources with a status subresource, only a spec change bumps the `generation`. The drift check still runs, via `RequeueAfter`. `MaxConcurrentReconciles` limits how many machines are processed at once – and therefore how hard the controller hits the hypervisor.
+
+You can try it locally against any cluster, kind for example:
+
+```bash
+make manifests   # generate CRDs and RBAC from the markers
+make install     # install the CRDs into the cluster
+make run         # run the controller locally
+```
+
+## The API in front
+
+The public API is deliberately narrow. An excerpt from the OpenAPI specification:
+
+```yaml
+paths:
+  /v1/projects/{project}/virtual-machines:
+    post:
+      summary: Order a virtual machine
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VirtualMachine" }
+      responses:
+        "202":
+          description: Order accepted; status at the returned location
+components:
+  schemas:
+    VirtualMachine:
+      type: object
+      required: [cores, memoryMiB, image]
+      properties:
+        cores: { type: integer, minimum: 1, maximum: 64 }
+        memoryMiB: { type: integer, minimum: 512 }
+        image: { type: string }
+        network: { type: string }
+```
+
+For every call the API checks who is asking and whether they are allowed to, whether the project's quota suffices – and then creates the custom resource in the project's namespace. A `GET` reads the resource's status and translates it into the public shape. The API derives metering from status transitions: from when did a machine run, and with how many cores? That data lands in a separate store, not in etcd.
+
+That the public interface and the custom resource are two different schemas is intentional. The internal resource can grow from `v1alpha1` to `v1` without anything changing for customers.
+
+## What comes next
+
+This part built the control plane. The next parts fill it in:
+
+- **Part 2** builds the Proxmox driver: API tokens, asynchronous tasks, tags as stable keys – and how the same interface takes on OpenStack or libvirt.
+- **Part 3** adds networks and virtual private clouds as resources of their own, with dependencies between them.
+- **Part 4** is about the public API: tenants, permissions, quotas and metering.
+- **Part 5** goes into operations: drift, upgrades, sharding and what happens when a hypervisor fails.

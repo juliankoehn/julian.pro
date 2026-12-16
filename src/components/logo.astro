@@ -1,0 +1,46 @@
+---
+/**
+ * Logo: J und K auf dem Signalgelb-Schild. Der obere Arm des K ist ein
+ * Wegweiser-Pfeil nach rechts oben, der Fuß des J weist nach links unten.
+ */
+interface Props {
+    size?: number;
+    class?: string;
+    /** "signal" = Tinte auf Gelb (Standard), "ink" = Gelb auf Tinte */
+    variant?: "signal" | "ink";
+}
+
+const { size = 40, class: className, variant = "signal" } = Astro.props;
+const ground = variant === "signal" ? "var(--signal)" : "var(--ink)";
+const stroke = variant === "signal" ? "var(--ink)" : "var(--signal)";
+const clipId = `jk-clip-${Math.random().toString(36).slice(2, 8)}`;
+---
+
+<svg
+    xmlns="http://www.w3.org/2000/svg"
+    viewBox="0 0 48 48"
+    width={size}
+    height={size}
+    class={className}
+    aria-hidden="true"
+    focusable="false"
+>
+    <defs>
+        <clipPath id={clipId}><rect x="0" y="0" width="48" height="38"></rect></clipPath>
+    </defs>
+    <rect width="48" height="48" rx="5" fill={ground}></rect>
+    <g
+        fill="none"
+        stroke={stroke}
+        stroke-width="6"
+        stroke-linejoin="miter"
+        stroke-miterlimit="10"
+        clip-path={`url(#${clipId})`}
+    >
+        <path d="M14 9V30.5L4 40.5"></path>
+        <path d="M25 9V38"></path>
+        <path d="M25 25L43 43"></path>
+        <path d="M25 25L39.5 10.5"></path>
+        <path d="M31 10H40V19"></path>
+    </g>
+</svg>

@@ -1,0 +1,202 @@
+---
+/**
+ * Architektur der IaaS-Steuerungsebene (Serie „Eine Cloud auf Kubernetes bauen“, Teil 1).
+ * Senkrecht gezeichnet, damit es in der Lesebreite und auf dem Handy lesbar bleibt.
+ * Der Text im Artikel beschreibt denselben Ablauf; das SVG ist zusätzlich per <title>/<desc> beschriftet.
+ */
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "Architektur: Vom API-Request zur virtuellen Maschine",
+        desc: "Kunden und Tools rufen eine Public API auf, die per OpenAPI beschrieben ist. Middlewares in der API erledigen Authentication, Authorization, Quotas und Metering. Für AuthN fragt die API einen Identity-Service, für AuthZ einen Policy-Service; beide bilden zusammen das IAM und können ein Dienst oder zwei getrennte sein. Usage-Events gehen an einen Billing-Service. Danach schreibt die API den Desired State als Custom Resource in die Kubernetes-API. Der IaaS-Controller watcht diese Ressourcen, gleicht Desired State und Actual State ab und setzt Änderungen über einen Driver im Hypervisor um. Den Actual State schreibt er in das Status-Feld zurück, das die API wieder ausliefert.",
+        clients: "Kunden & Tools",
+        clientsSub: "Portal · CLI · Terraform",
+        api: "Public API",
+        apiSub: "OpenAPI-Spec · Middlewares",
+        apiTags: ["AuthN", "AuthZ", "Quotas", "Metering"],
+        iam: "IAM",
+        iamNote: "ein Service oder zwei getrennte",
+        authn: "Identity-Service",
+        authnSub: "AuthN · OIDC, Tokens",
+        authz: "Policy-Service",
+        authzSub: "AuthZ · Rollen, Policies",
+        billing: "Billing-Service",
+        billingSub: "Usage-Events",
+        kube: "Kubernetes-API & etcd",
+        kubeSub: "Custom Resources",
+        kinds: "VirtualMachine · Network · VPC",
+        specStatus: "spec = Desired State · status = Actual State",
+        ctrl: "IaaS-Controller",
+        ctrlSub: "Reconcile-Loop · Driver-Interface",
+        hv: "Hypervisor",
+        hvSub: "Proxmox · OpenStack · libvirt/KVM",
+        desired: "Desired",
+        status: "Status",
+        watch: "Watch",
+    },
+    en: {
+        title: "Architecture: from API call to virtual machine",
+        desc: "Customers and tools call a public API described by an OpenAPI specification. Middlewares in the API handle authentication, authorization, quotas and metering. For AuthN the API asks an identity service, for AuthZ a policy service; together they form the IAM and can be one service or two separate ones. Usage events go to a billing service. The API then writes the desired state as a custom resource into the Kubernetes API. The IaaS controller watches these resources, compares desired and actual state and applies changes in the hypervisor through a driver. It writes the actual state back into the status field, which the API serves again.",
+        clients: "Customers & tools",
+        clientsSub: "Portal · CLI · Terraform",
+        api: "Public API",
+        apiSub: "OpenAPI spec · middlewares",
+        apiTags: ["AuthN", "AuthZ", "Quotas", "Metering"],
+        iam: "IAM",
+        iamNote: "one service or two separate ones",
+        authn: "Identity service",
+        authnSub: "AuthN · OIDC, tokens",
+        authz: "Policy service",
+        authzSub: "AuthZ · roles, policies",
+        billing: "Billing service",
+        billingSub: "usage events",
+        kube: "Kubernetes API & etcd",
+        kubeSub: "Custom resources",
+        kinds: "VirtualMachine · Network · VPC",
+        specStatus: "spec = desired · status = actual",
+        ctrl: "IaaS controller",
+        ctrlSub: "Reconcile loop · driver interface",
+        hv: "Hypervisor",
+        hvSub: "Proxmox · OpenStack · libvirt/KVM",
+        desired: "desired",
+        status: "status",
+        watch: "watches",
+    },
+}[lang];
+
+const id = `iaas-${lang}`;
+---
+
+<figure class="diagram" lang={lang}>
+    <div class="diagram-scroll" tabindex="0" role="region" aria-label={t.title}>
+    <svg
+        viewBox="0 0 890 800"
+        role="img"
+        aria-labelledby={`${id}-t ${id}-d`}
+        xmlns="http://www.w3.org/2000/svg"
+    >
+        <title id={`${id}-t`}>{t.title}</title>
+        <desc id={`${id}-d`}>{t.desc}</desc>
+        <defs>
+            <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+            </marker>
+        </defs>
+
+        <g font-family="inherit" fill="var(--ink)">
+            <!-- 1 Kunden -->
+            <rect x="250" y="16" width="400" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="3"></rect>
+            <text x="450" y="50" text-anchor="middle" font-size="22" font-weight="800">{t.clients}</text>
+            <text x="450" y="76" text-anchor="middle" font-size="16" fill="var(--slate)">{t.clientsSub}</text>
+
+            <!-- 2 API mit Middlewares -->
+            <rect x="250" y="150" width="400" height="128" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="3"></rect>
+            <text x="450" y="184" text-anchor="middle" font-size="22" font-weight="800">{t.api}</text>
+            <text x="450" y="208" text-anchor="middle" font-size="16" fill="var(--slate)">{t.apiSub}</text>
+            {
+                t.apiTags.map((tag, i) => {
+                    const x = 264 + i * 94;
+                    return (
+                        <g>
+                            <rect x={x} y="228" width="90" height="30" rx="4" fill="var(--wash)"></rect>
+                            <text x={x + 45} y="248" text-anchor="middle" font-size="14" font-weight="700">{tag}</text>
+                        </g>
+                    );
+                })
+            }
+
+            <!-- IAM links: ein Service oder zwei getrennte -->
+            <rect x="6" y="128" width="216" height="168" rx="8" fill="none" stroke="var(--ink)" stroke-width="2" stroke-dasharray="6 5"></rect>
+            <text x="18" y="120" font-size="15" font-weight="800">{t.iam}</text>
+            <rect x="18" y="140" width="192" height="64" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+            <text x="114" y="167" text-anchor="middle" font-size="17" font-weight="800">{t.authn}</text>
+            <text x="114" y="190" text-anchor="middle" font-size="14" fill="var(--slate)">{t.authnSub}</text>
+            <rect x="18" y="220" width="192" height="64" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+            <text x="114" y="247" text-anchor="middle" font-size="17" font-weight="800">{t.authz}</text>
+            <text x="114" y="270" text-anchor="middle" font-size="14" fill="var(--slate)">{t.authzSub}</text>
+            <text x="114" y="318" text-anchor="middle" font-size="13" fill="var(--slate)">{t.iamNote}</text>
+            <line x1="250" y1="172" x2="216" y2="172" stroke="var(--ink)" stroke-width="2.5" marker-end={`url(#${id}-a)`}></line>
+            <line x1="250" y1="252" x2="216" y2="252" stroke="var(--ink)" stroke-width="2.5" marker-end={`url(#${id}-a)`}></line>
+
+            <!-- Billing rechts -->
+            <rect x="684" y="180" width="200" height="68" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+            <text x="784" y="208" text-anchor="middle" font-size="17" font-weight="800">{t.billing}</text>
+            <text x="784" y="232" text-anchor="middle" font-size="14" fill="var(--slate)">{t.billingSub}</text>
+            <line x1="650" y1="214" x2="678" y2="214" stroke="var(--ink)" stroke-width="2.5" marker-end={`url(#${id}-a)`}></line>
+
+            <!-- 3 Kubernetes -->
+            <rect x="250" y="336" width="400" height="140" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="3"></rect>
+            <text x="450" y="370" text-anchor="middle" font-size="22" font-weight="800">{t.kube}</text>
+            <text x="450" y="396" text-anchor="middle" font-size="16" fill="var(--slate)">{t.kubeSub}</text>
+            <text x="450" y="426" text-anchor="middle" font-size="17" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.kinds}</text>
+            <text x="450" y="456" text-anchor="middle" font-size="15" fill="var(--slate)">{t.specStatus}</text>
+
+            <!-- 4 Controller: das Thema dieses Teils -->
+            <rect x="250" y="534" width="400" height="96" rx="6" fill="var(--signal)" stroke="var(--ink)" stroke-width="3"></rect>
+            <text x="450" y="572" text-anchor="middle" font-size="22" font-weight="800">{t.ctrl}</text>
+            <text x="450" y="600" text-anchor="middle" font-size="16">{t.ctrlSub}</text>
+
+            <!-- 5 Hypervisor -->
+            <rect x="250" y="688" width="400" height="92" rx="6" fill="var(--ink)"></rect>
+            <text x="450" y="726" text-anchor="middle" font-size="22" font-weight="800" fill="var(--paper)">{t.hv}</text>
+            <text x="450" y="754" text-anchor="middle" font-size="16" fill="var(--paper)">{t.hvSub}</text>
+
+            <!-- Desired nach unten (links), Status nach oben (rechts) -->
+            {
+                [
+                    [92, 150],
+                    [278, 336],
+                    [476, 534],
+                    [630, 688],
+                ].map(([y1, y2], i) => (
+                    <g>
+                        <line x1="400" y1={y1 + 4} x2="400" y2={y2 - 6} stroke="var(--ink)" stroke-width="3" marker-end={`url(#${id}-a)`}></line>
+                        {i < 3 && (
+                            <line x1="500" y1={y2 - 4} x2="500" y2={y1 + 8} stroke="var(--ink)" stroke-width="3" stroke-dasharray="7 6" marker-end={`url(#${id}-a)`}></line>
+                        )}
+                    </g>
+                ))
+            }
+            <text x="388" y="126" text-anchor="end" font-size="14" font-weight="700">{t.desired}</text>
+            <text x="512" y="126" font-size="14" font-weight="700">{t.status}</text>
+            <text x="388" y="312" text-anchor="end" font-size="14" font-weight="700">{t.desired}</text>
+            <text x="512" y="312" font-size="14" font-weight="700">{t.status}</text>
+            <text x="388" y="510" text-anchor="end" font-size="14" font-weight="700">{t.watch}</text>
+            <text x="512" y="510" font-size="14" font-weight="700">{t.status}</text>
+            <text x="388" y="664" text-anchor="end" font-size="14" font-weight="700">{t.desired}</text>
+        </g>
+    </svg>
+    </div>
+    <figcaption>{t.title}</figcaption>
+</figure>
+
+<style>
+    .diagram {
+        margin: 2.5rem 0;
+    }
+
+    .diagram-scroll {
+        overflow-x: auto;
+    }
+
+    .diagram svg {
+        display: block;
+        width: 100%;
+        min-width: 40rem;
+        height: auto;
+        max-width: 46rem;
+        margin-inline: auto;
+    }
+
+    .diagram figcaption {
+        margin-top: 0.75rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+</style>

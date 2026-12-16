@@ -3,7 +3,7 @@ export const config = {
         title: 'Julian Köhn',
         baseUrl: "https://julian.pro",
         basePath: "/",
-        defaultLang: "en",
+        defaultLang: "de",
         pageSize: 9,
     },
     contact: {
@@ -12,21 +12,25 @@ export const config = {
     metadata: {},
 }
 
-export const primaryNav = [
-    {
-        name: 'Home',
-        to: '/#top'
-    },
-    {
-        name: 'About',
-        to: '/about'
-    },
-    {
-        name: 'Cases',
-        to: '/cases'
-    },
-    {
-        name: 'Insights',
-        to: '/blog'
-    }
+export const person = {
+    name: "Julian Köhn",
+    role: "Geschäftsführer & CTO",
+    email: "me@julian.pro",
+    linkedin: "https://www.linkedin.com/in/julian-koehn",
+    github: "https://github.com/juliankoehn",
+    kopexa: "https://kopexa.com",
+    rss: "/blog-feed.xml",
+}
+
+export type NavTarget = {
+    name: string
+    to: string
+    icon: "person" | "work" | "texts" | "mail"
+}
+
+export const primaryNav: NavTarget[] = [
+    { name: 'Über mich', to: '/about', icon: 'person' },
+    { name: 'Arbeit', to: '/cases', icon: 'work' },
+    { name: 'Texte', to: '/blog', icon: 'texts' },
+    { name: 'Kontakt', to: '/contact', icon: 'mail' },
 ]

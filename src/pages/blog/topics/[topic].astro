@@ -1,44 +1,43 @@
 ---
 import type { GetStaticPaths } from "astro";
 import Layout from "@/layouts/layout.astro";
+import PageSign from "@/components/page-sign.astro";
+import PostBoard from "@/components/post-board.astro";
+import TopicList from "@/components/topic-list.astro";
 import { getTaxonomy } from "@/lib/taxonomy-parser.astro";
-import { getSinglePage } from '@/lib/content-parser.astro';
+import { getSinglePage } from "@/lib/content-parser.astro";
 import taxonomyFilter from "@/lib/utils/taxonomy-filter";
-import BlogListHeader from '@/components/blog-list-header.astro';
-import BlogPost from '@/components/blog-post.astro';
+import { sortByDate } from "@/lib/utils/sort";
+import { toPostRows, withoutTranslations } from "@/lib/utils/posts";
+import { countTopics } from "@/lib/utils/topics";
 
 export const getStaticPaths = (async () => {
-    const categories = await getTaxonomy(
-        "blog",
-        "topics"
-    );
-
-    return categories.map((category) => {
-        return {
-            params: { topic: category },
-        };
-    });
+    const topics = await getTaxonomy("blog", "topics");
+    return topics.map((topic) => ({ params: { topic } }));
 }) satisfies GetStaticPaths;
 
 const { topic } = Astro.params;
 const posts = await getSinglePage("blog");
-const filterByCategories = taxonomyFilter(posts, "topics", topic!);
-
+const filtered = sortByDate(taxonomyFilter(posts, "topics", topic!));
+const rows = await toPostRows(withoutTranslations(filtered), posts);
+const topics = countTopics(posts).filter((t) => t.count > 1 || t.name === topic);
 ---
 
-<Layout title={topic}>
-    <BlogListHeader />
-    <section class="w-full px-5vw relative">
-    <div
-      class="relative grid grid-cols-4 gap-x-4 md:grid-cols-8 lg:grid-cols-12 lg:gap-x-6 mx-auto max-w-7xl mb-64"
-    >
-      {
-        filterByCategories.map((post) => (
-          <div class="col-span-4 mb-10 flex">
-            <BlogPost url={`/blog/${post.slug}`} title={post.data.title} date={post.data.date} image={post.data.image} description={post.data.description} />
-          </div>
-        ))
-      }
+<Layout title={`Texte zu ${topic}`} description={`Artikel von Julian Köhn zum Thema ${topic}.`}>
+    <PageSign
+        title={topic!}
+        icon="texts"
+        long
+        back={{ href: "/blog", label: "Alle Texte" }}
+        lead={`${rows.length} Artikel zu diesem Thema.`}
+    />
+
+    <div class="wrap py-14 sm:py-20">
+        <PostBoard posts={rows} headingLevel="h2" showDescription />
+
+        <section aria-labelledby="weitere" class="mt-20">
+            <h2 id="weitere" class="text-xl font-extrabold mb-4 tracking-[-0.01em]">Weitere Themen</h2>
+            <TopicList topics={topics} current={topic} />
+        </section>
     </div>
-  </section>
 </Layout>

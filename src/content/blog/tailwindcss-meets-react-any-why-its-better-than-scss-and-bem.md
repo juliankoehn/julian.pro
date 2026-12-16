@@ -1,4 +1,5 @@
 ---
+language: de
 title: "Entfessle die Macht von Tailwind CSS in React-Projekten: Eine vergleichende Analyse mit BEM, SCSS, CSS und CSS-Modulen"
 description: Erfahre in diesem Artikel, wie du Tailwind CSS in React-Projekten effektiv einsetzen kannst und vergleiche es mit anderen beliebten Styling-Ansätzen wie BEM, SCSS, CSS und CSS-Modulen.
 author: "Julian Köhn"

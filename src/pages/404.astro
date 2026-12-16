@@ -1,0 +1,35 @@
+---
+import Layout from "@/layouts/layout.astro";
+import PageSign from "@/components/page-sign.astro";
+import Pictogram from "@/components/pictogram.astro";
+import { primaryNav } from "@/config";
+---
+
+<Layout title="Seite nicht gefunden" index={false}>
+    <PageSign
+        title="Falsch abgebogen."
+        lead="Diese Seite gibt es nicht (mehr). Von hier aus geht es weiter:"
+    />
+    <div class="wrap py-14 sm:py-20">
+        <ul class="board" role="list">
+            <li>
+                <a href="/" class="board-row">
+                    <Pictogram name="arrow-left" size={30} />
+                    <span class="text-xl font-extrabold">Zur Startseite</span>
+                    <span />
+                </a>
+            </li>
+            {
+                primaryNav.map((item) => (
+                    <li>
+                        <a href={item.to} class="board-row">
+                            <Pictogram name={item.icon} size={30} />
+                            <span class="text-xl font-extrabold">{item.name}</span>
+                            <Pictogram name="arrow" size={26} class="arrow-go" />
+                        </a>
+                    </li>
+                ))
+            }
+        </ul>
+    </div>
+</Layout>

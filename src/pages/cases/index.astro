@@ -1,58 +1,75 @@
 ---
-import Pagination from '@/components/pagination.astro';
-import UseCaseCard from '@/components/use-case-card.astro';
 import Layout from "@/layouts/layout.astro";
+import PageSign from "@/components/page-sign.astro";
+import Pictogram from "@/components/pictogram.astro";
+import { getSinglePage } from "@/lib/content-parser.astro";
 
-import { getSinglePage } from '@/lib/content-parser.astro';
-import { slugify } from '@/lib/utils/slugify';
-import { sortByDate } from '@/lib/utils/sort';
-
-const PAGE_SIZE = 6;
-
-const posts = await getSinglePage("cases")
-const sortedPosts = sortByDate(posts)
-
-const totalPages: number = Math.ceil(posts.length / PAGE_SIZE);
-const currentPosts = sortedPosts.slice(0, PAGE_SIZE);
+const cases = await getSinglePage("cases");
+// Laufende Projekte zuerst, dann nach Startjahr absteigend
+const startYear = (laufzeit: string) => Number(laufzeit.match(/\d{4}/)?.[0] ?? 0);
+const isOngoing = (laufzeit: string) => /laufend|heute|seit/i.test(laufzeit);
+cases.sort(
+    (a, b) =>
+        Number(isOngoing(b.data.laufzeit)) - Number(isOngoing(a.data.laufzeit)) ||
+        startYear(b.data.laufzeit) - startYear(a.data.laufzeit),
+);
 ---
 
-<Layout title={`Cases`} >
-    <section class="w-full px-5vw py-24 sm:py-32">
-        <div class="max-w-8xl mx-auto w-full">
-            <h1 class="text-3xl font-bold tracking-tight text-primary sm:text-4xl">
-                <span class="block font-display text-base font-semibold text-secondary">My work</span>
-                <span class="sr-only"> - </span>
-                <span class="text-3xl sm:text-4xl mt-6 max-w-5xl font-display">Konzepte durch Praxisbeispiele zum Leben erwecken</span>
-            </h1>
-            <p class="text-primary max-w-xl leading-7 mt-6">
-                Meine Fallstudien demonstrieren meinen strategischen Ansatz bei der Entwicklung digitaler Produkte, Marken und Kampagnen. Diese konkreten Beispiele heben die Lösungen hervor, die ich implementiert habe, um komplexe Business-Herausforderungen in verschiedenen Branchen zu meistern.
-            </p>
-        </div>
-    </section>
+<Layout
+    title="Arbeit"
+    description="Ausgewählte Projekte von Julian Köhn: Architektur, Teamleitung und Produktentwicklung."
+>
+    <PageSign
+        title="Arbeit"
+        icon="work"
+        lead="Ausgewählte Projekte, in denen ich Architektur, Team oder ganze Produkte verantwortet habe."
+    />
 
-    <section class="w-full px-5vw relative">
-        <div
-            class="relative grid grid-cols-4 gap-x-4 md:grid-cols-8 lg:grid-cols-12 lg:gap-x-6 mx-auto max-w-8xl mb-64"
-        >
-            <div class="col-span-full">
-                <h2 class="font-display text-2xl font-semibold">Case studies</h2>
-            </div>
-            
-        {
-            currentPosts.map((post) => (
-            <div class="col-span-full mt-10">
-                <UseCaseCard url={`/cases/${post.slug}`} item={post.data} />
-            </div>
-            ))
-        }
-
-        <div class="col-span-full">
-            <Pagination
-                section={"blog"}
-                currentPage={1}
-                totalPages={totalPages}
-            />
-        </div>
-        </div>
-  </section>
+    <div class="wrap py-14 sm:py-20">
+        <ul class="board" role="list">
+            {
+                cases.map((c) => (
+                    <li>
+                        <a href={`/cases/${c.slug}`} class="board-row case-row">
+                            <span class="case-client">
+                                <span class="block text-[clamp(1.375rem,2.4vw,1.75rem)] font-extrabold leading-tight tracking-[-0.015em]">
+                                    {c.data.kunde}
+                                </span>
+                                <span class="board-meta tnum mt-1 block font-bold">{c.data.laufzeit}</span>
+                            </span>
+                            <span class="case-body min-w-0">
+                                <h2 class="text-[1.1875rem] sm:text-[1.3125rem] font-bold leading-[1.25] tracking-[-0.01em]">
+                                    {c.data.title}
+                                </h2>
+                                <span class="board-meta mt-1.5 block max-w-[64ch] leading-snug">{c.data.description}</span>
+                                <span class="board-meta mt-2 block text-[0.9375rem]">
+                                    {[...new Set([c.data.branche, ...c.data.tags])].filter((t) => t && t.trim() !== "-").slice(0, 5).join(" · ")}
+                                </span>
+                            </span>
+                            <span class="case-arrow hidden sm:block">
+                                <Pictogram name="arrow" size={30} class="arrow-go" />
+                            </span>
+                        </a>
+                    </li>
+                ))
+            }
+        </ul>
+    </div>
 </Layout>
+
+<style>
+    .case-row {
+        grid-template-columns: minmax(0, 1fr);
+        row-gap: 0.75rem;
+        align-items: start;
+        padding-block: 1.5rem;
+    }
+
+    @media (min-width: 768px) {
+        .case-row {
+            grid-template-columns: 16rem minmax(0, 1fr) 2.5rem;
+            column-gap: 2rem;
+            padding: 1.75rem 1rem;
+        }
+    }
+</style>
