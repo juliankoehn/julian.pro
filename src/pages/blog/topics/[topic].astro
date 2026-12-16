@@ -8,7 +8,7 @@ import { getTaxonomy } from "@/lib/taxonomy-parser.astro";
 import { getSinglePage } from "@/lib/content-parser.astro";
 import taxonomyFilter from "@/lib/utils/taxonomy-filter";
 import { sortByDate } from "@/lib/utils/sort";
-import { toPostRows } from "@/lib/utils/posts";
+import { toPostRows, withoutTranslations } from "@/lib/utils/posts";
 import { countTopics } from "@/lib/utils/topics";
 
 export const getStaticPaths = (async () => {
@@ -19,7 +19,7 @@ export const getStaticPaths = (async () => {
 const { topic } = Astro.params;
 const posts = await getSinglePage("blog");
 const filtered = sortByDate(taxonomyFilter(posts, "topics", topic!));
-const rows = await toPostRows(filtered);
+const rows = await toPostRows(withoutTranslations(filtered), posts);
 const topics = countTopics(posts).filter((t) => t.count > 1 || t.name === topic);
 ---
 

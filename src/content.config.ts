@@ -51,6 +51,12 @@ const blogCollection = defineCollection({
         author: z.string(),
         date: z.coerce.date(),
         language: z.enum(['de', 'en']).default('de'),
+        // Gleicher Schlüssel = gleicher Text in der anderen Sprache
+        translationKey: z.string().optional(),
+        // Teil einer Serie (siehe src/data/series.ts)
+        series: z.object({ id: z.string(), part: z.number().int().positive() }).optional(),
+        // Datum der letzten inhaltlichen Überarbeitung
+        updated: z.coerce.date().optional(),
         topics: z.array(z.string()),
         image: z.object({
             url: image(),

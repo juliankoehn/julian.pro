@@ -41,7 +41,7 @@ Unser Hoster erhebt in sog. Logfiles folgende Daten, die dein Browser übermitte
 
 Das ist erforderlich, um unsere Website anzuzeigen und die Stabilität und Sicherheit zu gewährleisten. Dies entspricht unserem berechtigten Interesse im Sinne des Art. 6 Abs. 1 S. 1 lit. f DSGVO.
 
-Es erfolgt kein Tracking, und wir haben auf diese Daten keinen direkten Zugriff, sondern erhalten lediglich eine anonymisierte, statistische Zusammenfassung. Diese beinhaltet die Adresse der vorher besuchten Seite, die Häufigkeit der jeweils aufgerufenen Seiten und die Anzahl eindeutiger Besucher. Diese Daten führen wir nicht mit anderen Daten zusammen.
+Darüber hinaus erfolgt kein Tracking: Diese Website bindet keine Analyse- oder Statistikdienste ein, lädt keine Skripte von Drittanbietern und setzt keine Cookies. Auf die Server-Logfiles des Hosters haben wir keinen Zugriff, und wir führen diese Daten nicht mit anderen Daten zusammen.
 
 Wir setzen für die Zurverfügungstellung unserer Website folgenden Hoster ein:
 

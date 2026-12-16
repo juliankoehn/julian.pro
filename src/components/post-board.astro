@@ -41,10 +41,16 @@ const Heading = headingLevel;
                             </span>
                         )}
                         <span class="board-meta mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.9375rem]">
-                            {post.language === "en" && (
-                                <span class="lang-tag" title="Artikel auf Englisch">
-                                    EN<span class="visually-hidden"> – Artikel auf Englisch</span>
+                            {post.languages.length > 1 ? (
+                                <span class="lang-tag" title="Auf Deutsch und Englisch">
+                                    DE · EN<span class="visually-hidden"> – auf Deutsch und Englisch</span>
                                 </span>
+                            ) : (
+                                post.language === "en" && (
+                                    <span class="lang-tag" title="Artikel auf Englisch">
+                                        EN<span class="visually-hidden"> – Artikel auf Englisch</span>
+                                    </span>
+                                )
                             )}
                             <span>{post.topics.slice(0, 3).join(" · ")}</span>
                         </span>

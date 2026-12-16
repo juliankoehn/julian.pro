@@ -6,7 +6,8 @@ import Pictogram from "@/components/pictogram.astro";
 import type { CollectionEntry } from "astro:content";
 import { getSinglePage } from "@/lib/content-parser.astro";
 import { sortByDate } from "@/lib/utils/sort";
-import { formatDate, toPostRows } from "@/lib/utils/posts";
+import { formatDate, toPostRows, withoutTranslations } from "@/lib/utils/posts";
+import { getSeries } from "@/data/series";
 import { person } from "@/config";
 
 export async function getStaticPaths() {
@@ -20,22 +21,55 @@ export async function getStaticPaths() {
 type Props = { entry: CollectionEntry<"blog"> };
 
 const { entry } = Astro.props;
-const posts = sortByDate(await getSinglePage("blog"));
+const allPosts = await getSinglePage("blog");
+const posts = sortByDate(withoutTranslations(allPosts));
+const key = entry.data.translationKey;
+const translation = key ? allPosts.find((p) => p.data.translationKey === key && p.slug !== entry.slug) : undefined;
 const related = posts
-    .filter((p) => p.slug !== entry.slug && p.data.topics.some((t) => entry.data.topics.includes(t)))
+    .filter(
+        (p) =>
+            p.slug !== entry.slug &&
+            (!key || p.data.translationKey !== key) &&
+            p.data.topics.some((t) => entry.data.topics.includes(t)),
+    )
     .slice(0, 3);
-const relatedRows = await toPostRows(related);
+const relatedRows = await toPostRows(related, allPosts);
 
-const { Content, remarkPluginFrontmatter } = await entry.render();
+// Serie: veröffentlichte Teile in der Sprache des Artikels, sonst in der anderen
+const seriesInfo = entry.data.series ? getSeries(entry.data.series.id) : undefined;
+const seriesParts = seriesInfo
+    ? seriesInfo.parts.map((part) => {
+          const candidates = allPosts.filter(
+              (p) => p.data.series?.id === seriesInfo.id && p.data.series.part === part.part,
+          );
+          const post =
+              candidates.find((p) => p.data.language === entry.data.language) ?? candidates[0];
+          return { ...part, post, current: part.part === entry.data.series!.part };
+      })
+    : [];
+
+const { Content, headings, remarkPluginFrontmatter } = await entry.render();
+// Inhaltsverzeichnis nur für längere Artikel: Ebene 2 und 3.
+const tocItems = headings.filter((h) => h.depth === 2 || h.depth === 3);
+const showToc = tocItems.filter((h) => h.depth === 2).length >= 4;
 const minutes = Number(remarkPluginFrontmatter.minutes) || 1;
 const isEnglish = entry.data.language === "en";
 const lang = isEnglish ? "en" : undefined;
+const articleLang = entry.data.language;
+const site = Astro.site ?? new URL(Astro.url.origin);
+const languageAlternates = translation
+    ? [
+          { href: new URL(`/blog/${entry.slug}`, site).href, hrefLang: articleLang },
+          { href: new URL(`/blog/${translation.slug}`, site).href, hrefLang: translation.data.language },
+      ]
+    : undefined;
 ---
 
 <Layout
     title={entry.data.title.trim()}
     description={entry.data.description}
     seo={{
+        languageAlternates,
         openGraph: {
             basic: {
                 title: entry.data.title,
@@ -89,14 +123,73 @@ const lang = isEnglish ? "en" : undefined;
                         </div>
                     )
                 }
+                {
+                    entry.data.updated && (
+                        <div class="flex items-center gap-2">
+                            <dt>Überarbeitet</dt>
+                            <dd>
+                                <time datetime={entry.data.updated.toISOString()} itemprop="dateModified">
+                                    {formatDate(entry.data.updated)}
+                                </time>
+                            </dd>
+                        </div>
+                    )
+                }
                 <div class="flex items-center gap-2">
                     <dt class="visually-hidden">Autor</dt>
                     <dd itemprop="author">{entry.data.author}</dd>
                 </div>
             </dl>
+            {
+                translation && (
+                    <a
+                        href={`/blog/${translation.slug}`}
+                        hreflang={translation.data.language}
+                        lang={translation.data.language}
+                        class="target target-on-signal mt-6"
+                    >
+                        <Pictogram name="texts" size={18} />
+                        <span>{translation.data.language === "en" ? "Read in English" : "Auf Deutsch lesen"}</span>
+                    </a>
+                )
+            }
         </PageSign>
 
-        <div class="wrap mt-10 sm:mt-14">
+        <div class:list={["wrap mt-10 sm:mt-14", { "article-layout": showToc }]}>
+            <div class="article-main">
+            {
+                seriesInfo && (
+                    <nav class="series mx-auto max-w-[46rem]" aria-labelledby="serie" lang={articleLang}>
+                        <p id="serie" class="series-title">
+                            <span class="series-eyebrow">{articleLang === "en" ? "Series" : "Serie"}</span>
+                            {seriesInfo.title[articleLang]}
+                        </p>
+                        <ol class="series-list" role="list">
+                            {seriesParts.map((part) => (
+                                <li class:list={["series-part", { "is-current": part.current }]}>
+                                    <span class="series-no tnum" aria-hidden="true">{part.part}</span>
+                                    {part.current ? (
+                                        <span aria-current="page" class="font-bold">
+                                            {part.title[articleLang]}
+                                        </span>
+                                    ) : part.post ? (
+                                        <a href={`/blog/${part.post.slug}`} class="series-link">
+                                            {part.title[articleLang]}
+                                        </a>
+                                    ) : (
+                                        <span class="text-slate">
+                                            {part.title[articleLang]}
+                                            <span class="series-soon">
+                                                {articleLang === "en" ? " – coming soon" : " – folgt"}
+                                            </span>
+                                        </span>
+                                    )}
+                                </li>
+                            ))}
+                        </ol>
+                    </nav>
+                )
+            }
 
             <div
                 class="prose-jk mx-auto mt-4 sm:mt-6"
@@ -106,7 +199,7 @@ const lang = isEnglish ? "en" : undefined;
                 <Content />
             </div>
 
-            <footer class="mx-auto mt-16 max-w-[40rem] border-t-[3px] border-ink pt-8">
+            <footer class="mx-auto mt-16 max-w-[46rem] border-t-[3px] border-ink pt-8">
                 <h2 class="text-lg font-extrabold mb-3">Themen</h2>
                 <ul class="flex flex-wrap gap-2" role="list">
                     {
@@ -130,6 +223,26 @@ const lang = isEnglish ? "en" : undefined;
                     </a>.
                 </p>
             </footer>
+            </div>
+
+            {
+                showToc && (
+                    <nav class="toc" aria-labelledby="toc-title" lang={articleLang}>
+                        <p id="toc-title" class="toc-title">
+                            {articleLang === "en" ? "On this page" : "Inhalt"}
+                        </p>
+                        <ol class="toc-list" role="list">
+                            {tocItems.map((h) => (
+                                <li class:list={["toc-item", `toc-depth-${h.depth}`]}>
+                                    <a href={`#${h.slug}`} class="toc-link" data-toc={h.slug}>
+                                        {h.text}
+                                    </a>
+                                </li>
+                            ))}
+                        </ol>
+                    </nav>
+                )
+            }
         </div>
     </article>
 
@@ -146,9 +259,185 @@ const lang = isEnglish ? "en" : undefined;
 </Layout>
 
 <style>
+    .series {
+        border: 2px solid var(--ink);
+        border-radius: 6px;
+        padding: 1.25rem 1.25rem 1rem;
+    }
+
+    .series-title {
+        font-weight: 800;
+        font-size: 1.1875rem;
+        line-height: 1.3;
+    }
+
+    /* Mitlaufendes Inhaltsverzeichnis, nur wenn neben 46rem Text Platz ist */
+    .toc {
+        display: none;
+    }
+
+    @media (min-width: 72rem) {
+        .article-layout {
+            display: grid;
+            grid-template-columns: minmax(0, 46rem) 15rem;
+            column-gap: 4rem;
+            justify-content: center;
+            align-items: start;
+        }
+
+        .toc {
+            display: block;
+            position: sticky;
+            top: 2rem;
+            max-height: calc(100vh - 4rem);
+            overflow-y: auto;
+            padding-left: 1.25rem;
+            border-left: 3px solid var(--ink);
+        }
+    }
+
+    .toc-title {
+        font-size: 0.9375rem;
+        font-weight: 800;
+        margin: 0 0 0.75rem;
+    }
+
+    .toc-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: grid;
+        gap: 0.125rem;
+    }
+
+    .toc-link {
+        display: block;
+        padding: 0.3rem 0.5rem;
+        margin-left: -0.5rem;
+        border-radius: 4px;
+        font-size: 0.9375rem;
+        line-height: 1.35;
+        color: var(--slate);
+        text-decoration: none;
+        transition: background-color 160ms cubic-bezier(0.16, 1, 0.3, 1), color 160ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    .toc-depth-2 .toc-link {
+        font-weight: 700;
+        color: var(--ink);
+    }
+
+    .toc-depth-3 .toc-link {
+        padding-left: 1.25rem;
+    }
+
+    .toc-link:hover {
+        background: var(--wash);
+        color: var(--ink);
+    }
+
+    .toc-link[aria-current="true"] {
+        background: var(--signal);
+        color: var(--ink);
+    }
+
+    .toc-link:focus-visible {
+        outline: 3px solid var(--ink);
+        outline-offset: 2px;
+    }
+
+    .series-eyebrow {
+        display: block;
+        font-size: 0.9375rem;
+        color: var(--slate);
+    }
+
+    .series-list {
+        list-style: none;
+        margin: 0.9rem 0 0;
+        padding: 0;
+        display: grid;
+        gap: 0.5rem;
+    }
+
+    .series-part {
+        display: grid;
+        grid-template-columns: 1.75rem minmax(0, 1fr);
+        gap: 0.5rem;
+        align-items: baseline;
+        line-height: 1.4;
+    }
+
+    .series-no {
+        display: inline-grid;
+        place-items: center;
+        width: 1.5rem;
+        height: 1.5rem;
+        border: 2px solid var(--ink);
+        border-radius: 999px;
+        font-size: 0.8125rem;
+        font-weight: 800;
+    }
+
+    .is-current .series-no {
+        background: var(--ink);
+        color: var(--paper);
+    }
+
+    .series-link {
+        text-decoration: underline;
+        text-decoration-thickness: 2px;
+        text-underline-offset: 0.2em;
+    }
+
+    .series-link:hover {
+        background: var(--signal);
+    }
+
+    .series-soon {
+        white-space: nowrap;
+    }
+
     .topic-chip {
         min-height: 2.5rem;
         padding: 0.35rem 0.7rem;
         font-size: 0.9375rem;
     }
 </style>
+
+<script>
+    // Markiert im Inhaltsverzeichnis den Abschnitt, der gerade gelesen wird.
+    const links = new Map(
+        [...document.querySelectorAll<HTMLAnchorElement>(".toc-link")].map((a) => [a.dataset.toc!, a]),
+    );
+    if (links.size > 0) {
+        const headings = [...links.keys()]
+            .map((id) => document.getElementById(id))
+            .filter((el): el is HTMLElement => el !== null);
+        const update = () => {
+            let current = headings[0];
+            for (const h of headings) {
+                if (h.getBoundingClientRect().top <= window.innerHeight * 0.25) current = h;
+                else break;
+            }
+            links.forEach((a, id) => {
+                if (id === current?.id) a.setAttribute("aria-current", "true");
+                else a.removeAttribute("aria-current");
+            });
+        };
+        let ticking = false;
+        addEventListener(
+            "scroll",
+            () => {
+                if (ticking) return;
+                ticking = true;
+                requestAnimationFrame(() => {
+                    update();
+                    ticking = false;
+                });
+            },
+            { passive: true },
+        );
+        update();
+    }
+</script>

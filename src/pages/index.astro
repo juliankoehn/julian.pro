@@ -7,11 +7,12 @@ import PostBoard from "@/components/post-board.astro";
 import ClientLogos from "@/components/client-logos.astro";
 import { getSinglePage } from "@/lib/content-parser.astro";
 import { sortByDate } from "@/lib/utils/sort";
-import { toPostRows } from "@/lib/utils/posts";
+import { toPostRows, withoutTranslations } from "@/lib/utils/posts";
 import { person } from "@/config";
 
-const posts = sortByDate(await getSinglePage("blog"));
-const rows = await toPostRows(posts.slice(0, 5));
+const allPosts = await getSinglePage("blog");
+const posts = sortByDate(withoutTranslations(allPosts));
+const rows = await toPostRows(posts.slice(0, 5), allPosts);
 const newest = rows[0];
 const cases = await getSinglePage("cases");
 

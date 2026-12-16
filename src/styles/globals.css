@@ -261,7 +261,7 @@
     .prose-jk {
         font-size: 1.1875rem;
         line-height: 1.7;
-        max-width: 40rem; /* ≈ 70 Zeichen pro Zeile */
+        max-width: 46rem; /* ≈ 80 Zeichen pro Zeile */
     }
 
     .prose-jk > * + * {

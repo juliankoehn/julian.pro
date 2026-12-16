@@ -39,7 +39,7 @@ Security/GRC (Policy-as-Code, deterministische Compliance, Kopexa) ist ein Schwe
 - Stack: Astro 5, Tailwind CSS 4, MDX, React-Islands, Deploy über GitHub Actions (statisch, CNAME julian.pro).
 - Inhalte als Content Collections: `blog` (25 Artikel, 2023 und Dez. 2025, gemischt de/en, Feld `language`), `cases` (6), `services` (12, Route `/leistungen`), `tooling` (30, Route `/tooling`), `pages` (Impressum, Datenschutz).
 - Seitensprache: **Deutsch** (bestätigt). Englische Artikel bleiben englisch und werden als solche markiert.
-- Analytics: PostHog und statsy sind eingebunden; Änderungen daran sind nicht Teil des Redesigns.
+- Analytics: keine. Die Seite lädt keine Tracking-Skripte und setzt keine Cookies.
 - Cal.com-Booker existiert als Komponente; primärer Kontaktweg ist E-Mail, nicht der Kalender.
 - Offen: ob `/leistungen` und `/tooling` (SEO-Landingpages aus der Agenturzeit) im neuen Profil bleiben, umgebaut oder zurückgestellt werden.
 

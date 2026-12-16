@@ -1,0 +1,65 @@
+/**
+ * Artikelserien. Geplante Teile stehen mit Titel, aber ohne Link in der Übersicht,
+ * damit Leser sehen, wohin die Serie führt.
+ */
+export type Lang = "de" | "en";
+
+export type SeriesPart = {
+    part: number;
+    title: Record<Lang, string>;
+};
+
+export type Series = {
+    id: string;
+    title: Record<Lang, string>;
+    parts: SeriesPart[];
+};
+
+export const series: Series[] = [
+    {
+        id: "cloud-on-kubernetes",
+        title: {
+            de: "Eine Cloud auf Kubernetes bauen",
+            en: "Building a cloud on Kubernetes",
+        },
+        parts: [
+            {
+                part: 1,
+                title: {
+                    de: "Die Control Plane: API, Custom Resources und ein IaaS-Controller",
+                    en: "The control plane: API, custom resources and an IaaS controller",
+                },
+            },
+            {
+                part: 2,
+                title: {
+                    de: "Der Hypervisor-Driver: Proxmox, KVM und andere hinter einem Interface",
+                    en: "The hypervisor driver: Proxmox, KVM and friends behind one interface",
+                },
+            },
+            {
+                part: 3,
+                title: {
+                    de: "Netzwerke und Virtual Private Clouds",
+                    en: "Networks and virtual private clouds",
+                },
+            },
+            {
+                part: 4,
+                title: {
+                    de: "Die Public API: Tenants, Permissions und Metering",
+                    en: "The public API: tenants, permissions and metering",
+                },
+            },
+            {
+                part: 5,
+                title: {
+                    de: "Day 2 Operations: Drift, Upgrades und Scaling",
+                    en: "Day 2 operations: drift, upgrades and scaling",
+                },
+            },
+        ],
+    },
+];
+
+export const getSeries = (id: string) => series.find((s) => s.id === id);

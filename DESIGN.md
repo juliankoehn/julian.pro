@@ -66,7 +66,7 @@ rounded:
 spacing:
   gutter: "clamp(1rem, 4vw, 3rem)"
   container: "78rem"
-  measure: "40rem"
+  measure: "46rem"
   row: "1rem"
   section: "6rem"
   section-lg: "8rem"
@@ -174,7 +174,7 @@ A signage palette: paper, ink and a single enamel yellow, with two greys for sec
 - **Title** (800, clamp 1.25–1.625rem): board row labels, route station names (clamp 1.375–1.75rem), principle titles (1.375rem). Post titles in the board are 700 at 1.1875/1.3125rem.
 - **Lead** (400, clamp 1.125–1.375rem, 1.45): the sentence inside a sign, max 44–52ch.
 - **Body** (400, 1.0625rem, 1.6): UI text. Base headings are 800, line-height 1.05, -0.02em, balanced.
-- **Body reading** (400, 1.1875rem, 1.7): article, case and legal prose in `.prose-jk`, measure 40rem (about 70 characters). Prose h2 1.875rem with a 3px ink rule above, h3 1.375rem, h4 1.125rem.
+- **Body reading** (400, 1.1875rem, 1.7): article, case and legal prose in `.prose-jk`, measure 46rem (about 80 characters). Prose h2 1.875rem with a 3px ink rule above, h3 1.375rem, h4 1.125rem.
 - **Label** (700, about 1rem, 1.1): target and button text.
 - **Meta** (700 or 400, 0.9375rem): dates, reading times, counts, topics.
 
@@ -189,7 +189,7 @@ A single centred container (`spacing.container`, side padding `spacing.gutter`).
 
 Grids are content-driven CSS grid, not card grids. Board rows reflow: on mobile, icon plus stacked label, text and meta; from 768px, one line of icon / label (12–14rem) / text / meta / arrow. The post board puts date and time on one line above the title on mobile and in columns from 640px. Nav targets form a 2-column grid on mobile and a row from 640px. Breakpoints are Tailwind's 640 / 768 / 1024px.
 
-Reading pages hold prose to the 40rem measure.
+Reading pages hold prose to the 46rem measure.
 
 ## Elevation & Depth
 
@@ -248,7 +248,7 @@ Global: 3px solid ink outline, 3px offset, 2px corner. Visible on every interact
 - **Do** draw new pictograms filled on the 24 grid with 45° diagonals and 90° arrowheads, `aria-hidden`, with text beside them.
 - **Do** use outline targets at rest, ink-filled for the current page.
 - **Do** keep the 3px ink focus outline on every interactive element.
-- **Do** hold reading text to the 40rem measure at 1.1875rem / 1.7.
+- **Do** hold reading text to the 46rem measure at 1.1875rem / 1.7.
 - **Do** gate motion on `prefers-reduced-motion: no-preference` and render the finished state by default.
 
 ### Don't:

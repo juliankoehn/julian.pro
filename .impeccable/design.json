@@ -17,7 +17,7 @@
       "title": { "displayName": "Title", "purpose": "Board row labels, route station names, principle titles." },
       "lead": { "displayName": "Lead", "purpose": "The sentence inside a sign, max 44-52ch." },
       "body": { "displayName": "Body", "purpose": "UI text." },
-      "body-reading": { "displayName": "Body reading", "purpose": "Article, case and legal prose at the 40rem measure." },
+      "body-reading": { "displayName": "Body reading", "purpose": "Article, case and legal prose at the 46rem measure." },
       "label": { "displayName": "Label", "purpose": "Target text." },
       "meta": { "displayName": "Meta", "purpose": "Dates, reading times, counts; tabular figures in aligned columns." },
       "code": { "displayName": "Code", "purpose": "Code blocks and inline code only." }
@@ -91,7 +91,7 @@
       "kind": "custom",
       "description": "Prose link: 2px ink underline, yellow fill on hover.",
       "html": "<p class=\"ds-prose\">Mehr dazu im <a href=\"#\">Artikel über Policy-as-Code</a>.</p>",
-      "css": ".ds-prose { font-family: 'Atkinson Hyperlegible Next Variable', system-ui, sans-serif; font-size: 1.1875rem; line-height: 1.7; max-width: 40rem; color: var(--ink, #111418); } .ds-prose a { color: inherit; text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 0.2em; transition: background-color 160ms cubic-bezier(0.16,1,0.3,1); } .ds-prose a:hover { background: var(--signal, #ffc800); } .ds-prose a:focus-visible { outline: 3px solid var(--ink, #111418); outline-offset: 3px; border-radius: 2px; }"
+      "css": ".ds-prose { font-family: 'Atkinson Hyperlegible Next Variable', system-ui, sans-serif; font-size: 1.1875rem; line-height: 1.7; max-width: 46rem; color: var(--ink, #111418); } .ds-prose a { color: inherit; text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 0.2em; transition: background-color 160ms cubic-bezier(0.16,1,0.3,1); } .ds-prose a:hover { background: var(--signal, #ffc800); } .ds-prose a:focus-visible { outline: 3px solid var(--ink, #111418); outline-offset: 3px; border-radius: 2px; }"
     }
   ],
   "narrative": {
@@ -118,7 +118,7 @@
       "Do draw new pictograms filled on the 24 grid with 45° diagonals and 90° arrowheads, aria-hidden, with text beside them.",
       "Do use outline targets at rest, ink-filled for the current page.",
       "Do keep the 3px ink focus outline on every interactive element.",
-      "Do hold reading text to the 40rem measure at 1.1875rem / 1.7.",
+      "Do hold reading text to the 46rem measure at 1.1875rem / 1.7.",
       "Do gate motion on prefers-reduced-motion: no-preference and render the finished state by default."
     ],
     "donts": [

@@ -6,12 +6,13 @@ import TopicList from "@/components/topic-list.astro";
 import Pictogram from "@/components/pictogram.astro";
 import { getSinglePage } from "@/lib/content-parser.astro";
 import { sortByDate } from "@/lib/utils/sort";
-import { toPostRows } from "@/lib/utils/posts";
+import { toPostRows, withoutTranslations } from "@/lib/utils/posts";
 import { countTopics } from "@/lib/utils/topics";
 import { person } from "@/config";
 
-const posts = sortByDate(await getSinglePage("blog"));
-const rows = await toPostRows(posts);
+const allPosts = await getSinglePage("blog");
+const posts = sortByDate(withoutTranslations(allPosts));
+const rows = await toPostRows(posts, allPosts);
 const topics = countTopics(posts).filter((t) => t.count > 1);
 
 const byYear = new Map<number, typeof rows>();
