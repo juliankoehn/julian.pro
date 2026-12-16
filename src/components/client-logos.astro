@@ -2,6 +2,8 @@
 /**
  * Organisationen, für und mit denen Julian gearbeitet hat.
  * Die Originaldateien sind weiß gefüllt; per Maske werden alle einheitlich in Tinte gesetzt.
+ * Als Laufband: die Liste steht zweimal hintereinander, die zweite Kopie ist für Screenreader verborgen.
+ * Anhalten per Knopf, beim Überfahren und bei Fokus; bei „Bewegung reduzieren“ steht es still und lässt sich scrollen.
  */
 const logos = [
     { name: "IONOS", src: "/logos/ionos.svg", w: 7.5, ratio: 1154 / 338 },
@@ -14,17 +16,102 @@ const logos = [
 ];
 ---
 
-<ul class="grid grid-cols-2 items-center gap-x-10 gap-y-10 sm:flex sm:flex-wrap sm:gap-x-16" role="list">
-    {
-        logos.map((l) => (
-            <li>
-                <span
-                    class="logo-ink"
-                    role="img"
-                    aria-label={l.name}
-                    style={`--logo: url('${l.src}'); width: ${l.w}rem; height: ${(l.w / l.ratio).toFixed(2)}rem; max-width: 100%;`}
-                />
-            </li>
-        ))
+<div class="marquee" data-marquee>
+    <div class="marquee-track">
+        {
+            [0, 1].map((copy) => (
+                <ul class="marquee-list" role={copy === 0 ? "list" : undefined} aria-hidden={copy === 1 ? "true" : undefined}>
+                    {logos.map((l) => (
+                        <li>
+                            <span
+                                class="logo-ink"
+                                role={copy === 0 ? "img" : undefined}
+                                aria-label={copy === 0 ? l.name : undefined}
+                                style={`--logo: url('${l.src}'); width: ${l.w}rem; height: ${(l.w / l.ratio).toFixed(2)}rem;`}
+                            />
+                        </li>
+                    ))}
+                </ul>
+            ))
+        }
+    </div>
+</div>
+<button type="button" class="marquee-toggle" data-marquee-toggle aria-pressed="false" hidden>
+    Laufband anhalten
+</button>
+
+<style>
+    .marquee {
+        overflow: hidden;
+        mask-image: linear-gradient(to right, transparent, #000 6%, #000 94%, transparent);
     }
-</ul>
+
+    .marquee-track {
+        display: flex;
+        width: max-content;
+        animation: marquee 40s linear infinite;
+    }
+
+    .marquee-list {
+        display: flex;
+        flex: none;
+        align-items: center;
+        gap: 4.5rem;
+        padding-right: 4.5rem;
+    }
+
+    .marquee:hover .marquee-track,
+    .marquee:focus-within .marquee-track,
+    .marquee[data-paused] .marquee-track {
+        animation-play-state: paused;
+    }
+
+    @keyframes marquee {
+        to {
+            transform: translateX(-50%);
+        }
+    }
+
+    .marquee-toggle {
+        margin-top: 1.5rem;
+        font-size: 0.9375rem;
+        font-weight: 700;
+        text-decoration: underline;
+        text-decoration-thickness: 2px;
+        text-underline-offset: 0.25em;
+    }
+
+    .marquee-toggle:focus-visible {
+        outline: 3px solid var(--ink);
+        outline-offset: 3px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        .marquee {
+            overflow-x: auto;
+            mask-image: none;
+        }
+
+        .marquee-track {
+            animation: none;
+        }
+
+        .marquee-list[aria-hidden] {
+            display: none;
+        }
+    }
+</style>
+
+<script>
+    for (const toggle of document.querySelectorAll<HTMLButtonElement>("[data-marquee-toggle]")) {
+        const marquee = toggle.previousElementSibling as HTMLElement;
+        if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) continue;
+        toggle.hidden = false;
+        toggle.addEventListener("click", () => {
+            const paused = toggle.getAttribute("aria-pressed") !== "true";
+            toggle.setAttribute("aria-pressed", String(paused));
+            toggle.textContent = paused ? "Laufband starten" : "Laufband anhalten";
+            marquee.toggleAttribute("data-paused", paused);
+        });
+    }
+</script>

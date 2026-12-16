@@ -107,7 +107,7 @@
     ],
     "rules": [
       { "name": "The One Field Rule", "body": "At rest, one yellow sign per page. Every other yellow is a response: hover, focus, selection, or the current position. If a second yellow panel appears on a page at rest, something is wrong.", "section": "colors" },
-      { "name": "The Brand Mark Exception", "body": "The JK logo is a yellow sign (ink on yellow, public/favicon.svg, public/brand/jk-mark.svg) and appears in the header and footer at 44px and 28px. It is the only resting yellow besides the main sign. jk-mark-ink.svg (yellow on ink) is the alternate for dark contexts.", "section": "colors" },
+      { "name": "The Brand Mark Exception", "body": "The logo is the name itself as a yellow sign: \"Julian Köhn\" in Atkinson Hyperlegible Next 800, converted to outlines, ink on yellow (src/components/logo.astro, public/brand/julian-koehn-wordmark.svg), at 40px in the header and 26px in the footer. The favicon is the K from the same font on the same plate. It is the only resting yellow besides the main sign. julian-koehn-wordmark-ink.svg (yellow on ink) is the alternate for dark contexts.", "section": "colors" },
       { "name": "The Size Is Meaning Rule", "body": "Importance is carried by size and weight, not by colour or case. No uppercase labels, no letter-spaced eyebrows.", "section": "typography" },
       { "name": "The Tabular Column Rule", "body": "Tabular figures (tnum) belong to aligned numeric columns: post dates, reading times, route-line years.", "section": "typography" },
       { "name": "The Enamel Rule", "body": "Signs are flat enamel panels. Nothing floats, nothing casts a shadow.", "section": "elevation" }

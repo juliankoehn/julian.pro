@@ -158,7 +158,7 @@ A signage palette: paper, ink and a single enamel yellow, with two greys for sec
 ### Named Rules
 **The One Field Rule.** At rest, one yellow sign per page. Every other yellow is a response: hover, focus, selection, or the current position. If a second yellow panel appears on a page at rest, something is wrong.
 
-**The Brand Mark Exception.** The JK logo is a yellow sign (ink on yellow, `public/favicon.svg`, `public/brand/jk-mark.svg`) and appears in the header and footer at 44px and 28px. It is the only resting yellow besides the main sign. `jk-mark-ink.svg` (yellow on ink) is the alternate for dark contexts.
+**The Brand Mark Exception.** The logo is the name itself as a yellow sign: "Julian Köhn" in Atkinson Hyperlegible Next 800, converted to outlines, ink on yellow (`src/components/logo.astro`, `public/brand/julian-koehn-wordmark.svg`). It appears in the header at 40px and in the footer at 26px height. The favicon (`public/favicon.svg`, `public/brand/julian-koehn-k.svg`) is the K from the same font on the same plate. It is the only resting yellow besides the main sign. `julian-koehn-wordmark-ink.svg` (yellow on ink) is the alternate for dark contexts.
 
 ## Typography
 
@@ -202,7 +202,7 @@ Flat. There are no elevation shadows. Depth is replaced by rules and fills: a 3p
 
 Small, consistent corners: 6px on signs, targets, the skip link, code blocks and prose images; 4px on small tags (EN tag, "Sie sind hier", inline code); full round only for route-line stops. Board rows and sections are square. Outlines are 2px ink (`--border-sign`); structural rules are 3px.
 
-Pictograms are filled shapes on a 24-unit grid, diagonals at 45°, arrowheads at 90°, in `currentColor`, always `aria-hidden` with the meaning in adjacent text. The logo shares the grammar: 6-unit strokes, a 45° arrow arm on the K.
+Pictograms are filled shapes on a 24-unit grid, diagonals at 45°, arrowheads at 90°, in `currentColor`, always `aria-hidden` with the meaning in adjacent text. The logo does not use pictogram grammar: it is set type, so it reads as a name, not as a sign to follow.
 
 ## Components
 
@@ -226,7 +226,7 @@ The signature component. A list opened by a 3px ink rule, rows separated by 2px 
 The career as a timetable line: years right-aligned in a tabular column, an 8px ink line, 1.75rem stops with a 6px ink ring, station names at 800. The current station (`aria-current="step"`) has a yellow node with the interchange ring and a yellow "Sie sind hier" tag. Sub-items are marked by short 4px ink branch ticks. The line draws once, segment by segment (260ms linear each), only when motion is allowed, the browser is not automated (`navigator.webdriver`), and the route starts below the fold. Otherwise it renders complete.
 
 ### Navigation
-Logo sign plus name at 1.375rem/800 on the left, targets with pictograms on the right. Footer: a 3px ink rule, "Eine E-Mail genügt." at headline scale, columns of underline-on-hover links that also fill yellow.
+The wordmark sign on the left, targets with pictograms on the right. Footer: a 3px ink rule, "Eine E-Mail genügt." at headline scale, columns of underline-on-hover links that also fill yellow.
 
 ### FAQ
 Native `details` between ink rules; summary fills yellow on hover; a 3px plus mark rotates to a minus (200ms).
