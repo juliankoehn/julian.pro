@@ -1,4 +1,5 @@
 ---
+language: en
 title: Introduction to Terraform - Infrastructure as Code 
 description: Learn how Terraform enables infrastructure as code for managing, versioning and deploying cloud and on-prem resources.
 slug: getting-started-with-terraform

@@ -3,7 +3,7 @@ title: Skalierbare digitale Event-Plattform für K.I.T. Group
 description: Entwicklung einer hochskalierbaren digitalen Event-Plattform basierend auf Golang, gRPC, Next.js und Kubernetes. Ermöglicht modernste Event-Konzepte durch Echtzeit-Interaktion und Video-Streaming.
 laufzeit: "2022"
 kunde: K.I.T. Group GmbH
-branche: SaaS Krankentransport
+branche: Events & Kongresse
 image:
   url: "../../assets/cases/images/opade_icm_screenshot.png"
   alt: "Opade Plattform Screenshot"

@@ -50,6 +50,7 @@ const blogCollection = defineCollection({
         description: z.string(),
         author: z.string(),
         date: z.coerce.date(),
+        language: z.enum(['de', 'en']).default('de'),
         topics: z.array(z.string()),
         image: z.object({
             url: image(),

@@ -1,94 +1,303 @@
 ---
 import Layout from "@/layouts/layout.astro";
-import type { Person, WithContext } from "schema-dts"
+import Pictogram from "@/components/pictogram.astro";
+import type { PictogramName } from "@/lib/pictograms";
+import RouteLine from "@/components/route-line.astro";
+import PostBoard from "@/components/post-board.astro";
+import ClientLogos from "@/components/client-logos.astro";
+import { getSinglePage } from "@/lib/content-parser.astro";
+import { sortByDate } from "@/lib/utils/sort";
+import { toPostRows } from "@/lib/utils/posts";
+import { person } from "@/config";
 
-import PageHero from "@/sections/hero.astro"
-import Agitation from "@/sections/agitation.astro"
-import Philosophy from "@/sections/philosophy.astro"
-import Authority from "@/sections/authority.astro"
+const posts = sortByDate(await getSinglePage("blog"));
+const rows = await toPostRows(posts.slice(0, 5));
+const newest = rows[0];
+const cases = await getSinglePage("cases");
 
-import { getSinglePage } from '@/lib/content-parser.astro';
-import { sortByDate } from '@/lib/utils/sort';
-import BlogPost from '@/components/blog-post.astro';
-import Link from '@/components/link.astro';
+type Direction = {
+    href: string;
+    icon: PictogramName;
+    label: string;
+    text: string;
+    meta?: string;
+    external?: boolean;
+    lang?: string;
+};
 
-
-const metaData = {
-    title: "Julian Koehn",
-    summary: "GRC Engineering & Asset-First Security. Building trust through deterministic systems.",
-    get description() {
-        return `${this.title} - ${this.summary}`
+const directions: Direction[] = [
+    {
+        href: `/blog/${newest.slug}`,
+        icon: "texts",
+        label: "Neuester Text",
+        text: newest.title,
+        meta: `${newest.minutes} Min.`,
+        lang: newest.language === "en" ? "en" : undefined,
     },
-}
+    {
+        href: "/cases",
+        icon: "work",
+        label: "Arbeit",
+        text: "Projekte, in denen ich Architektur, Team oder ganze Produkte verantwortet habe",
+        meta: `${cases.length} Projekte`,
+    },
+    {
+        href: "/about",
+        icon: "person",
+        label: "Über mich",
+        text: "Werdegang seit 2009, Haltung und was mir wichtig ist",
+    },
+    {
+        href: person.kopexa,
+        icon: "arrow-diag",
+        label: "Kopexa",
+        text: "Wo ich gerade baue: Compliance, die aus dem Systemzustand bewiesen wird",
+        meta: "kopexa.com",
+        external: true,
+    },
+    {
+        href: `mailto:${person.email}`,
+        icon: "mail",
+        label: "Kontakt",
+        text: person.email,
+        meta: "E-Mail",
+    },
+];
 
-const jsonLd: WithContext<Person> = {
-    "@context": "https://schema.org",
-    "@type": "Person",
-    name: "Julian Koehn",
-    alternateName: "Julian",
-    description: metaData.summary,
-    email: "me@julian.pro"
-}
+const follow: { href: string; icon: PictogramName; label: string; me?: boolean }[] = [
+    { href: person.linkedin, icon: "linkedin", label: "LinkedIn", me: true },
+    { href: person.github, icon: "github", label: "GitHub", me: true },
+    { href: person.rss, icon: "rss", label: "RSS" },
+];
 
-if (Astro.site) {
-  jsonLd["@id"] = `${Astro.site}#identity`
-  jsonLd.url = Astro.site.toString()
-}
-
-const posts = await getSinglePage("blog")
-const sortedPosts = sortByDate(posts)
-const currentPosts = sortedPosts.slice(0, 3);
+const principles = [
+    {
+        title: "Belegen statt behaupten.",
+        text: "Ich frage nicht, ob etwas erledigt ist. Ich prüfe den Zustand des Systems.",
+    },
+    {
+        title: "Systeme statt Willenskraft.",
+        text: "Regeln versagen, wenn Menschen müde werden. Automatisierte Abläufe nicht.",
+    },
+    {
+        title: "Verlässlichkeit vor Tempo.",
+        text: "Ich baue Systeme, die ohne mich laufen – damit ich da sein kann, wo es zählt.",
+    },
+];
 ---
-<Layout>
-    <!-- 1. Hero: Asset-First Security -->
-    <PageHero />
 
-    <!-- 2. The Agitation: Compliance Theater -->
-    <Agitation />
-
-    <!-- 3. The Shift: Philosophy / 3 Pillars -->
-    <Philosophy />
-
-    <!-- 4. The Authority: Builder. CTO. Realist. -->
-    <Authority />
-
-    <!-- 5. Engineering Logs: Content -->
-    <section class="w-full px-5vw relative py-32 border-t border-white/5">
-        <div class="mx-auto max-w-8xl">
-            <div class="mb-16">
-                 <span class="font-sans font-semibold text-secondary text-sm uppercase tracking-widest mb-4 block">
-                    Deep Dives
-                </span>
-                <h2 class="font-serif font-bold text-white text-4xl lg:text-6xl tracking-tight">
-                    Field Notes &<br/>
-                    <span class="text-transparent bg-clip-text bg-gradient-to-r from-secondary to-white">Engineering Logs.</span>
-                </h2>
-                <p class="mt-6 text-lg text-gray-400 font-sans max-w-2xl">
-                    Thoughts on dismantling the bureaucracy of security.
-                </p>
-            </div>
-
-            <div
-            class="relative grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8"
-            >
-            {
-                currentPosts.map((post) => (
-                <div class="flex flex-col group h-full">
-                    <BlogPost url={`/blog/${post.slug}`} title={post.data.title} date={post.data.date} image={post.data.image}
-                        description={post.data.description}
-                    />
+<Layout
+    description="Julian Köhn – Geschäftsführer & CTO. Technische Gesamtausrichtung, Architektur und Führung, und selbst im Code."
+>
+    <!-- Schild und Wegweiser: eine Schilderanlage -->
+    <section class="wrap mt-8 sm:mt-12" aria-labelledby="name">
+        <div class="sign-signal relative overflow-hidden px-5 pt-8 pb-10 sm:px-10 sm:pt-12 sm:pb-14 lg:px-14 lg:pt-14 lg:pb-16">
+            <div class="grid gap-8 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
+                <div>
+                    <h1
+                        id="name"
+                        class="text-[clamp(3.25rem,10vw,6rem)] font-extrabold leading-[0.92] tracking-[-0.04em]"
+                    >
+                        Julian Köhn
+                    </h1>
+                    <p class="mt-5 text-[clamp(1.5rem,3.2vw,2.5rem)] font-extrabold leading-[1.05] tracking-[-0.02em]">
+                        Geschäftsführer &amp; CTO.
+                    </p>
+                    <p class="mt-5 max-w-[44ch] text-[clamp(1.125rem,1.8vw,1.375rem)] leading-[1.45]">
+                        Ich gebe Technik eine Richtung – von der Gesamtstrategie über die Architektur bis in
+                        den Code. Heute als Co-Founder und CTO von Kopexa.
+                    </p>
+                    <div class="mt-7 flex items-end justify-between gap-4">
+                        <nav aria-label="Folgen">
+                            <ul class="flex flex-wrap gap-2" role="list">
+                                {follow.map((f) => (
+                                    <li>
+                                        <a href={f.href} class="target target-on-signal" rel={f.me ? "me noopener" : undefined}>
+                                            <Pictogram name={f.icon} size={18} />
+                                            <span>{f.label}</span>
+                                        </a>
+                                    </li>
+                                ))}
+                            </ul>
+                        </nav>
+                        <Pictogram name="arrow-diag" size={64} class="shrink-0 -mb-1 -mr-1 lg:hidden" />
+                    </div>
                 </div>
+                <Pictogram
+                    name="arrow-diag"
+                    size={176}
+                    class="hidden lg:block -mb-3 -mr-3"
+                />
+            </div>
+        </div>
+
+        <h2 class="visually-hidden">Wegweiser</h2>
+        <ul class="board directions" role="list">
+            {
+                directions.map((d) => (
+                    <li>
+                        <a
+                            href={d.href}
+                            class="board-row direction"
+                            rel={d.external ? "noopener" : undefined}
+                        >
+                            <Pictogram name={d.icon} size={36} class="dir-icon" />
+                            <span class="dir-label text-[clamp(1.25rem,2.2vw,1.625rem)] font-extrabold leading-tight tracking-[-0.015em]">
+                                {d.label}
+                            </span>
+                            <span class="dir-text board-meta leading-snug" lang={d.lang}>
+                                {d.text}
+                                {d.external && <span class="visually-hidden"> (externe Website)</span>}
+                            </span>
+                            {d.meta && (
+                                <span class="dir-meta board-meta whitespace-nowrap font-bold">{d.meta}</span>
+                            )}
+                            <span class="dir-arrow">
+                                <Pictogram
+                                    name={d.external ? "arrow-diag" : "arrow"}
+                                    size={30}
+                                    class:list={["arrow-go", { "arrow-go-diag": d.external }]}
+                                />
+                            </span>
+                        </a>
+                    </li>
                 ))
             }
-            </div>
+        </ul>
+    </section>
 
-            <div class="mt-12">
-                <Link href="/blog">
-                    View All Logs →
-                </Link>
+    <!-- Haltung -->
+    <section class="wrap py-24 sm:py-32" aria-labelledby="haltung">
+        <div class="grid gap-14 lg:grid-cols-12 lg:gap-10">
+            <div class="lg:col-span-7">
+                <h2
+                    id="haltung"
+                    class="text-[clamp(2.5rem,6vw,4.75rem)] font-extrabold leading-[0.98] tracking-[-0.035em] max-w-[14ch]"
+                >
+                    Strategie und Code gehören an einen Tisch.
+                </h2>
+                <p class="mt-8 max-w-[52ch] text-[1.25rem] leading-[1.55]">
+                    Ich verbinde den Boardroom mit dem Serverraum. Als Geschäftsführer und CTO verantworte
+                    ich die technische Gesamtausrichtung, Architektur und Führung – und baue selbst mit, in
+                    Go, TypeScript und Kubernetes. Was ich entscheide, muss ich auch umsetzen können.
+                </p>
             </div>
+            <ul class="lg:col-span-5 lg:pt-3 border-t-[3px] border-ink" role="list">
+                {
+                    principles.map((p) => (
+                        <li class="border-b-2 border-ink py-5">
+                            <p class="text-[1.375rem] font-extrabold leading-tight tracking-[-0.01em]">{p.title}</p>
+                            <p class="mt-1.5 text-slate">{p.text}</p>
+                        </li>
+                    ))
+                }
+            </ul>
         </div>
     </section>
 
-    <!-- Footer is included via Layout -->
+    <!-- Strecke -->
+    <section class="border-y-[3px] border-ink bg-wash" aria-labelledby="strecke">
+        <div class="wrap py-20 sm:py-28">
+            <div class="mb-14 flex flex-wrap items-end justify-between gap-6">
+                <h2 id="strecke" class="text-[clamp(2rem,4.5vw,3.25rem)] font-extrabold tracking-[-0.03em]">
+                    Der Weg bis hierher
+                </h2>
+                <a href="/about" class="target">
+                    <span>Mehr über mich</span>
+                    <Pictogram name="arrow" size={20} class="arrow-go" />
+                </a>
+            </div>
+            <RouteLine />
+        </div>
+    </section>
+
+    <!-- Texte -->
+    <section class="wrap py-24 sm:py-32" aria-labelledby="texte">
+        <div class="mb-10 flex flex-wrap items-end justify-between gap-6">
+            <div>
+                <h2 id="texte" class="text-[clamp(2rem,4.5vw,3.25rem)] font-extrabold tracking-[-0.03em]">
+                    Zuletzt geschrieben
+                </h2>
+                <p class="mt-3 max-w-[52ch] text-slate text-lg">
+                    Notizen aus Architektur, Führung und Code – auf Deutsch und Englisch.
+                </p>
+            </div>
+            <a href="/blog" class="target">
+                <span>Alle {posts.length} Texte</span>
+                <Pictogram name="arrow" size={20} class="arrow-go" />
+            </a>
+        </div>
+        <PostBoard posts={rows} />
+    </section>
+
+    <!-- Gearbeitet mit -->
+    <section class="wrap pb-24 sm:pb-32" aria-labelledby="mit">
+        <h2 id="mit" class="text-[1.375rem] font-extrabold tracking-[-0.01em] mb-8">
+            Gearbeitet mit und für
+        </h2>
+        <ClientLogos />
+    </section>
 </Layout>
+
+<style>
+    .direction {
+        grid-template-columns: 2.25rem minmax(0, 1fr) auto;
+        grid-template-areas:
+            "icon label arrow"
+            "icon text  text"
+            "icon meta  meta";
+        align-items: start;
+        padding-block: 1.1rem;
+        column-gap: 1rem;
+    }
+
+    .direction :global(.dir-icon) {
+        grid-area: icon;
+        margin-top: 0.1rem;
+    }
+
+    .dir-label {
+        grid-area: label;
+    }
+
+    .dir-text {
+        grid-area: text;
+    }
+
+    .dir-meta {
+        grid-area: meta;
+        font-size: 0.9375rem;
+    }
+
+    .dir-arrow {
+        grid-area: arrow;
+    }
+
+    @media (min-width: 768px) {
+        .direction {
+            grid-template-columns: 2.75rem 12rem minmax(0, 1fr) auto 2.25rem;
+            grid-template-areas: "icon label text meta arrow";
+            align-items: center;
+            column-gap: 1.5rem;
+            padding: 1.25rem 1rem;
+        }
+
+        .direction :global(.dir-icon) {
+            margin-top: 0;
+        }
+
+        .dir-text {
+            font-size: 1.125rem;
+        }
+
+        .dir-meta {
+            font-size: 1rem;
+        }
+    }
+
+    @media (min-width: 1024px) {
+        .direction {
+            grid-template-columns: 3rem 14rem minmax(0, 1fr) auto 2.5rem;
+        }
+    }
+</style>

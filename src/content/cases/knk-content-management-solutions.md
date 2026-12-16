@@ -3,7 +3,7 @@ title: Publishing Solutions
 description: Konzeption und Entwicklung eines modernen, headless CMS für Verlage. Microservice-Architektur in Golang und React. Als Architekt und Teamlead verantwortlich für die agile Umsetzung, von der Anforderungsanalyse bis zur produktiven Bereitstellung.
 laufzeit: 2020 - Laufend
 kunde: knk Content Management Solutions GmbH
-branche: SaaS Krankentransport
+branche: Verlagswesen
 logo: 'customers/knk'
 links:
     - title: Website

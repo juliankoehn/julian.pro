@@ -3,7 +3,7 @@ title: Innovative Digital Signage Lösung für Mode Centrum Hamburg
 description: Entwicklung einer verteilten, echtzeit-synchronen Digital Signage Lösung basierend auf Ubuntu Core, Golang und React. Hohe Sicherheit und modernes Kundenerlebnis.
 laufzeit: 2022 - 2023
 kunde: Mode Centrum Hamburg
-branche: "-"
+branche: Mode & Handel
 logo: 'customers/mch'
 image:
   url: "../../assets/cases/images/mch_screen.jpg"

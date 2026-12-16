@@ -1,4 +1,5 @@
 ---
+language: en
 title: React Performance Tuning - How to optimize your App
 description: Learn techniques like avoiding unnecessary re-renders, virtualizing lists, code splitting, and memoization to optimize and speed up React apps.
 author: "Julian Köhn"

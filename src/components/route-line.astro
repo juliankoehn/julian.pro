@@ -1,0 +1,217 @@
+---
+/**
+ * Strecke: der Werdegang als Linie eines Fahrplans.
+ * Eine schwere Linie verbindet die Haltestellen; Jahreszahlen links, Inhalte rechts.
+ * Die aktuelle Station ist ein gelber Umsteigeknoten mit „Sie sind hier“.
+ * Die Linie zeichnet sich einmal Abschnitt für Abschnitt – nur wenn Bewegung erwünscht ist.
+ */
+import { stations } from "@/data/stations";
+---
+
+<ol class="route" role="list" aria-label="Stationen" data-route>
+    {
+        stations.map((s, i) => (
+            <li
+                class:list={["stop", { "stop-current": s.current }]}
+                aria-current={s.current ? "step" : undefined}
+                style={`--i: ${i}`}
+            >
+                <span class="when">{s.when}</span>
+                <span class="dot" aria-hidden="true" />
+                <div class="stop-body">
+                    <span class="stop-title">{s.title}</span>
+                    <div class="stop-detail">
+                        {s.text && <p class="stop-text">{s.text}</p>}
+                        {s.items && (
+                            <ul class="stop-items" role="list">
+                                {s.items.map((item) => (
+                                    <li>{item}</li>
+                                ))}
+                            </ul>
+                        )}
+                        {s.current && <span class="here">Sie sind hier</span>}
+                    </div>
+                </div>
+            </li>
+        ))
+    }
+</ol>
+
+<style>
+    .route {
+        --line: 8px;
+        --dot: 1.75rem;
+        --when: 4.75rem;
+        --gap: 1rem;
+        --row: 2rem;
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: grid;
+        gap: var(--row);
+    }
+
+    .stop {
+        position: relative;
+        display: grid;
+        grid-template-columns: var(--when) var(--dot) minmax(0, 1fr);
+        column-gap: var(--gap);
+        align-items: start;
+    }
+
+    /* Linienabschnitt von dieser Haltestelle zur nächsten */
+    .stop:not(:last-child)::before {
+        content: "";
+        position: absolute;
+        left: calc(var(--when) + var(--gap) + var(--dot) / 2 - var(--line) / 2);
+        top: calc(var(--dot) / 2);
+        bottom: calc(-1 * var(--row) - var(--dot) / 2);
+        width: var(--line);
+        background: var(--ink);
+        transform-origin: top;
+    }
+
+    .when {
+        font-weight: 800;
+        font-size: 1rem;
+        line-height: var(--dot);
+        text-align: right;
+        color: var(--slate);
+        font-variant-numeric: tabular-nums;
+    }
+
+    .dot {
+        width: var(--dot);
+        height: var(--dot);
+        border-radius: 999px;
+        background: var(--paper);
+        border: 6px solid var(--ink);
+        position: relative;
+        z-index: 1;
+    }
+
+    .stop-title {
+        display: block;
+        font-weight: 800;
+        font-size: clamp(1.375rem, 2.4vw, 1.75rem);
+        line-height: var(--dot);
+        letter-spacing: -0.015em;
+    }
+
+    .stop-detail {
+        margin-top: 0.35rem;
+    }
+
+    .stop-text {
+        color: var(--slate);
+        max-width: 52ch;
+    }
+
+    .stop-items {
+        list-style: none;
+        padding: 0;
+        display: grid;
+        gap: 0.5rem;
+        max-width: 60ch;
+    }
+
+    .stop-items li {
+        position: relative;
+        padding-left: 1.1rem;
+    }
+
+    /* Abzweig-Markierung wie an einem Umsteigepunkt */
+    .stop-items li::before {
+        content: "";
+        position: absolute;
+        left: 0;
+        top: 0.65em;
+        width: 0.6rem;
+        height: 4px;
+        background: var(--ink);
+    }
+
+    .here {
+        display: inline-block;
+        margin-top: 0.9rem;
+        padding: 0.3rem 0.6rem;
+        background: var(--signal);
+        border-radius: 4px;
+        font-weight: 800;
+        font-size: 0.9375rem;
+    }
+
+    .stop-current .dot {
+        background: var(--signal);
+        box-shadow: 0 0 0 4px var(--paper), 0 0 0 8px var(--ink);
+    }
+
+    .stop-current .when {
+        color: var(--ink);
+    }
+
+    @media (min-width: 768px) {
+        .route {
+            --when: 8rem;
+            --gap: 1.75rem;
+            --row: 2.5rem;
+        }
+
+        .when {
+            font-size: 1.25rem;
+        }
+
+        .stop-body {
+            display: grid;
+            grid-template-columns: minmax(0, 18rem) minmax(0, 1fr);
+            column-gap: 2rem;
+            align-items: start;
+        }
+
+        .stop-detail {
+            margin-top: 0.1rem;
+        }
+    }
+
+    /* Zeichnen: Standard ist die fertige Linie. Nur wenn das Skript die Strecke
+       vor dem Sichtbarwerden „scharf“ schaltet, startet sie leer und zeichnet sich einmal. */
+    .route.armed .stop::before {
+        transform: scaleY(0);
+    }
+
+    .route.armed .stop-current .dot {
+        background: var(--paper);
+    }
+
+    .route.drawn .stop::before {
+        transition: transform 260ms linear calc(var(--i) * 260ms);
+    }
+
+    .route.drawn .stop-current .dot {
+        transition: background-color 300ms var(--ease-out) calc(var(--i) * 260ms);
+    }
+</style>
+
+<script>
+    const routes = document.querySelectorAll<HTMLElement>("[data-route]");
+    const motionOk = window.matchMedia("(prefers-reduced-motion: no-preference)").matches;
+    // Automatisierte Browser (Screenshots, Tests) sehen die fertige Linie
+    if (motionOk && !navigator.webdriver && "IntersectionObserver" in window) {
+        routes.forEach((route) => {
+            // Nur scharf schalten, wenn die Strecke noch nicht zu sehen ist
+            if (route.getBoundingClientRect().top < window.innerHeight) return;
+            route.classList.add("armed");
+            const io = new IntersectionObserver(
+                (entries) => {
+                    if (entries.some((e) => e.isIntersecting)) {
+                        route.classList.add("drawn");
+                        route.classList.remove("armed");
+                        io.disconnect();
+                    }
+                },
+                { threshold: 0.2 },
+            );
+            io.observe(route);
+        });
+    }
+</script>

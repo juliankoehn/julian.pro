@@ -1,4 +1,5 @@
 ---
+language: en
 title: Writing Custom Kubernetes Controllers in Go
 description: A comprehensive guide with code examples on building custom Kubernetes controllers in Go for managing and extending Kubernetes clusters programmatically.
 topics:

@@ -1,138 +1,115 @@
 ---
-import BackLink from "@/components/back-link.astro";
-import BlogPost from "@/components/blog-post.astro";
 import Layout from "@/layouts/layout.astro";
+import PageSign from "@/components/page-sign.astro";
+import Pictogram from "@/components/pictogram.astro";
 import { Image } from "astro:assets";
 import { getEntries, type CollectionEntry } from "astro:content";
 import { getSinglePage } from "@/lib/content-parser.astro";
 
-const posts = await getSinglePage("cases");
-
 export async function getStaticPaths() {
-  const blogEntries = await getSinglePage("cases");
-
-  return blogEntries.map((entry) => ({
-    params: { slug: entry.slug },
-    props: { entry },
-  }));
+    const entries = await getSinglePage("cases");
+    return entries.map((entry) => ({
+        params: { slug: entry.slug },
+        props: { entry },
+    }));
 }
-type Props = {
-  entry: CollectionEntry<"cases">;
-};
 
+type Props = { entry: CollectionEntry<"cases"> };
 
 const { entry } = Astro.props;
-
 const tools = await getEntries(entry.data.tooling || []);
-
 const { Content } = await entry.render();
 ---
 
-<Layout title={`Case Study: ${entry.data.title}`}>
-  <article class="w-full mx-auto">
-    <header class="relative">
-      <div
-        class="mx-auto max-w-8xl px-6 lg:px-8 mt-24 sm:mt-32 lg:mt-40 text-center"
-      >
-        <div class="mx-auto max-w-2xl lg:max-w-none">
-            <h1>
-                <span class="block font-display text-base font-semibold text-secondary">Case Study</span>
-                <span class="sr-only"> - </span>
-                <span class="mt-6 block max-w-5xl font-display text-5xl font-medium tracking-tight text-primary text-balance sm:text-6xl mx-auto">
-                    {entry.data.title}
-                </span>
-            </h1>  
-            <div class="mt-6 max-w-3xl text-xl text-muted-foreground mx-auto">
-                <p>
-                    {entry.data.description}
-                </p>
-            </div>    
-        </div>
+<Layout title={`${entry.data.kunde}: ${entry.data.title}`} description={entry.data.description}>
+    <article>
+        <PageSign title={entry.data.title} long back={{ href: "/cases", label: "Alle Projekte" }}>
+            <p class="mt-6 max-w-[60ch] text-[clamp(1.0625rem,1.6vw,1.25rem)] leading-[1.5]">
+                {entry.data.description}
+            </p>
+            <dl class="mt-8 grid gap-x-10 gap-y-4 border-t-2 border-ink pt-5 sm:grid-cols-3">
+                <div>
+                    <dt class="text-[0.9375rem]">Kunde</dt>
+                    <dd class="font-extrabold text-lg">{entry.data.kunde}</dd>
+                </div>
+                <div>
+                    <dt class="text-[0.9375rem]">Laufzeit</dt>
+                    <dd class="font-extrabold text-lg">{entry.data.laufzeit}</dd>
+                </div>
+                <div>
+                    <dt class="text-[0.9375rem]">Branche</dt>
+                    <dd class="font-extrabold text-lg">{entry.data.branche}</dd>
+                </div>
+            </dl>
+        </PageSign>
 
-        <div class="mx-auto max-w-2xl mt-24">
-            <h3 class="font-display font-semibold text-secondary text-2xl">
-                Was wir eingesetzt haben
-            </h3>
-            <ul role="list" class="my-6 flex flex-wrap items-center justify-center gap-4">
-            {tools?.map((tool) => (
-                <li>
-                    <a
-                        href={`/tooling/${tool.slug}`}
-                        class="inline-flex items-center px-3 py-1.5 rounded-full bg-secondary text-secondary-foreground text-sm font-medium transition-colors hover:bg-gray-700"
-                    >
-                        {tool.data.name}    
-                    </a>    
-                </li>
-            ))}
-            </ul>
-        </div>
-        
-      </div>
+        <div class="wrap mt-10 sm:mt-14">
+            {
+                entry.data.image && (
+                    <figure class="mx-auto max-w-[68rem]">
+                        <Image
+                            class="w-full rounded-[6px] object-cover"
+                            src={entry.data.image.url}
+                            alt={entry.data.image.alt}
+                            width={1360}
+                            quality={85}
+                        />
+                    </figure>
+                )
+            }
 
-      <div class="mt-24">
-        <div class="border-t border-muted bg-muted/80 sm:mt-32 lg:mt-40">
-            <div class="mx-auto max-w-8xl px-6 lg:px-8">
-                <div class="mx-auto max-w-2xl lg:max-w-none">
-                    <div class="mx-auto max-w-5xl">
-                        <dl class="-mx-6 grid grid-cols-1 text-sm text-secondary sm:mx-0 sm:grid-cols-3">
-                            <div class="border-t border-muted px-6 py-4 first:border-t-0 sm:border-l sm:border-t-0 hover:bg-gray-950 hover:text-white transition-colors">
-                                <dt class="font-semibold text-secondary">Kunde</dt>
-                                <dd>
-                                    {entry.data.kunde}
-                                </dd>
-                            </div>
-                            <div class="border-t border-muted px-6 py-4 first:border-t-0 sm:border-l sm:border-t-0 hover:bg-gray-950 hover:text-white transition-colors">
-                                <dt class="font-semibold text-secondary">Laufzeit</dt>
-                                <dd>
-                                    {entry.data.laufzeit}
-                                </dd>
-                            </div>
-                           
-                            <div class="border-t border-muted px-6 py-4 first:border-t-0 sm:border-l sm:border-t-0 hover:bg-gray-950 hover:text-white transition-colors">
-                                <dt class="font-semibold text-secondary">Links</dt>
-                                <dd class="flex flex-col gap-y-1">
-                                    {entry.data.links?.map((link) => (
-                                        <a href={link.url} class="inline-block mr-2" target="_blank" rel="noopener noreferrer">
-                                            {link.title}
+            <div class="prose-jk mx-auto mt-12 sm:mt-16">
+                <Content />
+            </div>
+
+            <footer class="mx-auto mt-16 mb-24 max-w-[40rem] border-t-[3px] border-ink pt-8 space-y-10">
+                {
+                    tools.length > 0 && (
+                        <div>
+                            <h2 class="text-lg font-extrabold mb-3">Eingesetzt</h2>
+                            <ul class="flex flex-wrap gap-2" role="list">
+                                {tools.map((tool) => (
+                                    <li>
+                                        <a href={`/tooling/${tool.slug}`} class="target tool-chip">
+                                            {tool.data.name}
                                         </a>
-                                    ))}
-                                </dd>
-                            </div>                    
-                        </dl>
-                    </div>
-                </div>
-            </div>
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    )
+                }
+                {
+                    entry.data.links && entry.data.links.length > 0 && (
+                        <div>
+                            <h2 class="text-lg font-extrabold mb-3">Links</h2>
+                            <ul class="space-y-2" role="list">
+                                {entry.data.links.map((link) => (
+                                    <li>
+                                        <a
+                                            href={link.url}
+                                            class="inline-flex items-center gap-2 font-bold underline decoration-2 underline-offset-[0.25em] hover:bg-signal"
+                                            rel="noopener"
+                                        >
+                                            {link.title}
+                                            <Pictogram name="arrow-diag" size={16} />
+                                            <span class="visually-hidden">(externe Website)</span>
+                                        </a>
+                                    </li>
+                                ))}
+                            </ul>
+                        </div>
+                    )
+                }
+            </footer>
         </div>
-        <div class="border-y border-muted bg-muted/80">
-            <div class="-my-px mx-auto max-w-304 bg-gray-200">
-                <div class="group relative">
-                    {
-                        entry.data.image && (
-                                <Image
-                                    class="rounded-lg object-cover object-center transition-all grayscale group-hover:grayscale-0"
-                                    src={entry.data.image.url}
-                                    alt={entry.data.image.alt}
-                                    width={1280}
-                                    quality={90}
-                                />
-                        )
-                    }
-                </div>
-            </div>
-        </div>
-      </div>
-    </header>
-
-
-    <main class="mx-auto max-w-8xl px-6 lg:px-8 mt-24 sm:mt-32 lg:mt-40">
-        <div class="mx-auto max-w-2xl lg:max-w-none">
-            <div class="*:mx-auto *:max-w-3xl *:first:mt-0! *:last:mb-0!">
-                <div class="prose prose-invert prose-stone">
-                    <Content />
-                </div>
-            </div>
-        </div>
-        
-    </main>
-  </article>
+    </article>
 </Layout>
+
+<style>
+    .tool-chip {
+        min-height: 2.5rem;
+        padding: 0.35rem 0.7rem;
+        font-size: 0.9375rem;
+    }
+</style>

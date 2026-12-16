@@ -26,10 +26,11 @@ Ich habe Velcure von der Konzeption bis zur Realisierung umgesetzt und das Entwi
 
 In meiner Rolle als Lead-Entwickler war ich verantwortlich für:
 
-Die gesamte Technologie-Architektur
-Microservice- und API-Design
-Leitung des agilen Entwicklerteams
-Sprint-Planning und Code-Reviews
+- Die gesamte Technologie-Architektur
+- Microservice- und API-Design
+- Leitung des agilen Entwicklerteams
+- Sprint-Planning und Code-Reviews
+
 Velcure überzeugt durch moderne UX, umfassende Funktionen und hohe Skalierbarkeit. Die Lösung digitalisiert und optimiert alle Prozesse moderner Krankentransport-Unternehmen.
 
 Ich freue mich, meine Expertise im Bereich innovativer SaaS-Lösungen in Golang, PostgreSQL und React in Ihrem Projekt einzubringen.

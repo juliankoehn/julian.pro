@@ -3,7 +3,7 @@ title: Cloud-basiertes Survey-System für Mitarbeiter-Assessments
 description: Entwicklung eines SaaS-Survey-Systems für Mitarbeiter-Befragungen auf Basis von React, Go, Kubernetes und PostgreSQL.
 laufzeit: "2023"
 kunde: bestmed360
-branche: SaaS Krankentransport
+branche: Mitarbeiterbefragungen
 logo: 'customers/bestmed'
 links:
     - title: Website

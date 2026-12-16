@@ -1,148 +1,101 @@
 ---
-import Hero from '@/components/hero.astro';
-import Layout from '@/layouts/layout.astro';
-import { getSinglePage } from '@/lib/content-parser.astro';
-import { Icon } from "astro-icon/components";
-import { type CollectionEntry, getEntry } from 'astro:content';
-import clsx from 'clsx';
-import HeroImage from "@/assets/images/coworking_with_desks.jpg"
+import Layout from "@/layouts/layout.astro";
+import PageSign from "@/components/page-sign.astro";
+import Pictogram from "@/components/pictogram.astro";
+import { getSinglePage } from "@/lib/content-parser.astro";
+import { type CollectionEntry, getEntry } from "astro:content";
 
-// get all categories
-const allToolings = await getSinglePage('tooling');
-const services = await getSinglePage('services');
+const allToolings = await getSinglePage("tooling");
+const services = await getSinglePage("services");
 
+const categories = new Map<string, CollectionEntry<"categories">>();
+for (const tooling of allToolings) {
+    const id = tooling.data.category?.id;
+    if (id && !categories.has(id)) {
+        const c = await getEntry("categories", id);
+        if (c) categories.set(id, c);
+    }
+}
+---
 
-const collectCategories = async () => {
-    const categories: Map<string, CollectionEntry<'categories'>> = new Map();
+<Layout
+    title="Leistungen"
+    description="Profitiere von unserem umfassenden Leistungsspektrum - von der Beratung über Design bis hin zur Entwicklung und Optimierung deiner Digitalprojekte."
+>
+    <PageSign
+        title="Leistungen"
+        lead="Web-Entwicklung, App-Entwicklung, Individualsoftware, SEO-Optimierung und Prozesssoftware – maßgeschneiderte Lösungen für deine IT-Anforderungen."
+    />
 
-    for (const tooling of allToolings) {
-        if (!tooling.data.category) {
-            continue;
-        }
-        const category = tooling.data.category.id
+    <section class="wrap py-14 sm:py-20" aria-labelledby="was">
+        <h2 id="was" class="mb-6 text-[clamp(2rem,4vw,3rem)] font-extrabold tracking-[-0.03em]">Was wir machen</h2>
+        <ul class="board" role="list">
+            {
+                services.map((service) => (
+                    <li>
+                        <a href={`/leistungen/${service.slug}`} class="board-row service-row">
+                            <span class="text-[clamp(1.25rem,2.2vw,1.5rem)] font-extrabold leading-tight tracking-[-0.015em]">
+                                {service.data.name}
+                            </span>
+                            <span class="board-meta leading-snug">{service.data.shortDescription}</span>
+                            <span class="hidden sm:block">
+                                <Pictogram name="arrow" size={28} class="arrow-go" />
+                            </span>
+                        </a>
+                    </li>
+                ))
+            }
+        </ul>
+    </section>
 
-        if (!categories.has(category)) {
-            const c = await getEntry('categories', category)
-            categories.set(category, c);
+    <section class="wrap pb-20 sm:pb-28" aria-labelledby="womit">
+        <h2 id="womit" class="mb-8 text-[clamp(2rem,4vw,3rem)] font-extrabold tracking-[-0.03em]">
+            Womit wir gerne arbeiten
+        </h2>
+        <dl class="border-t-[3px] border-ink">
+            {
+                Array.from(categories.values()).map((category) => (
+                    <div class="grid gap-3 border-b-2 border-ink py-6 lg:grid-cols-[16rem_1fr] lg:gap-8">
+                        <dt class="text-xl font-extrabold">{category.data.name}</dt>
+                        <dd>
+                            <p class="text-slate max-w-[62ch]">{category.data.description}</p>
+                            <ul class="mt-4 flex flex-wrap gap-2" role="list">
+                                {allToolings
+                                    .filter((t) => t.data.category?.id === category.id)
+                                    .map((tool) => (
+                                        <li>
+                                            <a href={`/tooling/${tool.slug}`} class="target tool-chip">
+                                                {tool.data.name}
+                                            </a>
+                                        </li>
+                                    ))}
+                            </ul>
+                        </dd>
+                    </div>
+                ))
+            }
+        </dl>
+    </section>
+</Layout>
+
+<style>
+    .service-row {
+        grid-template-columns: minmax(0, 1fr);
+        row-gap: 0.35rem;
+        padding-block: 1.1rem;
+    }
+
+    @media (min-width: 768px) {
+        .service-row {
+            grid-template-columns: 18rem minmax(0, 1fr) 2.25rem;
+            column-gap: 1.5rem;
+            padding: 1.25rem 1rem;
         }
     }
 
-    return categories;
-}
-
-const categories = await collectCategories();
-
-
----
-
-<Layout title="Leistungen"
-    description="Profitiere von unserem umfassenden Leistungsspektrum - von der Beratung über Design bis hin zur Entwicklung und Optimierung deiner Digitalprojekte."
->
-<Hero
-    subtitle='Unsere Expertise'
-    heading='IT-Dienstleistungen für deinen Erfolg'
-    description='Unsere Dienstleistungen umfassen ein breites Spektrum, darunter Web-Entwicklung, App-Entwicklung, Individualsoftware, SEO-Optimierung und Prozesssoftware. Wir bieten umfassende Unterstützung und maßgeschneiderte Lösungen für alle deine IT-Anforderungen. Egal, ob du nach individuellen Anwendungen, Online-Präsenzen oder Suchmaschinenoptimierung suchst – wir haben die Erfahrung und das Fachwissen, um deine Ziele zu erreichen.'
-    image={{
-        src: HeroImage,
-        alt: 'Coworking mit Schreibtischen'
-    }}
-/>
-
-<section class="relative px-5vw w-full py-24 sm:py-32">
-    <div class="max-w-8xl mx-auto w-full">
-        <div class="mx-auto max-w-2xl lg:text-center">
-            <h2 class="text-base font-semibold leading-7 text-gray-950">
-                Was wir machen
-            </h2>
-            <p class="mt-2 text-3xl font-bold tracking-tight text-gray-950 sm:text-4xl">
-                Wir bringen deine Ideen zum Leben!
-            </p>
-            <p class="mt-6 text-lg leading-8 text-gray-800">
-                Egal ob Strategie, Design, Entwicklung, Hosting, Marketing oder Optimierung - unser Netzwerk 
-                aus Profis hat für alles eine Antwort. <br /><br -/>
-                Unser breites Netzwerk aus Experten steht bereit, um deine individuellen Anforderungen zu erfüllen. Wir haben zahlreiche Unternehmen dabei unterstützt, online zu wachsen, Sichtbarkeit zu steigern und innovative Lösungen zu entwickeln. Vertrau uns und lass uns gemeinsam an deinem digitalen Erfolg arbeiten.
-            </p>
-        </div>
-        <div class="mx-auto mt-16 max-w-2xl sm:mt-20 lg:mt-24 lg:max-w-none">
-            <dl class="grid max-w-xl grid-cols-1 gap-x-8 gap-y-16 lg:max-w-none lg:grid-cols-3">
-                {services.map((service) => (
-                    <div class="flex flex-col">
-                        <dt class="flex items-center gap-x-3 text-base font-semibold leading-7 text-gray-900">
-                            <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-gray-950">
-                                <Icon name={service.data.icon} class="h-5 w-5 flex-none text-white" />   
-                            </div>
-                            {service.data.name}  
-                        </dt>    
-                        <dd class="mt-4 flex flex-auto flex-col text-base leading-7 text-gray-800">
-                            <p class="flex-auto">
-                                {service.data.shortDescription}    
-                            </p>
-                            <p class="mt-6">
-                                <a href={`/leistungen/${service.slug}`} class="text-sm font-semibold leading-6 text-gray-900 underlined">
-                                    Mehr Erfahren <span aria-hidden="true">→</span>
-                                </a>
-                            </p>
-                        </dd>
-                    </div>
-                ))}
-            </dl>
-        </div>
-    </div>
-</section>
-
-
-
-<section class="relative px-5vw w-full py-24 sm:py-32">
-    <div class="max-w-8xl mx-auto w-full">
-        <h1 class="text-3xl font-bold tracking-tight text-primary sm:text-4xl max-w-2xl">
-            <span class="text-3xl sm:text-4xl mt-6 max-w-5xl font-display">
-                Womit wir gerne Arbeiten
-            </span>
-        </h1>
-    </div>
-    <ul role="list" class="grid grid-cols-1 gap-10 sm:grid-cols-2 mt-8">
-        {Array.from(categories.values()).map((category) => (
-            <li class={clsx(
-                "text-base text-gray-600 before:bg-gray-950 after:bg-gray-100",
-            )}>
-                <div
-                    class="pl-8 relative before:absolute after:absolute before:bg-neutral-950 after:bg-neutral-950/10 before:left-0 before:top-0 before:h-6 before:w-px after:bottom-0 after:left-0 after:top-8 after:w-px"
-                >
-                    <h5 class="font-display text-2xl font-medium text-gray-950">
-                        {category.data.name}
-                    </h5>
-                    <div class="relative mb-4 flex flex-wrap gap-2 mt-2">
-                        {allToolings.filter((t) => {
-                            if (!t.data.category) {
-                                return false;
-                            }
-                            return t.data.category?.id === category.id;
-                        }).map((tool) => {
-                            return (
-                                <a
-                                    href={`/tooling/${tool.slug}`}
-                                    class={clsx(
-                                        "relative grid items-center font-sans font-medium uppercase whitespace-nowrap select-none",
-                                        "transition-colors bg-gray-900 hover:bg-gray-700 text-white py-1 px-2 text-xs rounded-lg"
-                                    )}
-                                >
-                                    <span>
-                                        {tool.data.name}
-                                    </span>
-                                </a>
-                            )
-                        })}   
-                    </div>
-                    <p class="">
-                        {category.data.description}    
-                    </p>
-                </div>
-                
-                
-            </li>
-        ))}
-        
-    </ul>
-</section>
-
-</Layout>
+    .tool-chip {
+        min-height: 2.5rem;
+        padding: 0.35rem 0.7rem;
+        font-size: 0.9375rem;
+    }
+</style>
