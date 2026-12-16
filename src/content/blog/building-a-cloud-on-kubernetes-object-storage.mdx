@@ -1,0 +1,563 @@
+---
+language: en
+translationKey: cloud-on-kubernetes-9
+series:
+  id: cloud-on-kubernetes
+  part: 9
+title: "Building a cloud on Kubernetes, part 9: Object storage"
+description: "Object storage with an S3 API on the Ceph cluster from part 8: buckets and access keys as custom resources, an ObjectStoreDriver port with an RGW adapter, tenants and accounts per project, secrets customers see exactly once, and usage events for storage, requests and egress."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+  - security
+  - storage
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes logo"
+date: 2026-08-25
+updated: 2026-12-16
+---
+
+import ObjectStorage from "../../components/diagrams/object-storage.astro";
+
+In [part 8](/blog/building-a-cloud-on-kubernetes-block-storage) the machines got data that outlives them: volumes, images and snapshots on a separate Ceph cluster, apart from the hypervisors, reached through another port, the `StorageDriver`, and selected through a `VolumeClass` instead of pool names. A volume is always attached to a machine. Without a VM it is a block device nobody can do anything with.
+
+Object storage works differently. A bucket is not attached to any machine. Customers reach it over HTTPS through the S3 API – from a VM, from a Kubernetes cluster of their own, from a CI pipeline or from a backup tool in their own data centre. For the first time in this series, a customer talks directly to a component of the platform that is not the [public API](/blog/building-a-cloud-on-kubernetes-public-api).
+
+This part builds object storage on the Ceph cluster from part 8: with buckets and access keys as custom resources, a port of its own with an adapter for the RADOS Gateway, a mapping of organisations and projects onto tenants and accounts, secrets that never land in etcd, and usage events for the billing from part 5.
+
+## A different kind of service
+
+Machines, networks and volumes are classic IaaS. Object storage does not quite fit that picture:
+
+- **The data plane is public.** Customers do not upload objects through the public API but directly to the S3 endpoint. Separate credentials, separate permissions and separate limits apply there.
+- **There is no machine in between.** What a bucket can do – versioning, lifecycle, encryption, object lock – is a function of the service, not of an operating system the customer configures.
+- **Usage is different.** Applications write uploads and exports, backup tools write backups, websites fetch static assets. Billing is not by running time but by stored bytes, requests and outgoing traffic.
+
+Strictly speaking, object storage is therefore closer to a platform service than to IaaS. It still belongs in this offering. Customers expect it next to VMs, because almost every application stores files somewhere and because backups need a place outside the machines they protect. And the platform needs it itself: the audit archive from [part 7](/blog/building-a-cloud-on-kubernetes-observability) lives in a bucket with object lock, the image import from part 8 publishes its images there, and Proxmox Backup Server can write to S3 since version 4.0.
+
+The pattern stays the same as in every part so far: orders go through the public API, the desired state lives in custom resources, a controller reconciles it with the backend through a port. The only new thing is that the data flows past all of that.
+
+<ObjectStorage lang="en" />
+
+## Which backend?
+
+### Ceph RADOS Gateway
+
+The Ceph cluster from part 8 comes with an S3 gateway: the **RADOS Gateway (RGW)**. It stores objects in the same RADOS cluster as the volumes, but in pools of its own with their own replication or erasure coding. Most of Ceph is licensed under LGPL 2.1 or 3.0. The current release lines are Tentacle (20.2) and Umbrella (21.2, since October 2026); end of support for Squid (19.2) was planned for early December 2026.
+
+For a platform with many customers, the multi-tenancy features of the RGW matter most:
+
+- **Tenants** separate namespaces. Each tenant has its own bucket names; two customers can both have a bucket `backups`.
+- **Accounts**, since Squid. An account bundles users, groups and roles and enables an IAM API for its root user, similar to AWS. Buckets created by account users belong to the account, not to the individual user. Account users start with no permissions at all; only policies grant them.
+- **Bucket policies** and IAM policies, including conditions such as `aws:SecureTransport` or `aws:SourceIp`.
+- **Quotas** per user, per bucket and, since Squid, per account.
+- **STS** with `AssumeRole` and `AssumeRoleWithWebIdentity` for short-lived credentials.
+
+On top of that come server-side encryption with an external KMS, S3 object lock and a usage log. More on all three below.
+
+### Alternatives
+
+- **[Garage](https://garagehq.deuxfleurs.fr/)** is a lean, geo-distributed object store under AGPLv3, built for small clusters across several sites. According to its own compatibility list it lacks bucket policies (Garage has its own permission system), versioning, object lock and SSE-S3/KMS; SSE-C is implemented. Excellent for a small site, too thin as a multi-tenant service with compliance requirements.
+- **[SeaweedFS](https://github.com/seaweedfs/seaweedfs)** is licensed under Apache 2.0 and its S3 gateway now includes IAM, bucket policies and STS with OIDC. It is a serious option if there is no Ceph cluster – here it would be a second storage system next to the one from part 8.
+- **MinIO** was the default answer for a long time. The community edition is still AGPLv3, but since late 2025 it has been distributed as source code only, it then went into maintenance mode, and the repository was archived on 25 April 2026. Since then the README points to AIStor, which comes under its own licences. Anyone building today plans with MinIO only in that form.
+
+### Why RGW
+
+Two reasons decide it. First, there is **one storage cluster**, not two: one operations team, one monitoring setup, one upgrade process, one capacity plan for volumes and objects. Second, **multi-tenancy is mature**: tenants, accounts, IAM policies, quotas and STS are exactly the building blocks a public cloud needs, and they have existed in Ceph for years or since Squid respectively.
+
+The price is complexity. A Ceph cluster is not a small system, and the RGW has many knobs. Anyone not running a Ceph cluster is often better served by SeaweedFS or Garage. Because the backend sits behind a port, this decision stays reversible.
+
+## The resource model
+
+The new resources get an API group of their own, `objectstorage.example.cloud/v1alpha1`, and a controller of their own with its own ServiceAccount. Object storage has nothing in common with compute apart from the tenant labels – and a separate controller gets separate RBAC rules and a separate OpenBao path, as [part 4](/blog/building-a-cloud-on-kubernetes-zero-trust) requires. The admission policy for tenant labels from part 6 adds the new group to its `resourceRules`, and the registry in the `meta` package gets a finalizer `objectstorage.example.cloud/cleanup`.
+
+Three kinds are enough:
+
+```go
+package v1alpha1
+
+// ObjectStoreClassSpec describes where buckets of this class live.
+// Cluster-scoped, maintained by the operator – like MachineClass and VolumeClass.
+type ObjectStoreClassSpec struct {
+	// Adapter, e.g. "rgw".
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="driver is immutable"
+	Driver string `json:"driver"`
+	// Target in the backend, e.g. the zonegroup of a Ceph cluster.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="target is immutable"
+	Target string `json:"target"`
+	// Public S3 endpoint that customers see.
+	Endpoint string `json:"endpoint"`
+}
+
+type BucketSpec struct {
+	// S3 name, chosen by the customer, unique within the project. Deliberately without dots, see TLS.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="bucketName is immutable"
+	BucketName string `json:"bucketName"`
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="class is immutable"
+	ObjectStoreClassName string `json:"objectStoreClassName"`
+	// +optional
+	Versioning bool `json:"versioning,omitempty"`
+	// +optional
+	ObjectLock *ObjectLockSpec `json:"objectLock,omitempty"`
+}
+
+type ObjectLockSpec struct {
+	// +kubebuilder:validation:Enum=Governance;Compliance
+	Mode string `json:"mode"`
+	// +kubebuilder:validation:Minimum=1
+	Days int32 `json:"days"`
+}
+
+type AccessKeySpec struct {
+	// Buckets in the same namespace and what the key may do there.
+	// +kubebuilder:validation:MinItems=1
+	Grants []BucketGrant `json:"grants"`
+	// At most two keys: the current one and the new one during a rotation.
+	// +kubebuilder:validation:MaxItems=2
+	Keys []KeyRef `json:"keys"`
+}
+
+type BucketGrant struct {
+	Bucket string `json:"bucket"` // name of the Bucket resource, not the S3 name
+	// +kubebuilder:validation:Enum=Read;Write;ReadWrite
+	Access string `json:"access"`
+}
+
+type KeyRef struct {
+	ID string `json:"id"` // access key ID – not a secret
+	// +optional
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
+}
+```
+
+As usual, the status holds conditions and what the controller has observed: the account ID of the project, size and object count of a bucket, the state of each key (`Pending`, `Active`, `Expired`). The secret of a key appears nowhere in the resource, neither in the spec nor in the status. How it still reaches the customer is shown in the chapter on access keys.
+
+### Stable keys and customer names
+
+For machines the API assigns the name of the custom resource, and the stable key is the UID. Buckets have a peculiarity: the customer chooses the S3 name, and it is also what their application uses to address the bucket. It cannot be renamed in S3.
+
+Still, the S3 name does not become the name of the custom resource. [Part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations) established that names and label values of the platform are internal IDs – and a bucket name like `mueller-logistics-payroll` reveals more than should show up in logs, metrics and tickets. The API therefore derives the name deterministically, following the same pattern as `resourceID` in part 5:
+
+```go
+// bucketResourceID is unique per project and S3 name – and does not show the name in plain text.
+func bucketResourceID(project, bucketName string) string {
+	sum := sha256.Sum256([]byte(project + "\x00" + bucketName))
+	return "bkt-" + hex.EncodeToString(sum[:8])
+}
+```
+
+This has a side effect we gladly accept: if a customer creates the same bucket twice, the second `Create` fails in Kubernetes with `AlreadyExists`. Uniqueness of the name within the project is thus guaranteed by the API server, not by a check in the API that two parallel requests could slip past. The API responds with `409` and a problem type `bucket-exists`.
+
+The stable key remains the UID. The adapter writes it to the bucket as a tag, and the account ID is in the status. If a bucket is deleted and recreated under the same name, the new resource has the same name but a new UID – and the adapter can tell from the tag whether a bucket it finds really belongs to this resource.
+
+### What already exists: COSI and Rook
+
+**COSI**, the Container Object Storage Interface, is SIG Storage's attempt to do for object storage what CSI did for volumes. It knows `BucketClass` and `BucketAccessClass` (from the operator), `BucketClaim` and `BucketAccess` (from the user) and `Bucket` as the cluster-scoped counterpart of a PersistentVolume. KEP-1979 targets beta with Kubernetes 1.38; in the repository the API is `v1alpha2` and marked pre-alpha there. Drivers exist from Rook, NetApp Trident and Scality, among others.
+
+**Rook** brings its own model for exactly the RGW we use: `CephObjectStore`, `CephObjectStoreUser` and the `ObjectBucketClaim` from lib-bucket-provisioner. The current version is Rook 1.21, with support for Ceph Umbrella.
+
+We take ideas from both: the split into class (operator) and claim (user), access as a resource of its own next to the bucket, and permissions as modes per bucket. We do not take the resources themselves, for three reasons:
+
+- **Credentials end up in Kubernetes secrets.** COSI creates a secret with endpoint and key for every `BucketAccess`, Rook does the same for every claim. That is right for pods in the same cluster. Our customers have no pods in our cells – and their keys must never be stored in etcd.
+- **The audience is different.** COSI answers the question "How does a pod get a bucket?". We answer "How does a project get a bucket, and who may use it how?". Tenant, account, quota and billing do not appear in COSI.
+- **Stability.** A pre-alpha API as the foundation of a public interface is a risk we do not need. Behind the public API our model may change without customers noticing – that was the argument for the translation layer in part 5.
+
+## Tenancy and names
+
+### The global namespace
+
+S3 has a design flaw that every implementation inherits: bucket names are global per endpoint. At AWS that means practically worldwide. A customer who wants `backups` only gets it if nobody else has it. For a public cloud this means: a customer can find out via names which buckets other customers have, and names become a scarce resource.
+
+The RGW solves this with **tenants**. Each tenant has its own namespace, addressed internally as `tenant:bucket`. We map projects onto it:
+
+- **Tenant = project ID.** Each project gets its own namespace for buckets. `backups` exists once in every project.
+- **One account per project.** It lives in the project's tenant, owns all buckets and carries the quota.
+- **One account user per `AccessKey` resource**, with an IAM policy that maps exactly the grants of the resource.
+
+The organisation does not appear in the RGW. As everywhere, it is attached as a label to the custom resources.
+
+### Path-style, virtual-hosted-style and TLS
+
+S3 knows two ways of addressing a bucket:
+
+- **Path-style:** `https://s3.fra1.example.cloud/backups/2026/12/db.tar`
+- **Virtual-hosted-style:** `https://backups.s3.fra1.example.cloud/2026/12/db.tar`
+
+AWS prefers virtual-hosted-style, and many SDKs use it by default. For the RGW this requires `rgw_dns_name` set to the endpoint, a wildcard DNS record `*.s3.fra1.example.cloud` and a wildcard certificate for the same name. A wildcard certificate covers exactly one label. A bucket name with a dot – `backups.prod` – would result in a host name with two labels in front of the domain, and TLS verification fails. That is why the schema in `BucketSpec` allows no dots.
+
+And the tenants? The RGW documentation states clearly that a tenant cannot be given in the host name; colons are not allowed there. That is less bad than it sounds: for **authenticated** requests the RGW derives the tenant from the credentials. An application with a key from project `7f3k2m` simply writes to `backups`, with either addressing style. The explicit prefix `7f3k2m:backups` is only needed for **anonymous** access to a public bucket or for access to another tenant's bucket – and both are blocked by default with us anyway.
+
+For customers this means: path-style always works, virtual-hosted-style works for all authenticated access. In the AWS SDK for Go v2, `o.UsePathStyle = true` in the client options switches to path-style.
+
+## The port: ObjectStoreDriver
+
+The object storage controller talks through a port of its own, next to `Driver`, `NetworkDriver` and IPAM from [part 3](/blog/building-a-cloud-on-kubernetes-networks) and the `StorageDriver` from part 8. The reasons are the same as there: a different backend, different permissions, different tests.
+
+```go
+package objstore
+
+// Project is the unit that tenant and account in the backend are mapped onto.
+type Project struct {
+	ID string // project ID, also the tenant in the RGW
+}
+
+type BucketInfo struct {
+	OwnerKey  string // UID from the tag; empty if the bucket has none yet
+	SizeBytes int64
+	Objects   int64
+}
+
+type Key struct {
+	ID     string
+	Secret logfields.Secret // redacts itself in every log, see part 7
+}
+
+type UsageRecord struct {
+	Bucket        string
+	Hour          time.Time
+	Category      string // e.g. get_obj, put_obj
+	Ops           uint64
+	BytesSent     uint64 // egress
+	BytesReceived uint64
+}
+
+// ObjectStoreDriver is the port for buckets and access keys.
+type ObjectStoreDriver interface {
+	// EnsureProject creates tenant, account and root key. Returns the account ID.
+	EnsureProject(ctx context.Context, p Project) (account string, err error)
+	SetQuota(ctx context.Context, account string, maxBytes, maxObjects int64) error
+
+	EnsureBucket(ctx context.Context, account string, owner driver.Owner, spec BucketSpec) (BucketInfo, error)
+	// DeleteBucket only deletes empty buckets. Otherwise: ErrBucketNotEmpty.
+	DeleteBucket(ctx context.Context, account, bucketName string) error
+
+	// EnsureUser creates the user of an AccessKey resource and sets its policy.
+	EnsureUser(ctx context.Context, account string, owner driver.Owner, grants []Grant) (user string, err error)
+	CreateKey(ctx context.Context, account, user string, k Key) error // idempotent via k.ID
+	RevokeKey(ctx context.Context, account, user, keyID string) error
+	ListKeys(ctx context.Context, account, user string) ([]string, error)
+
+	Usage(ctx context.Context, account string, from, to time.Time) ([]UsageRecord, error)
+}
+```
+
+Two differences from the previous ports. First, there are **no tasks**. Proxmox accepts jobs and runs them in the background; the RGW creates users, keys and buckets synchronously, in milliseconds. A `TaskPoller` would be ceremony without benefit here. Second, the port uses `Ensure` throughout, like the `NetworkDriver`: the adapter compares, writes the difference and returns the actual state.
+
+`ListKeys` returns IDs only, never secrets. The controller needs them for the drift check: which keys exist in the RGW, which are in the spec?
+
+## The RGW adapter
+
+### Three APIs, separate endpoints
+
+The adapter speaks three interfaces of the RGW:
+
+- the **Admin Ops API** for accounts, users, keys, quotas and usage. In Go there is the `rgw/admin` package from [go-ceph](https://github.com/ceph/go-ceph) for this; the account functions have been stable there since v0.40, the current version is v0.42.
+- the **S3 API** for buckets, tags, encryption, versioning, object lock and bucket policies, with the AWS SDK for Go v2.
+- the account's **IAM API** for user policies, also with the AWS SDK.
+
+The Admin Ops API does not belong on the internet. The RGW controls through `rgw_enable_apis` which interfaces an instance offers. The instances behind the public endpoint run without `admin`; a separate group of instances in the management network offers only `admin`, `s3` and `iam` and is reachable only by the controller – over mTLS through a proxy in front, with the identities from part 4.
+
+### Credentials with minimal privileges
+
+The adapter authenticates to the Admin Ops API with an RGW user of its own. Its permissions are caps:
+
+```bash
+radosgw-admin user create --uid=iaas-objectstore --display-name="IaaS object storage controller"
+radosgw-admin caps add --uid=iaas-objectstore \
+    --caps="users=write; user-info-without-keys=read; buckets=read; usage=read; accounts=read,write"
+```
+
+One detail matters: `users=read` would allow `GET /admin/user`, and that response contains the secrets of all of the user's keys. The cap `user-info-without-keys=read` returns the same information without keys. The controller can thus create users and set keys, but cannot read customer keys.
+
+The credentials of this user live in OpenBao like the Proxmox tokens, under `secret/iaas/objectstore/<cluster>`, and rotate with the same job as in [part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver): create a new key, write it to OpenBao, grace period, delete the old one. An RGW user can have several keys at once, which makes the overlap easy.
+
+For S3 and IAM the adapter needs the root keys of the accounts, because only the account root may create buckets on behalf of the account and set policies. `EnsureProject` creates these keys, writes them to `secret/iaas/objectstore/<cluster>/accounts/<account>` and reads them when needed. They are the only case in which the platform keeps S3 secrets itself – and none of them belongs to a customer.
+
+### Creating buckets
+
+```go
+func (a *Adapter) EnsureBucket(ctx context.Context, account string, owner driver.Owner,
+	spec objstore.BucketSpec) (objstore.BucketInfo, error) {
+	s3c, err := a.s3For(ctx, account) // client with the account's root key
+	if err != nil {
+		return objstore.BucketInfo{}, err
+	}
+	b := aws.String(spec.Name)
+
+	_, err = s3c.CreateBucket(ctx, &s3.CreateBucketInput{
+		Bucket:                     b,
+		ObjectLockEnabledForBucket: aws.Bool(spec.ObjectLock != nil),
+	})
+	var owned *types.BucketAlreadyOwnedByYou
+	if err != nil && !errors.As(err, &owned) {
+		return objstore.BucketInfo{}, err
+	}
+
+	// The stable key: if the bucket belongs to another resource, we leave it alone.
+	tag, err := a.ownerTag(ctx, s3c, spec.Name)
+	if err != nil {
+		return objstore.BucketInfo{}, err
+	}
+	if tag != "" && tag != owner.Key {
+		return objstore.BucketInfo{OwnerKey: tag}, objstore.ErrForeignBucket
+	}
+	if tag == "" {
+		if _, err := s3c.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{Bucket: b,
+			Tagging: &types.Tagging{TagSet: []types.Tag{
+				{Key: aws.String("k8s-uid"), Value: aws.String(owner.Key)},
+			}}}); err != nil {
+			return objstore.BucketInfo{}, err
+		}
+	}
+
+	// Defaults that apply to every bucket – set again on every run.
+	if _, err := s3c.PutPublicAccessBlock(ctx, &s3.PutPublicAccessBlockInput{Bucket: b,
+		PublicAccessBlockConfiguration: &types.PublicAccessBlockConfiguration{
+			BlockPublicAcls: aws.Bool(true), IgnorePublicAcls: aws.Bool(true),
+			BlockPublicPolicy: aws.Bool(true), RestrictPublicBuckets: aws.Bool(true),
+		}}); err != nil {
+		return objstore.BucketInfo{}, err
+	}
+	if _, err := s3c.PutBucketEncryption(ctx, &s3.PutBucketEncryptionInput{Bucket: b,
+		ServerSideEncryptionConfiguration: &types.ServerSideEncryptionConfiguration{
+			Rules: []types.ServerSideEncryptionRule{{ApplyServerSideEncryptionByDefault: &types.ServerSideEncryptionByDefault{
+				SSEAlgorithm: types.ServerSideEncryptionAes256, // SSE-S3, keys in OpenBao
+			}}}}}); err != nil {
+		return objstore.BucketInfo{}, err
+	}
+	if err := a.ensureVersioningAndLock(ctx, s3c, spec); err != nil {
+		return objstore.BucketInfo{}, err
+	}
+	return a.bucketInfo(ctx, account, spec.Name, owner.Key)
+}
+```
+
+The pattern is familiar from part 2: the controller can crash between `CreateBucket` and `PutBucketTagging`. Then a bucket exists without a tag. On the next run `CreateBucket` reports success or `BucketAlreadyOwnedByYou`, the adapter finds no tag and adopts the bucket. That is safe because the bucket lives in the project's tenant and the resource name is derived from project and S3 name: there cannot be a second resource that means the same bucket. If the bucket carries a foreign UID instead, the controller reports `Conflict` and touches nothing.
+
+`bucketInfo` reads size and object count through `GET /admin/bucket`. The controller writes them to the status only on noticeable changes, so that uploads do not create write load on etcd.
+
+### Deleting: report, don't act
+
+S3 only deletes empty buckets. The Admin Ops API could delete full ones with `purge-objects`. The adapter does not: a `DELETE` in the public API that silently destroys terabytes is exactly the kind of destructive correction that has been called "report, don't act" since part 1. The API rejects deleting a bucket that contains objects (`409`, problem type `bucket-not-empty`, object count from the status). If the status is stale and the bucket is not empty after all, the controller sets the condition `DeletionBlocked` with reason `BucketNotEmpty`, keeps the finalizer and retries periodically. Buckets with object lock cannot be deleted anyway until all retention periods have expired.
+
+The final deletion of all data of a project – for example at the end of a contract – is a separate, logged process with an approval, not a side effect of a reconcile.
+
+## Access keys
+
+### Visible exactly once
+
+An S3 secret is a password. The customer has to receive it once; after that it should exist nowhere outside the RGW. That clashes with our asynchronous model: the API creates a custom resource and responds immediately with `202`; only the controller creates the key in the RGW. Where does the secret live in between?
+
+Not in the custom resource. Neither in the spec nor in the status, and not in a Kubernetes secret either – all of these end up in etcd, in backups, in the audit log at level `RequestResponse`. Instead, **the API** generates the key pair and hands the secret over through OpenBao:
+
+```go
+func (s *Server) CreateAccessKey(ctx context.Context,
+	req api.CreateAccessKeyRequestObject) (api.CreateAccessKeyResponseObject, error) {
+	p, err := s.Projects.Get(ctx, req.Project)
+	if err != nil {
+		return nil, err
+	}
+	keyID := "EC" + rand.Text()[:18]                     // 20 characters, same format as AWS
+	secret := logfields.Secret(rand.Text() + rand.Text()) // crypto/rand, at least 256 bits
+
+	// 1. The secret goes to OpenBao, only for the handover to the controller.
+	if err := s.Handover.Put(ctx, p.ID, keyID, secret); err != nil {
+		return nil, err
+	}
+	// 2. The custom resource contains the key ID, never the secret.
+	ak := toAccessKeyCR(p, resourceIDFrom(ctx), *req.Body, keyID)
+	if err := s.cellClient(p).Create(ctx, ak); err != nil {
+		_ = s.Handover.Destroy(context.WithoutCancel(ctx), p.ID, keyID)
+		return nil, err
+	}
+	// 3. The secret appears in exactly one response.
+	return api.CreateAccessKey202JSONResponse{
+		Body: api.AccessKeyCreated{
+			Id:              ak.Name,
+			AccessKeyId:     keyID,
+			SecretAccessKey: string(secret),
+			Endpoint:        s.endpointFor(p),
+		},
+		Headers: api.CreateAccessKey202ResponseHeaders{CacheControl: "no-store"},
+	}, nil
+}
+```
+
+The controller picks up the secret during reconcile, creates the key in the RGW and destroys the handover entry:
+
+```go
+for _, k := range ak.Spec.Keys {
+	if existing[k.ID] {
+		continue
+	}
+	secret, err := r.Handover.Get(ctx, project, k.ID)
+	if errors.Is(err, handover.ErrGone) {
+		// No secret, no key. The customer has to create a new one.
+		r.setKeyState(&ak, k.ID, "Failed", "HandoverExpired")
+		continue
+	}
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := drv.CreateKey(ctx, account, user, objstore.Key{ID: k.ID, Secret: secret}); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Only after success: from now on the secret exists only in the RGW.
+	if err := r.Handover.Destroy(ctx, project, k.ID); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.setKeyState(&ak, k.ID, "Active", "Created")
+}
+```
+
+The handover entry lives in KV v2 under `secret/objectstore/handover/<project>/<keyID>`. The API may create entries there and delete them on failure, but not read them; the controller may read and delete; a `DELETE` on the metadata path removes all versions permanently. `delete_version_after` on the engine is no substitute, because it only soft-deletes. A sweeper destroys entries older than one hour and reports them as errors – a leftover secret means the controller could not create a key.
+
+Two consequences are worth knowing. The response to `POST` contains a secret, so no middleware may log response bodies, and `Cache-Control: no-store` keeps proxies and browsers from storing it. And the idempotency from part 5 applies only in part: a retry with the same idempotency key returns the resource, but no secret any more. The customer then deletes the key and creates a new one. Handing out a secret twice would be more convenient and exactly what we want to avoid.
+
+### Least privilege through policies
+
+Each `AccessKey` resource becomes an account user of its own. Its permissions come solely from the policy the adapter generates from the grants; without a policy, account users have no permissions at all. A key with `ReadWrite` on `backups` and `Read` on `assets` gets:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+      "Resource": ["arn:aws:s3:::backups", "arn:aws:s3:::assets"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"],
+      "Resource": ["arn:aws:s3:::backups/*"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": ["arn:aws:s3:::assets/*"]
+    }
+  ]
+}
+```
+
+Bucket administration – policies, lifecycle, deletion – is deliberately not included. That goes through the public API with its permissions from part 5, not through S3 keys. In addition, every bucket has a bucket policy that rejects requests without TLS (`aws:SecureTransport`). It still applies if customers are later allowed to add policies of their own.
+
+### Rotation, expiry and revocation
+
+For rotation the spec allows two keys. The procedure is the same as for the Proxmox tokens in part 2, just on the customer side: create a new key (`POST …/access-keys/{id}/keys`), switch applications over, delete the old key. Both are valid in the meantime; there is no window of `403`s.
+
+`expiresAt` is the safety net. The controller revokes expired keys itself, with `RevokeKey`, and marks them as `Expired`. The public API can let organisations enforce a maximum lifetime, similar to the token policy in Proxmox.
+
+Revoking means: the key ID disappears from the spec, the controller removes the key in the RGW. The interesting case is drift – a key exists in the RGW but is not in the spec. Since part 1, destructive corrections follow "report, don't act". Here we make an exception and revoke immediately, with an event and an alert: removing a key destroys no data, and an unknown key is a security problem, not an operational one. The safe direction here is "closed".
+
+### Without static keys: STS and OIDC
+
+Static keys are a compromise for tools that cannot do anything else. For everything else there is a better answer that fits [part 4](/blog/building-a-cloud-on-kubernetes-zero-trust): short-lived credentials through STS.
+
+The RGW supports `AssumeRoleWithWebIdentity`. A workload presents an OIDC token, the RGW validates it against an OIDC provider registered in the account and issues temporary credentials for a role, for one hour by default. This requires `rgw_s3_auth_use_sts = true` and an `rgw_sts_key` that encrypts the session tokens. For this, the adapter creates roles in the project's account whose trust policy only accepts tokens from the identity service from part 5 with a matching audience:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": { "Federated": ["arn:aws:iam:::oidc-provider/id.example.cloud/realms/customers"] },
+    "Action": ["sts:AssumeRoleWithWebIdentity"],
+    "Condition": {
+      "StringEquals": {
+        "id.example.cloud/realms/customers:app_id": "objectstorage-7f3k2m",
+        "id.example.cloud/realms/customers:sub": "svc-backup-runner"
+      }
+    }
+  }]
+}
+```
+
+In the RGW, `app_id` corresponds to the `aud` claim. Customers with a service account in the identity service – Terraform, CI pipelines, backup jobs – no longer need a permanent S3 key. For the platform's own workloads it goes one step further: the collector that writes the audit archive from part 7 can present a JWT-SVID from SPIRE, whose OIDC Discovery Provider the RGW knows as an issuer. Then the platform has no long-lived keys for its own buckets either.
+
+## Security
+
+**Private by default.** Every bucket gets a public access block with all four switches at creation. Public buckets – for static assets, say – are a separate, deliberate operation in the public API with a permission of their own, and the adapter sets the block again on every run – as with revoking unknown keys, that is the safe direction.
+
+**TLS everywhere.** The public endpoint only accepts HTTPS, terminated at the RGW itself or at a load balancer in front of it. The bucket policy with `aws:SecureTransport` is the second line.
+
+**Encryption at rest.** The RGW knows SSE-C (key from the customer per request), SSE-KMS (keys in an external KMS) and SSE-S3 (the RGW manages the keys itself in Vault). For SSE-KMS, Barbican, Vault and KMIP are implemented, for SSE-S3 only Vault. With `PutBucketEncryption`, SSE-S3 becomes the default of every bucket, as in the adapter above. The backend is OpenBao with the transit engine, connected like Vault: the RGW instances do not run in Kubernetes but on the Ceph cluster, and therefore authenticate through a local OpenBao agent instead of Kubernetes auth. SSE-S3 and SSE-KMS get separate transit mounts, as the Ceph documentation recommends.
+
+One caveat: Ceph documents and tests this integration against Vault. OpenBao is API-compatible for KV v2 and transit, but the combination belongs in your own integration tests before a customer stores data on it. And encryption at rest protects against stolen disks and badly disposed hardware, not against someone reading over S3 with valid keys.
+
+**Object lock.** The RGW supports S3 object lock with the governance and compliance modes as well as legal holds. Object lock requires versioning. Up to Squid it could only be enabled when creating a bucket; since Tentacle it can also be enabled later on versioned buckets. In compliance mode nobody can delete a protected object or shorten the retention period before it expires, not even an RGW admin.
+
+That is the foundation for the audit archive from part 7. It said there that "not even a platform admin" can delete. That holds at the S3 level. Whoever administers the Ceph cluster itself can delete pools, and everything in them. For an archive meant to protect against one's own admins, that means: a separate Ceph cluster, or at least a separate RGW zone in another data centre with separate administration – or an external provider. Object lock in the same cluster protects against mistakes and compromised S3 keys, not against the operator of the cluster.
+
+## Quotas and metering
+
+### Quotas
+
+In part 5 the API reserved quotas up front. That does not work for object storage: every upload bypasses the API. The quota has to be enforced where the data arrives – in the RGW.
+
+The limit itself stays in the API's quota store. The controller transfers it with `SetQuota` as an account quota to the RGW (`PUT /admin/account?quota`). In go-ceph, `SetAccountQuota` only arrived with v0.41; new functions start out as preview there and need the build tag `ceph_preview`. An account quota applies to all buckets of the account together, i.e. to the whole project. The number of buckets per project is limited by the account's `MaxBuckets`, the number of keys by `MaxAccessKeys`, and the `ResourceQuota` in the namespace is again the backstop.
+
+The Ceph documentation itself names one limitation: every RGW instance caches the quota statistics. With several instances a project can briefly exceed its limit. Anyone who needs exact enforcement sets the sync intervals to zero and pays with load. For a storage quota of terabytes an overrun of a few megabytes is acceptable.
+
+### Metering
+
+Three quantities are billed:
+
+- **Storage in GiB-hours.** Once an hour the meter queries size and object count of every bucket and sends a usage event. That is a sample, not a measurement: someone who stores 1 TiB for ten minutes and deletes it again may not show up in it.
+- **Requests.** The RGW usage log counts operations per user, bucket, hour and category (such as `get_obj` or `put_obj`), with successful and all requests separately. It has to be enabled with `rgw_enable_usage_log`.
+- **Egress.** The same log counts `bytes_sent` and `bytes_received`. Outgoing traffic is usually priced separately.
+
+The meter from part 5 gets a second reconciler for this, which watches the `Bucket` resources instead of `VirtualMachine` and fetches the usage data through the port. The events follow the same scheme as in part 5: CloudEvents with deterministic IDs, organisation and project in the payload, types such as `cloud.example.objectstorage.bucket.storage.v1`:
+
+```go
+// Bucket UID, hour and category: a second fetch of the same hour is a duplicate.
+e.SetID(fmt.Sprintf("%s/%d/%s", b.UID, u.Hour.Unix(), u.Category))
+e.SetType("cloud.example.objectstorage.bucket.requests.v1")
+e.SetSubject(b.Labels[cloudmeta.LabelProject] + "/" + b.Name)
+telemetry.InjectEvent(ctx, &e) // trace up to the invoice line, as in part 7
+```
+
+The usage log has a resolution of one hour, and it lives in the RGW, not in our store. The meter therefore only reads completed hours, remembers as in part 5 how far it has sent, and trims the log with `usage trim` only once billing has acknowledged the events. Organisation and project come from the labels of the resource, not from the RGW – it only knows tenant and bucket.
+
+## Observability
+
+The object storage controller uses the same `platform-kit` as all other services from [part 7](/blog/building-a-cloud-on-kubernetes-observability): `telemetry.Setup(ctx, "objectstorage-controller")`, spans around every call to the Admin Ops, S3 and IAM APIs, field names from `logfields`. The `Secret` type from part 7 matters more here than anywhere else: customer secrets pass through the controller, if only for milliseconds. In the public API all new errors are problem details from the `problem` package, with types of their own for `bucket-exists`, `bucket-not-empty` and `quota-exceeded`, and `kittest` checks the new handlers too.
+
+Two things are new. First, object storage has a data path the control plane does not see. Whether a customer's `GET` arrives in 50 milliseconds or in five seconds is not measured by any reconcile. The RGW provides its own metrics through the Ceph exporter or the Prometheus module of the Ceph manager, and a synthetic check regularly writes and reads an object through the public endpoint – the SLO closest to what customers experience. Second, the RGW ops log provides a trail of individual S3 requests. Like the audit logs, it belongs in a store of its own with its own retention period, and it contains personal data such as IP addresses.
+
+## Limits
+
+- **One project, one cell, one Ceph cluster.** Buckets live where the project's cell has its Ceph cluster. The RGW can do multisite replication between regions, but that is an operation of its own with its own questions about consistency and cost.
+- **Measurement accuracy.** Storage is counted hourly, not continuously. Short-lived data falls through the grid. Egress does not distinguish between traffic to the internet and traffic from a VM in the same region, as long as both go through the same endpoint. Anyone who wants to bill them differently needs separate endpoints.
+- **Quota enforcement** is cached per RGW instance and therefore not exact.
+- **One cluster for volumes and objects.** What simplifies operations is a risk for backups: backups of volumes in the object storage of the same Ceph cluster do not survive its failure. Backups belong in a bucket in another cell or region.
+- **No second copy of the secret.** A lost secret is lost. That is intentional, but customers need to know it, and the documentation has to say so.
+- **Policies in detail.** The RGW implements IAM and bucket policies largely, but not in every detail like AWS: bucket policies, for example, have no variables. The exact form of ARNs and conditions with tenants and accounts belongs in the integration tests.
+- **No deletion protection against the cluster operator.** Object lock protects at the S3 level, not against someone who administers Ceph itself.
+
+## Compliance
+
+| Measure | ISO/IEC 27001:2022, Annex A | BSI C5:2020 |
+| --- | --- | --- |
+| Tenant and account per project, account users without default permissions, policies from grants | 5.15 Access control, 8.3 Information access restriction | OPS-24, PSS-08, PSS-09 |
+| Secrets handed out exactly once, never in etcd, admin cap without read access to keys | 5.17 Authentication information | PSS-05 |
+| Expiry, rotation with two keys, revocation of unknown keys, STS with OIDC | 5.17, 8.5 Secure authentication | PSS-05 |
+| TLS enforced by endpoint and bucket policy | 8.24 Use of cryptography | CRY-02 |
+| SSE-S3 as default, keys in OpenBao transit | 8.24 | CRY-03, CRY-04 |
+| No automatic deletion of full buckets, logged deletion at end of contract | 8.10 Information deletion | PI-03 |
+| Object lock for archives and backups | 8.13 Information backup, 5.33 Protection of records | OPS-09 |
+| Quotas per project in the RGW, backstop in the namespace | 8.6 Capacity management | OPS-03 |
+
+As in the previous parts: C5:2026 reorganises the criteria; the measures stay the same.
+
+## What comes next
+
+The platform now has everything a small public cloud needs: machines, networks, volumes and object storage, ordered through a public API, separated by tenant, billed by usage and observable from the request down to the backend. What remains is operating it over years.
+
+- **[Part 10](/blog/building-a-cloud-on-kubernetes-day-2-operations)** goes into operations (day 2): upgrades of controller, Kubernetes and Proxmox without downtime, planned restarts, sharding and capacity planning, backups of etcd and customer data – and what happens when a hypervisor fails. To close, it sums up what holds the series together.

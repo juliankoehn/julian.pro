@@ -208,7 +208,7 @@ func (a *Adapter) Lookup(ctx context.Context, key string) (*driver.Machine, erro
 }
 ```
 
-`/cluster/resources` returns every VM in the cluster in one call, across all nodes. With very many machines a cache refreshed once per pass over all resources pays off – more on that in part 8.
+`/cluster/resources` returns every VM in the cluster in one call, across all nodes. With very many machines a cache refreshed once per pass over all resources pays off – more on that in part 10.
 
 ### Creating means cloning – the drift check does the rest
 
@@ -280,7 +280,7 @@ func (a *Adapter) Update(ctx context.Context, id string, spec computev1alpha1.Vi
 }
 ```
 
-One caveat: more cores or memory on a **running** VM only take effect immediately with hotplug enabled. Otherwise Proxmox records the change as "pending", and it applies after the next restart. The controller should not restart on its own then – this is exactly the kind of correction part 1 described as "report, don't act". Planned restarts are a topic for part 8.
+One caveat: more cores or memory on a **running** VM only take effect immediately with hotplug enabled. Otherwise Proxmox records the change as "pending", and it applies after the next restart. The controller should not restart on its own then – this is exactly the kind of correction part 1 described as "report, don't act". Planned restarts are a topic for part 10.
 
 ### Polling tasks
 
@@ -523,7 +523,7 @@ There are other ways to get the token into the pod: OpenBao's agent injector, th
 For databases or cloud providers, OpenBao can create and rotate credentials itself. For Proxmox there is no maintained secrets engine; an old community plugin is no longer developed and issues tokens without privilege separation. Rotation is therefore handled by a dedicated **rotation job**, for example a Kubernetes CronJob:
 
 1. Create a new Proxmox token, e.g. `ctrl-20261230`, with privilege separation and an expiry 14 days out.
-2. Grant the new token the `IaaSController` role on pool, storage and SDN via ACL.
+2. Grant the new token the `IaaSController` role on pool, storage and SDN via ACL. With volumes from [part 8](/blog/building-a-cloud-on-kubernetes-block-storage), the `IaaSVolumeAttach` role on `/vms/999999999` is added – every ACL the old token had, the new one needs too.
 3. Write token ID and secret as a new version to `secret/iaas/proxmox/pve1` – with check-and-set, so two runs cannot overwrite each other.
 4. Wait for a grace period, say one hour. The controller re-reads within a minute.
 5. Delete the old token in Proxmox.
@@ -563,4 +563,6 @@ The controller can now create, adjust and tear down real machines in Proxmox wit
 - **Part 5** is about the public API: tenants, permissions, quotas and metering.
 - **[Part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations)** defines which labels and annotations exist, who may set them, and how an admin finds out with `kubectl` which tenant an object belongs to – all the way down to the VM in Proxmox.
 - **Part 7** makes the platform observable: structured logs, controller metrics, tracing from the API request down to the Proxmox task, and alerts that target symptoms rather than causes.
-- **Part 8** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.
+- **[Part 8](/blog/building-a-cloud-on-kubernetes-block-storage)** adds storage: volumes, images and snapshots, hyperconverged in the proof of concept and as a separate storage cluster in production.
+- **[Part 9](/blog/building-a-cloud-on-kubernetes-object-storage)** adds object storage with an S3 API: buckets and access keys as resources, cleanly separated by tenant.
+- **Part 10** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.

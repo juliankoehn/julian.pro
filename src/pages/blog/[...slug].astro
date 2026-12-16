@@ -1,4 +1,5 @@
 ---
+import { slugify } from "@/lib/utils/slugify";
 import Layout from "@/layouts/layout.astro";
 import PageSign from "@/components/page-sign.astro";
 import PostBoard from "@/components/post-board.astro";
@@ -208,7 +209,7 @@ const languageAlternates = translation
                     {
                         entry.data.topics.map((t) => (
                             <li>
-                                <a href={`/blog/topics/${t}`} class="target topic-chip">
+                                <a href={`/blog/topics/${slugify(t)}`} class="target topic-chip">
                                     {t}
                                 </a>
                             </li>

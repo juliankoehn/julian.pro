@@ -1,5 +1,7 @@
 ---
 /** Themen als Kontur-Ziele; das aktuelle Thema ist gefüllt. */
+import { slugify } from "@/lib/utils/slugify";
+
 interface Props {
     topics: { name: string; count: number }[];
     current?: string;
@@ -15,9 +17,9 @@ const { topics, current, label = "Themen" } = Astro.props;
             topics.map((t) => (
                 <li>
                     <a
-                        href={`/blog/topics/${t.name}`}
+                        href={`/blog/topics/${slugify(t.name)}`}
                         class="target topic"
-                        aria-current={t.name === current ? "page" : undefined}
+                        aria-current={slugify(t.name) === current ? "page" : undefined}
                     >
                         {t.name}
                         <span class="count">{t.count}</span>

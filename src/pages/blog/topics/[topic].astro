@@ -10,6 +10,7 @@ import taxonomyFilter from "@/lib/utils/taxonomy-filter";
 import { sortByDate } from "@/lib/utils/sort";
 import { toPostRows, withoutTranslations } from "@/lib/utils/posts";
 import { countTopics } from "@/lib/utils/topics";
+import { slugify } from "@/lib/utils/slugify";
 
 export const getStaticPaths = (async () => {
     const topics = await getTaxonomy("blog", "topics");
@@ -20,7 +21,7 @@ const { topic } = Astro.params;
 const posts = await getSinglePage("blog");
 const filtered = sortByDate(taxonomyFilter(posts, "topics", topic!));
 const rows = await toPostRows(withoutTranslations(filtered), posts);
-const topics = countTopics(posts).filter((t) => t.count > 1 || t.name === topic);
+const topics = countTopics(posts).filter((t) => t.count > 1 || slugify(t.name) === topic);
 ---
 
 <Layout title={`Texte zu ${topic}`} description={`Artikel von Julian Köhn zum Thema ${topic}.`}>

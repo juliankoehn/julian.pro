@@ -75,6 +75,20 @@ export const series: Series[] = [
             {
                 part: 8,
                 title: {
+                    de: "Block Storage: Volumes, Images und Snapshots",
+                    en: "Block storage: volumes, images and snapshots",
+                },
+            },
+            {
+                part: 9,
+                title: {
+                    de: "Object Storage: Buckets, Zugangsschlüssel und Tenants",
+                    en: "Object storage: buckets, access keys and tenants",
+                },
+            },
+            {
+                part: 10,
+                title: {
                     de: "Day 2 Operations: Upgrades, Scaling und Ausfälle",
                     en: "Day 2 operations: upgrades, scaling and failures",
                 },

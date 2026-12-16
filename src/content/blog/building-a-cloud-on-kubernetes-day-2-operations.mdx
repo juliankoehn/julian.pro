@@ -1,10 +1,10 @@
 ---
 language: en
-translationKey: cloud-on-kubernetes-8
+translationKey: cloud-on-kubernetes-10
 series:
   id: cloud-on-kubernetes
-  part: 8
-title: "Building a cloud on Kubernetes, part 8: Day 2 operations"
+  part: 10
+title: "Building a cloud on Kubernetes, part 10: Day 2 operations"
 description: "How the cloud stays stable in operation: controller and CRD upgrades without downtime, Proxmox maintenance with live migration, planned restarts with consent, scaling through cells and a controller that does not repair the wrong thing during failures."
 topics:
   - kubernetes
@@ -16,7 +16,7 @@ author: "Julian Köhn"
 image:
   url: "../../assets/images/kubernetes.jpg"
   alt: "Kubernetes logo"
-date: 2026-08-25
+date: 2026-09-29
 updated: 2026-12-16
 ---
 
@@ -715,7 +715,7 @@ As in part 2: C5:2026 has since been published, the numbers change, the measures
 
 ## What holds the series together
 
-Eight parts, one idea: **the desired state lives in Kubernetes, the world is pulled towards it – and everything that happens along the way is secure and provable.**
+Ten parts, one idea: **the desired state lives in Kubernetes, the world is pulled towards it – and everything that happens along the way is secure and provable.**
 
 - **[Part 1](/blog/kubernetes-controller-golang)** laid down the pattern: public API, custom resources, an IaaS controller that reconciles level-based, finalizers, drift detection and cells as the unit of scale.
 - **[Part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver)** put the hypervisor behind a port: Proxmox as an adapter, asynchronous tasks, the stable key in the VM name and tokens that live in OpenBao and rotate.
@@ -724,7 +724,9 @@ Eight parts, one idea: **the desired state lives in Kubernetes, the world is pul
 - **[Part 5](/blog/building-a-cloud-on-kubernetes-public-api)** built out the public API: tenants, permissions, quotas and metering – and a public schema that does not change with the custom resources.
 - **[Part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations)** defined which labels and annotations exist and how every object can be traced to its tenant.
 - **[Part 7](/blog/building-a-cloud-on-kubernetes-observability)** made the platform observable, from the API request down to the Proxmox task.
-- **[Part 8](/blog/building-a-cloud-on-kubernetes-day-2-operations)** showed how it stays in operation: upgrades without downtime, maintenance without fighting the drift check, scaling along the failure domains and failures in which the controller would rather report than repair.
+- **[Part 8](/blog/building-a-cloud-on-kubernetes-block-storage)** added volumes, images and snapshots on storage that belongs to no hypervisor.
+- **[Part 9](/blog/building-a-cloud-on-kubernetes-object-storage)** offered object storage with an S3 API to tenants.
+- **[Part 10](/blog/building-a-cloud-on-kubernetes-day-2-operations)** showed how it stays in operation: upgrades without downtime, maintenance without fighting the drift check, scaling along the failure domains and failures in which the controller would rather report than repair.
 
 Three decisions carry the whole thing. First: **desired state in Kubernetes.** What should run is stated in exactly one place, versioned, authorised and audited; a controller that misses events still loses nothing. Second: **adapters to the hypervisors.** The domain core knows nothing about Proxmox, which is why Proxmox, OpenStack or libvirt can be swapped, replaced by a fake in tests and disrupted on purpose on game days. Third: **security and evidence built in.** Minimal privileges, rotating tokens, mTLS, audit logs, the chain from request to UPID – none of it was retrofitted for an audit; all of it is produced in normal operation.
 

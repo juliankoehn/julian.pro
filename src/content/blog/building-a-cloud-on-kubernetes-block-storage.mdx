@@ -1,0 +1,555 @@
+---
+language: en
+translationKey: cloud-on-kubernetes-8
+series:
+  id: cloud-on-kubernetes
+  part: 8
+title: "Building a cloud on Kubernetes, part 8: Block storage"
+description: "Volumes, snapshots and images as custom resources, a third port for storage and a Ceph cluster that belongs to no hypervisor – with stable names despite Proxmox naming rules, snapshots with a freeze in the guest, signed images and capacity alerts against thin provisioning."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+  - storage
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes logo"
+date: 2026-07-21
+updated: 2026-12-16
+---
+
+import StorageArchitecture from "../../components/diagrams/storage-architecture.astro";
+
+In [part 7](/blog/building-a-cloud-on-kubernetes-observability) the platform became observable. Every machine has a trace from the request to the Proxmox task, and an alert fires when customers wait too long. One thing these machines still lack: data that outlives them. In [part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver) the disk is created as a linked clone of the template and disappears with the VM. Anyone who wants to rebuild a database server, grow a disk or take a snapshot before an update has no resource for it.
+
+This part turns block storage into resources of their own: `Volume`, `VolumeClass`, `Snapshot` and `Image`. Next to `Driver` and `NetworkDriver` from [part 3](/blog/building-a-cloud-on-kubernetes-networks) comes a third port, the `StorageDriver`.
+
+Before that comes an architecture question that shapes the whole design. With `pveceph`, Proxmox ships a hyperconverged Ceph cluster out of the box: the same hosts run VMs and storage. That is convenient. But a Proxmox server is not automatically our storage server as well. Why storage becomes a cluster of its own in production, and what that means for names, permissions and ports, is the common thread of this part.
+
+## Hyperconverged or separate
+
+### Ceph on the Proxmox nodes: good for a start
+
+Proxmox VE 9.3 ships Ceph Tentacle 20.2 as the stable release and Ceph Umbrella 21.2 as a technology preview. `pveceph` installs monitors, managers and OSDs on the same hosts that run the VMs, and the web interface shows pools, OSDs and health in one place. For a proof of concept and for small sites with three to five hosts, this is the right choice: no additional hardware, no second management plane, and live migration works because every disk sits on shared storage.
+
+### A Ceph cluster of its own for production
+
+As the platform grows, the calculation tips. Four reasons:
+
+- **Scaling independently.** Compute and storage do not grow at the same pace. If you need capacity, you want to buy disk hosts, not hosts with 1.5 TB of RAM just because OSDs also run there.
+- **Failure domains.** When a hyperconverged host fails, the platform loses VMs and OSDs at the same time. Proxmox HA restarts the VMs elsewhere while Ceph loads the same hosts with recovery. Two incidents, one cause.
+- **Maintenance.** Recovery and backfill generate a lot of network and disk load, and OSDs and guests share CPU and RAM. On top of that, upgrades are coupled: Ceph comes from the Proxmox repositories, and before moving from Proxmox VE 8 to 9, Ceph had to be on Squid.
+- **Several hypervisors.** A storage system that lives inside a Proxmox cluster belongs to that cluster. A Ceph cluster of its own can be used by every platform from part 3 that speaks RBD.
+
+In production, Ceph therefore runs on hosts of its own. The Ceph documentation recommends **cephadm** for this, and **Rook** (currently v1.21) for environments on Kubernetes. Rook pays off when the storage hosts are Kubernetes nodes anyway; for a central storage cluster, cephadm is the more direct route. Proxmox attaches it as external RBD storage, without a single OSD on the hypervisors.
+
+```bash
+# On the Ceph cluster: one client per Proxmox cluster, RBD only, its pools only
+ceph auth get-or-create client.pve-a \
+  mon 'profile rbd' \
+  osd 'profile rbd pool=ssd-rbd, profile rbd pool=hdd-rbd, profile rbd-read-only pool=images'
+
+# On the Proxmox cluster: external RBD storage per VolumeClass
+pvesm add rbd ceph-ssd --pool ssd-rbd --monhost "10.40.0.11 10.40.0.12 10.40.0.13" \
+  --username pve-a --keyring /root/pve-a.keyring --content images --krbd 0
+```
+
+`profile rbd-read-only` on `images` is deliberate: hypervisors read the base images that volumes are cloned from, but they may change nothing there.
+
+### Several hypervisors, one storage
+
+For **OpenStack**, RBD is the normal case: Cinder has an RBD driver, and Nova accesses the volumes directly via librbd. Not so for **VMware**. ESXi does not speak RBD. The Ceph documentation now lists Ceph's iSCSI gateway as deprecated and no longer maintained. Its successor is the **NVMe-oF gateway**, which exports RBD images via NVMe/TCP, in gateway groups with active/standby per namespace; VMware hosts see the volumes as a VMFS datastore.
+
+Whether that is enough is, in practice, not a technical decision. Part 3 introduced VMware for software whose vendors certify only certain platforms – often including the storage. For this class, a vendor array via NVMe-oF, iSCSI or NFS is often the more pragmatic route. The model has to carry both.
+
+<StorageArchitecture lang="en" />
+
+## The model: Volume, VolumeClass, Snapshot, Image
+
+Four resources. A **Volume** is a block disk with a size and a class, optionally created from an image or a snapshot. A **VolumeClass** describes where and how volumes live. A **Snapshot** is a point in time of a volume. An **Image** is a template that boot volumes are created from.
+
+The resources stay in the group `compute.example.cloud`: the same controller manages them, and the admission policy and RBAC from parts 4 and 6 apply without a new group. At AWS, EBS volumes are likewise part of the EC2 API.
+
+```go
+// VolumeClassSpec describes where and how volumes of this class live.
+// Cluster-scoped, maintained by the operator – like MachineClass and NetworkClass.
+type VolumeClassSpec struct {
+	// Adapter, e.g. "ceph-rbd" or "array-nvmeof".
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="driver is immutable"
+	Driver string `json:"driver"`
+	// Target in the backend, e.g. "ceph-a/ssd-rbd".
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="target is immutable"
+	Target string `json:"target"`
+	// How hypervisors attach the volume: MachineClass driver -> storage ID there.
+	// If a driver is missing, volumes of this class cannot be attached there.
+	AttachTargets map[string]string `json:"attachTargets"`
+	// Properties customers choose by, e.g. "media": "ssd", "encryption": "osd".
+	// +optional
+	Capabilities map[string]string `json:"capabilities,omitempty"`
+	// +optional
+	QoS *VolumeQoS `json:"qos,omitempty"`
+}
+
+type VolumeSpec struct {
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="volumeClassName is immutable"
+	VolumeClassName string `json:"volumeClassName"`
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:XValidation:rule="self >= oldSelf",message="volumes can only grow"
+	SizeGiB int32 `json:"sizeGiB"`
+	// Exactly one of imageRef and snapshotRef, immutable.
+	// +optional
+	Source *VolumeSource `json:"source,omitempty"`
+}
+
+type SnapshotSpec struct {
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="volumeRef is immutable"
+	VolumeRef string `json:"volumeRef"`
+	// Freeze file systems in the guest first (QEMU guest agent).
+	// +optional
+	Quiesce bool `json:"quiesce,omitempty"`
+}
+```
+
+`AttachTargets` is the bridge to part 3. A class `ssd` with `{"proxmox": "ceph-ssd", "openstack": "ssd"}` can be attached to Proxmox and OpenStack machines, but not to VMware machines. Whether a volume fits a machine is checked by the public API when the volume is created, not by the controller when it attaches it.
+
+### Attaching: `spec.volumes` instead of a resource of its own
+
+For attachments, Kubernetes has `VolumeAttachment` (`storage.k8s.io/v1`), one object per attachment, created by the attach-detach controller for CSI drivers. A resource of the same name in our group would be confusion waiting to happen, `kubectl` included. For the same reason our snapshot is called `Snapshot`, not `VolumeSnapshot` like the CSI snapshotter's CRD. Volumes are therefore attached through the machine's spec, just as the network is through `networkRef`:
+
+```go
+type AttachedVolume struct {
+	// Name of a volume in the same namespace.
+	VolumeRef string `json:"volumeRef"`
+	// +optional
+	Boot bool `json:"boot,omitempty"`
+}
+
+type VirtualMachineSpec struct {
+	// … fields from parts 1 to 3 …
+
+	// +listType=map
+	// +listMapKey=volumeRef
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	Volumes []AttachedVolume `json:"volumes,omitempty"`
+}
+```
+
+Which disks a machine has is a property of the machine; the drift check compares them like network cards. The downside: two machines can list the same volume, but only one may write to it. The controller secures exclusivity through `resourceVersion`, without a lock:
+
+```go
+// claimVolume reserves a volume for exactly one machine.
+func (r *VirtualMachineReconciler) claimVolume(ctx context.Context,
+	vm *computev1alpha1.VirtualMachine, vol *computev1alpha1.Volume) error {
+	if a := vol.Status.Attachment; a != nil {
+		if a.MachineUID == string(vm.UID) {
+			return nil // already belongs to this machine
+		}
+		return fmt.Errorf("%w: volume %s is attached to %s", errVolumeInUse, vol.Name, a.Machine)
+	}
+	vol.Status.Attachment = &computev1alpha1.AttachmentRef{Machine: vm.Name, MachineUID: string(vm.UID)}
+	// Update rather than patch: the object carries its resourceVersion. If another
+	// machine has written in the meantime, the API server answers 409 Conflict.
+	return r.Status().Update(ctx, vol)
+}
+```
+
+If a machine loses the race, it sets a condition `VolumeInUse` and waits – as it waits for a network in part 3. This means `status.attachment` is written by a different reconciler than the rest of the status; with server-side apply and one field manager per reconciler, that becomes visible in the object.
+
+### Ownership, finalizers, deletion protection
+
+For metadata, part 6 applies: Volume, Snapshot and Image carry the tenant labels, set by the public API and protected by the admission policy, whose resource list gains `volumes`, `snapshots` and `images`. The registry in the `meta` package grows by `compute.example.cloud/volume-cleanup`, `…/snapshot-cleanup` and `…/image-cleanup`; `metering.example.cloud/flush` is attached to volumes as well.
+
+Unlike in part 3, a volume does **not** belong to its machine – it is meant to outlive it. Only a boot volume that should die with its machine gets an `ownerReference` to it from the API. A snapshot belongs to its volume, with `blockOwnerDeletion`. The volume's finalizer blocks as long as
+
+- a machine lists it in `spec.volumes` or `status.attachment` is set,
+- snapshots of the volume exist – in Ceph they are part of the image and disappear with it,
+- another volume descends from one of its snapshots as a clone.
+
+As with networks, the public API answers `409 Conflict` unless `cascade=true` is given; the finalizer is the last line of defence.
+
+## A third port: the StorageDriver
+
+The obvious approach would be to put creating and attaching into the machine driver. Proxmox can do both: `POST /nodes/{node}/storage/{storage}/content` allocates an image, and `scsi1: ceph-ssd:32` in the VM config creates a disk and attaches it right away. That would be wrong for the same reasons as in part 3:
+
+- **Different backends.** Allocation is a storage operation – in Ceph, an array or Cinder. Attaching is a hypervisor operation: only QEMU, Nova or ESXi put a disk into a running machine.
+- **Different lifetime.** A volume exists without a machine. A port that needs a VM for every operation cannot manage it.
+- **Different permissions.** cephx permissions on pools here, Proxmox permissions there.
+
+So the controller gets a third port:
+
+```go
+package driver
+
+// VolumeInfo is the actual state of a volume.
+type VolumeInfo struct {
+	ID        string // in the backend, e.g. "ssd-rbd/vm-999999999-k8s-<uid>"
+	SizeGiB   int32
+	UsedBytes int64 // actually used, for capacity and metering
+}
+
+// StorageDriver is the port for block storage. It creates, grows, snapshots
+// and deletes. It cannot attach anything – that is the hypervisor's job.
+type StorageDriver interface {
+	TaskPoller
+	LookupVolume(ctx context.Context, key string) (*VolumeInfo, error)
+	// EnsureVolume creates the volume if it is missing, optionally from an image or snapshot.
+	EnsureVolume(ctx context.Context, owner Owner, target string, sizeGiB int32, src *Source) (VolumeInfo, Task, error)
+	ResizeVolume(ctx context.Context, id string, sizeGiB int32) (Task, error)
+	DeleteVolume(ctx context.Context, id string) (Task, error)
+	CreateSnapshot(ctx context.Context, owner Owner, volumeID string) (id string, t Task, err error)
+	DeleteSnapshot(ctx context.Context, id string) (Task, error)
+	ImportImage(ctx context.Context, owner Owner, img ImageSource) (id string, t Task, err error)
+}
+```
+
+In return, the machine port grows a third time. After the network cards from part 3, `Update` also receives the desired disks, and three methods are added:
+
+```go
+// Disk describes a disk as the controller wants it on the machine.
+type Disk struct {
+	Storage string // storage ID in the hypervisor, from VolumeClass.Spec.AttachTargets
+	Volume  string // name in the storage
+	Slot    string // e.g. "scsi1", assigned once and remembered in the machine's status
+	Serial  string // from the UID: the guest finds the disk under /dev/disk/by-id
+	Boot    bool
+	QoS     *QoS
+}
+
+type Driver interface {
+	// … Lookup, Create, Delete as in parts 2 and 3 …
+	Update(ctx context.Context, id string, spec computev1alpha1.VirtualMachineSpec, nics []NIC, disks []Disk) (Task, error)
+	// ResizeDisk grows an attached disk so that the guest sees the new size.
+	ResizeDisk(ctx context.Context, id, volume string, sizeGiB int32) (Task, error)
+	// Freeze and Thaw freeze file systems in the guest, for consistent snapshots.
+	Freeze(ctx context.Context, id string) error
+	Thaw(ctx context.Context, id string) error
+}
+```
+
+`ResizeDisk` shows where the line runs. Growing is a storage operation – but if the volume is attached to a running machine, QEMU has to learn the new size. Proxmox does both with `PUT /nodes/{node}/qemu/{vmid}/resize`, which returns a UPID and can only grow. The volume controller therefore chooses by `status.attachment`: attached, through the machine driver; otherwise, through the `StorageDriver`.
+
+## The Ceph adapter
+
+### Stable keys: the name belongs to no VM
+
+In part 2 the stable key lived in the VM's name, in part 3 in a derived ID. The same principle applies to volumes, but Proxmox naming rules determine more than syntax. Proxmox's RBD plugin only accepts names of the form `vm-<vmid>-<rest>` or `base-<vmid>-<rest>`. When allocating through the API, it rejects any name that does not start with `vm-<vmid>-`. The rest is free, so `vm-4711-k8s-<uid>` would be valid. The VMID in the name is not decoration, though; for Proxmox it is the volume's **owner**:
+
+- `DELETE` on a VM frees all disks owned by that VM. With `destroy-unreferenced-disks=1`, as in part 2, it also frees all images with its VMID that no config references anymore.
+- Detaching a disk without `force` registers it as `unusedN` – but only if the VM is the owner. Deleting `unusedN` later deletes the image.
+- `move_disk` with `target-vmid` moves a disk to another VM and renames it in the process, to `vm-<target>-disk-N`. The key in the name would be gone.
+- `qm disk rescan` finds images with a VM's VMID and registers them with it as `unusedN`.
+
+The last point is the most dangerous: by default, Proxmox suggests the lowest free VMID and thereby reuses the IDs of deleted guests. A leftover `vm-4711-…` ends up, after a rescan, with the next VM 4711 – possibly one belonging to another tenant.
+
+A volume that is meant to outlive its machine must therefore belong to no machine. The adapter names every volume with a **reserved owner ID** that no guest ever gets:
+
+```text
+vm-999999999-k8s-<uid>
+```
+
+999999999 is the largest VMID Proxmox allows. Since Proxmox VE 9.3, the range for new guests can be limited hard and the reuse of deleted VMIDs switched off:
+
+```text
+# /etc/pve/datacenter.cfg
+next-id: lower=1000,upper=1000000,unique=1,enforce=1
+```
+
+With `enforce=1`, Proxmox rejects new guests outside the range, with `unique=1` any VMID that was ever used. The owner ID 999999999 thus belongs to nobody, permanently: deleting a VM leaves platform volumes alone, detaching only removes the line from the config, and no rescan registers them with a foreign machine. The actual key follows `k8s-`: the UID of the volume resource. The adapter writes namespace, name, organization and project as RBD metadata onto the image – the way back from parts 2 and 6, only in the storage.
+
+### EnsureVolume
+
+The adapter talks to librados and librbd via [go-ceph](https://github.com/ceph/go-ceph) (currently v0.42), like Ceph-CSI – through cgo, with the Ceph libraries in the controller's image.
+
+```go
+package ceph
+
+// Lies outside the next-id range: no guest can become the owner of these volumes.
+const parkingVMID = 999999999
+
+func imageName(key string) string { return fmt.Sprintf("vm-%d-k8s-%s", parkingVMID, key) }
+
+func (a *Adapter) EnsureVolume(ctx context.Context, owner driver.Owner, target string, sizeGiB int32,
+	src *driver.Source) (driver.VolumeInfo, driver.Task, error) {
+	ioctx, err := a.Conn.OpenIOContext(target) // target is the pool, e.g. "ssd-rbd"
+	if err != nil {
+		return driver.VolumeInfo{}, driver.Task{}, err
+	}
+	defer ioctx.Destroy()
+	name := imageName(owner.Key)
+	info := driver.VolumeInfo{ID: target + "/" + name}
+
+	img, err := rbd.OpenImage(ioctx, name, rbd.NoSnapshot)
+	if err == nil {
+		defer img.Close()
+		size, err := img.GetSize()
+		info.SizeGiB = int32(size >> 30)
+		return info, driver.Task{}, err // already exists: the drift check reports the size
+	}
+	if !errors.Is(err, rbd.ErrNotFound) {
+		return info, driver.Task{}, err
+	}
+
+	opts := rbd.NewRbdImageOptions()
+	defer opts.Destroy()
+	switch {
+	case src != nil && src.ImageID != "":
+		// Copy-on-write clone of the image's "base" snapshot: there at once, initially without space.
+		var parent *rados.IOContext
+		if parent, err = a.Conn.OpenIOContext(a.ImagePool); err != nil {
+			return info, driver.Task{}, err
+		}
+		defer parent.Destroy()
+		err = rbd.CloneImage(parent, src.ImageID, "base", ioctx, name, opts)
+	case src != nil && src.SnapshotID != "":
+		err = a.cloneFromSnapshot(ioctx, src.SnapshotID, name, opts) // the same for snapshots
+	default:
+		err = rbd.CreateImage(ioctx, name, uint64(sizeGiB)<<30, opts)
+	}
+	if err != nil {
+		return info, driver.Task{}, err
+	}
+	// The way back from storage to resource. A crash before this step is harmless:
+	// the next run finds the image by its name, and the drift check fills in missing metadata.
+	return info, driver.Task{}, a.writeMetadata(ioctx, name, owner)
+}
+```
+
+The adapter almost always returns an **empty task**: creating, cloning and snapshots are metadata operations in Ceph. The port keeps `Task` anyway. Array adapters and Cinder work asynchronously, and Ceph has long operations too, such as flattening or deleting large images; for those, the Ceph manager has background tasks (`ceph rbd task add flatten`), whose ID the adapter returns like a UPID. A clone does not grow by itself – if the volume is larger than the image, the drift check grows it, like cores and RAM in part 2.
+
+`DeleteVolume` moves the image to RBD's trash with `img.Trash(24 * time.Hour)`. An accidentally deleted volume can be restored for a day. The period belongs in the contract: it determines when deleted really means deleted.
+
+### Permissions: cephx instead of a Proxmox token
+
+The storage adapter gets a cephx client of its own with `profile rbd` on the pools of its classes. Like the Proxmox tokens from part 2, the key lives in OpenBao (`secret/iaas/ceph/<cluster>`); only the import job writes to the pool `images`.
+
+On the Proxmox side, attaching a volume whose owner is not the VM itself requires either `Datastore.Allocate` on the storage, or `Datastore.Audit` there plus `VM.Config.Disk` on the owner VM. `Datastore.Allocate` would be too broad; it allows deleting arbitrary volumes. The path `/vms/999999999`, on the other hand, is a valid ACL target, even without a VM:
+
+```bash
+pveum role add IaaSVolumeAttach -privs "VM.Config.Disk"
+pveum acl modify /vms/999999999 -token 'iaas-controller@pve!ctrl-20261216' -role IaaSVolumeAttach
+# For snapshots with freeze: freeze and thaw file systems in the guest
+pveum role modify IaaSController -privs "VM.GuestAgent.FileSystemMgmt" -append 1
+```
+
+The rotation from part 2 creates this ACL for every new token as well.
+
+## Attaching in the Proxmox adapter
+
+In the machine adapter, a disk is just another key in the VM config, like `net0` in part 3:
+
+```go
+// In the Proxmox adapter's Update. The controller assigns slots once and
+// remembers them in the machine's status: reordering the spec moves no disk.
+for _, d := range disks {
+	value := fmt.Sprintf("%s:%s,serial=%s,discard=on", d.Storage, d.Volume, d.Serial)
+	if d.QoS != nil {
+		value += fmt.Sprintf(",iops=%d,mbps=%d", d.QoS.IOPS, d.QoS.MBps)
+	}
+	form.Set(d.Slot, value) // e.g. "scsi1"
+}
+for _, slot := range detach {
+	form.Add("delete", slot) // without force: Proxmox only removes the line, the image stays
+}
+```
+
+The serial number is `k8s-` plus 16 hex characters of the UID, exactly the 20 bytes Proxmox allows; the guest thus finds the disk under `/dev/disk/by-id`, independent of the slot. `discard=on` returns deleted blocks to Ceph; otherwise a thin volume only grows. `disk` is one of the hotplug features enabled by default, so, as with network cards, the adapter uses `POST` on `/config` and returns the UPID. Detaching is harmless thanks to the reserved owner ID: Proxmox does not register a foreign volume as `unusedN`, it only removes the line.
+
+The drift check now makes a distinction: a disk `vm-999999999-k8s-…` that is not in the spec belongs to the platform and gets detached. A disk with any other name was created by an admin; touching it would be a destructive correction, so the controller reports `Drifted=True`, as agreed in part 1.
+
+## Snapshots
+
+### Per VM or per volume
+
+Proxmox only knows snapshots per VM: `POST /nodes/{node}/qemu/{vmid}/snapshot` covers all disks (except CD-ROMs) and optionally the RAM; `backup=0` on a disk only affects backups. A customer, however, wants a snapshot of their database volume, and a volume without a machine would have none at all. Snapshots are therefore created by the `StorageDriver` directly in Ceph, with `rbd snap create` and the name `k8s-<uid>` of the snapshot resource. The Proxmox roles deliberately lack `VM.Snapshot`: two snapshot systems on the same images would keep surprising each other.
+
+### Consistency: freezing the guest
+
+An RBD snapshot of a running machine is **crash-consistent**, as if the power had failed. For **application-consistent** snapshots, the QEMU guest agent briefly freezes the file systems, via `POST /nodes/{node}/qemu/{vmid}/agent/fsfreeze-freeze` and `…/fsfreeze-thaw` – the same mechanism Proxmox uses for its own VM snapshots.
+
+```go
+func (r *SnapshotReconciler) take(ctx context.Context, snap *computev1alpha1.Snapshot,
+	vol *computev1alpha1.Volume, m driver.Driver, machineID string) error {
+	if snap.Spec.Quiesce && machineID != "" {
+		// Record in the status first, then freeze: if the controller crashes,
+		// the next run sees "Quiescing" and thaws first.
+		r.setCondition(snap, "Quiescing", metav1.ConditionTrue, "FreezeRequested")
+		if err := r.Status().Update(ctx, snap); err != nil {
+			return err
+		}
+		if err := m.Freeze(ctx, machineID); err != nil {
+			// Continue without a freeze: the snapshot is then only crash-consistent – and says so.
+			r.setCondition(snap, "Quiesced", metav1.ConditionFalse, "GuestAgentUnavailable")
+		} else {
+			defer func() { _ = m.Thaw(context.WithoutCancel(ctx), machineID) }()
+		}
+	}
+	id, _, err := r.Storage.CreateSnapshot(ctx, ownerOf(snap), vol.Status.ProviderID)
+	if err != nil {
+		return err
+	}
+	snap.Status.ProviderID = id
+	return nil
+}
+```
+
+The freeze is the most delicate call in this part: a frozen file system blocks every write in the guest, and there is no guarantee that the guest thaws by itself. That is why the state goes into the status before freezing, and `Thaw` runs in a `defer` with a context that survives a cancelled request. In between lies only `rbd snap create`.
+
+For several volumes of one database, such as data and logs, Ceph has **group snapshots** (`rbd group snap create`), which capture several images atomically – as a resource, a type of its own for later.
+
+### A snapshot is not a backup
+
+An RBD snapshot lives in the same cluster on the same disks as the volume. It protects against an accidental `rm -rf`, not against losing the cluster or a compromised admin. Backups remain the job of the Proxmox Backup Server from [part 10](/blog/building-a-cloud-on-kubernetes-day-2-operations), with one gap: backup jobs back up machines with their attached disks. Nobody backs up a detached volume. That needs a path of its own, such as `rbd export-diff` into the object storage from part 9, or a clear product statement: what is attached gets backed up.
+
+## Images
+
+### The catalogue as a resource
+
+An **Image** is a disk template. Platform images live in a namespace of their own, `iaas-images`, and are readable by all projects; the admission policy from part 6 exempts this namespace from the tenant label requirement. Customer images live in their project's namespace.
+
+```go
+type ImageSpec struct {
+	// Where the file comes from, e.g. the object storage from part 9.
+	URL string `json:"url"`
+	// +kubebuilder:validation:Pattern=`^sha256:[a-f0-9]{64}$`
+	Digest string `json:"digest"`
+	// Sigstore bundle, mandatory for platform images.
+	// +optional
+	SignatureBundleURL string `json:"signatureBundleURL,omitempty"`
+	// +kubebuilder:validation:Enum=raw;qcow2
+	Format     string `json:"format"`
+	MinSizeGiB int32  `json:"minSizeGiB"`
+}
+```
+
+This changes the path to the boot disk. In part 2 it came as a linked clone of the Proxmox template. Now the template only provides the hardware – controller, firmware, cloud-init drive – and the boot disk is a volume with `source.imageRef` and `boot: true`, a copy-on-write clone of the image in Ceph. The same image thus serves Proxmox and OpenStack, and a boot disk can be grown, backed up and moved like any volume.
+
+### The pipeline
+
+Nobody builds platform images by hand:
+
+1. **Build.** [Packer](https://developer.hashicorp.com/packer) (currently 1.16) builds a hardened image with cloud-init and guest agent from the distributions' cloud images, with the QEMU builder or the Proxmox plugin (currently 1.2).
+2. **Test.** A test boots the image and checks cloud-init, guest agent, hardening and open ports.
+3. **Sign.** [cosign](https://github.com/sigstore/cosign) (currently 3.1) signs the file keyless with the CI's OIDC identity: `cosign sign-blob --bundle image.sigstore.json image.qcow2`.
+4. **Publish.** File and bundle into the object storage, then an `Image` resource.
+
+`ImportImage` is the only case in which the `StorageDriver` returns a real task: a Kubernetes job whose ID takes the place of the UPID.
+
+```bash
+# In the import job: verify first, then touch
+sha256sum -c image.sha256
+cosign verify-blob --bundle image.sigstore.json \
+  --certificate-identity "https://ci.example.cloud/platform/images//build.yml@refs/heads/main" \
+  --certificate-oidc-issuer "https://ci.example.cloud" image.qcow2
+qemu-img info -f qcow2 --output=json image.qcow2   # no backing file, plausible size
+qemu-img convert -f qcow2 -O raw image.qcow2 image.raw
+rbd import image.raw images/img-<uid>
+rbd snap create images/img-<uid>@base && rbd snap protect images/img-<uid>@base
+```
+
+`--certificate-identity` binds the signature to exactly one pipeline; a valid signature from another repository is not enough.
+
+**Patch cadence.** The pipeline rebuilds monthly, immediately for critical vulnerabilities, each version with a changelog. Old images get the condition `Deprecated` and disappear from the catalogue, but remain as long as volumes descend from them. This does not patch existing machines: golden images do not replace patch management in the guest.
+
+### Customer images
+
+Proxmox accepts disk images via the content type `import` on file-based storages (`.qcow2`, `.raw`, `.vmdk`, `.ova`) and takes them over with `import-from` when creating a disk. For customer images, that is the wrong place: the file would sit on a hypervisor, and `qemu-img` would process it with the host's privileges. They therefore go through the same import job, isolated, without network access except to the object storage, with CPU, RAM and time limits.
+
+A qcow2 can point to a backing file, such as a file on the host. The job rejects every image with a backing file and always passes the format explicitly with `-f` instead of letting it be guessed. The customer is responsible for the content: the platform checks integrity, not trustworthiness, and customer images stay in their project.
+
+## Encryption, QoS and capacity
+
+### Encryption at rest
+
+**OSD encryption** puts dm-crypt under every OSD; with cephadm, `encrypted: true` in the OSD spec is enough, optionally with TPM2 since Squid 19.2.1. This protects against removed disks and makes decommissioning simple. It does not protect against access to the running cluster.
+
+**Per-volume encryption** would be stronger: librbd formats images with LUKS1 or LUKS2 (`rbd encryption format`), with one key per tenant in OpenBao. The stack is not quite there. krbd does not support it, neither do images with journaling, and Proxmox's RBD plugin has no option for it. For a start, that means: OSD encryption for everyone, and whoever needs their own keys encrypts in the guest with LUKS – the only way in which only the customer knows the key. The class states via `capabilities` what applies: `encryption: osd`.
+
+### QoS
+
+Without limits, a volume is as fast as Ceph allows – and a single customer running a benchmark is noticeable for everyone. Proxmox sets limits per disk in QEMU: `iops`, `mbps`, separately for reads and writes, and a burst with `iops_max` and `mbps_max`. Because the values live in the VM config, the drift check sees every change. Ceph also has QoS in librbd (`rbd_qos_iops_limit` and relatives, per image via `rbd config image set`), for librbd clients only – a second line for clients outside Proxmox. Both cap individual volumes, but neither guarantees any tenant a level of performance. Whoever sells guarantees needs dedicated pools on dedicated disks.
+
+### Thin provisioning and overcommit
+
+RBD images are thin: a 500 GiB volume only occupies what has been written. Overcommit is therefore the normal case, economically intended and operationally dangerous. When an OSD reaches the `full` threshold (95 % by default), Ceph stops writes – then not one customer is stuck, but every machine on that pool. Capacity needs alerts that come early. The [ceph-mixin](https://github.com/ceph/ceph/tree/main/monitoring/ceph-mixin) ships ready-made rules, for example for `OSD_NEARFULL` and a forecast based on `ceph_pool_percent_used`. Add a rule for your own promise:
+
+```yaml
+    - name: iaas-storage
+      rules:
+        # From the ceph-mixin: will a pool be full in five days?
+        - alert: CephPoolGrowthWarning
+          expr: |
+            (predict_linear(ceph_pool_percent_used[2d], 3600 * 24 * 5)
+              * on (cluster, pool_id, instance) group_right () ceph_pool_metadata) >= 0.95
+          labels:
+            severity: ticket
+        # Promised versus available: the storage controller exports both values per class.
+        - alert: VolumeClassOvercommitted
+          expr: |
+            sum by (volume_class) (iaas_volume_provisioned_bytes)
+              / max by (volume_class) (iaas_volume_class_capacity_bytes) > 2.5
+          for: 1h
+          labels:
+            severity: ticket
+```
+
+The factor 2.5 is an operational decision; it depends on how full volumes get on average. A class above the limit accepts no new volumes, and the API reports this as a capacity problem, not as the customer's quota error. Capacity planning is the topic of [part 10](/blog/building-a-cloud-on-kubernetes-day-2-operations).
+
+## Metering and quotas
+
+What is billed is what was promised, not what is used: 500 GiB ordered means 500 GiB in capacity planning. The pattern from part 5 fits almost unchanged – segments in the status, hourly CloudEvents from the meter.
+
+```go
+// StorageUsageSegment records from when a volume existed with which size.
+type StorageUsageSegment struct {
+	SizeGiB     int32       `json:"sizeGiB"`
+	VolumeClass string      `json:"volumeClass"`
+	Start       metav1.Time `json:"start"`
+	// +optional
+	End *metav1.Time `json:"end,omitempty"`
+}
+```
+
+Unlike with machines, it does not matter whether something is running: a volume costs as long as it exists, detached as well, and until the trash is emptied. The meter sends `cloud.example.compute.volume.usage.v1` with GiB-seconds and class, the ID deterministic from UID and start time.
+
+**Snapshots** only occupy the blocks changed since they were taken. Billing by volume size would be unfair; billing by used space requires measuring: `rbd du` returns the values per snapshot, fast even for large images with the `fast-diff` feature. The storage controller measures hourly, the meter calculates byte-hours.
+
+The **quotas** from part 5 gain new dimensions: GiB per class, number of volumes, number of snapshots – in the same transaction with `SELECT … FOR UPDATE`. When growing a volume, the API reserves the difference. Snapshots count by number, not against the GiB quota.
+
+## What already exists
+
+- **[OpenStack Cinder](https://docs.openstack.org/cinder/latest/)** is the model for this design: volumes, volume types, snapshots and attachments as an API, with Ceph as the most common backend and Glance for images. Whoever runs OpenStack gets all of it ready-made, including encrypted volume types with a key manager.
+- **[Ceph-CSI](https://github.com/ceph/ceph-csi)** (currently v3.18) provides RBD volumes for Kubernetes pods. It is not meant for external hypervisors, but its code is worth reading as a model for librbd from Go.
+
+For an IaaS layer on top of Proxmox, the direct route remains: Ceph as a cluster of its own, a thin adapter on librbd, and Proxmox, which only attaches.
+
+## Limits
+
+- **Proxmox naming rules.** The reserved owner ID works because this is how Proxmox handles foreign volumes today. That is behaviour, not a contract. A contract test against every new Proxmox version belongs with it: attach, detach, delete the VM, rescan – and afterwards the volume must still be there.
+- **One writer per volume.** Several machines on one volume only work with a cluster file system in the guest. The model does not allow it.
+- **No class change in operation.** Ceph can migrate images between pools, but for an attached disk that means detaching or a procedure of its own. The class is therefore immutable.
+- **Secure deletion.** A deleted RBD image releases objects; the data physically remains on the OSDs until overwritten. Other tenants never read it – new volumes return zeros for unwritten areas. Without one key per volume, however, there is no proof that a single volume's data has been physically destroyed, and overwriting hardly helps on SSDs because of wear levelling. What can be proven is deletion after the period and the crypto-erasure of whole disks when they are decommissioned.
+- **Snapshots cost.** Many snapshots burden Ceph with metadata and, on deletion, with snap trimming. A cap per volume belongs in the quota.
+
+## Compliance
+
+| Measure | ISO/IEC 27001:2022, Annex A | BSI C5:2020 |
+| --- | --- | --- |
+| Ceph cluster of its own, one cephx client per hypervisor cluster with `profile rbd` only on its pools, images read-only | 8.3 Information access restriction | OPS-24 |
+| New volumes never return foreign data; deletion with a fixed trash period; platform volumes belong to no VMID | 8.10 Information deletion | PI-03 |
+| OSD encryption, decommissioning disks by crypto-erasure | 7.14 Secure disposal or re-use of equipment, 8.24 Use of cryptography | AM-04 |
+| Customer keys only in the guest (LUKS), class states `encryption: osd` | 8.24 | CRY-03 |
+| Snapshots separate from backups, Proxmox Backup Server with verify jobs and restore tests | 8.13 Information backup | OPS-06 |
+| Capacity and overcommit alerts, quotas per class | 8.6 Capacity management | OPS-01, OPS-02 |
+| Images from the pipeline, hardened, signed, verified before import, rebuilt monthly, with changelog | 8.8 Management of technical vulnerabilities | PSS-11 |
+
+PSS-11 requires for provided images exactly what the pipeline delivers: hardening according to accepted standards and informing customers about changes compared to the previous version. CRY-03 is stricter than one might think: only the customer should know the keys, with exceptions only under a contractually agreed procedure. OSD encryption does not meet that; it belongs under AM-04 and 7.14, and the gap to CRY-03 belongs in the documentation. With C5:2026 the numbers change, not the measures.
+
+## What comes next
+
+Machines now have disks that outlive them, snapshots on demand and images from a pipeline – on a storage system that belongs to no hypervisor. What is still missing is storage for data that needs no machine at all.
+
+- **[Part 9](/blog/building-a-cloud-on-kubernetes-object-storage)** adds object storage with an S3 API: buckets and access keys as resources, cleanly separated by tenant. The image files and volume exports from this part get their place there as well.
+- **[Part 10](/blog/building-a-cloud-on-kubernetes-day-2-operations)** moves into operations (day 2): upgrades of controller, Kubernetes and Proxmox without downtime, planned restarts, sharding and capacity planning – and what happens when a hypervisor fails.

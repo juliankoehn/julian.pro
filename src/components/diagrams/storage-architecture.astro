@@ -1,0 +1,188 @@
+---
+/**
+ * Block Storage (Serie „Eine Cloud auf Kubernetes bauen“, Teil 8).
+ * Zwei Ports: Der StorageDriver legt Volumes im Ceph-Cluster an, der Driver hängt sie
+ * im Hypervisor an. Ceph läuft auf eigenen Hosts, getrennt von den Hypervisor-Clustern.
+ */
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "Block Storage: ein Ceph-Cluster, der keinem Hypervisor gehört",
+        desc: "Oben stehen die Custom Resources Volume, VolumeClass, Snapshot und Image. Der IaaS-Controller spricht zwei Ports an. Der StorageDriver legt Volumes, Snapshots und Images direkt im Ceph-Cluster an, vergrößert und löscht sie; er spricht über cephx und librbd mit Ceph. Der Driver der Maschinen hängt Volumes im Hypervisor an und ab, vergrößert angehängte Disks und friert Dateisysteme für Snapshots ein. Darunter liegen drei Hypervisor-Klassen: Proxmox VE und OpenStack greifen per librbd direkt auf Ceph zu und betreiben selbst keine OSDs. Die VMware-Klasse kann RBD nicht nativ nutzen; sie bekommt Volumes per NVMe over TCP von einem NVMe-oF-Gateway oder von einem Hersteller-Array. Der Ceph-Cluster läuft auf eigenen Hosts, verwaltet mit cephadm, mit verschlüsselten OSDs und getrennten Pools für SSD, HDD und Images.",
+        cr: "Custom Resources",
+        crSub: "Volume · VolumeClass · Snapshot · Image",
+        sd: "Port: StorageDriver",
+        sdSub: "EnsureVolume · Snapshot · Delete",
+        drv: "Port: Driver",
+        drvSub: "Attach · Detach · ResizeDisk · Freeze",
+        pve: "Proxmox VE",
+        pveSub: "RBD-Storage, keine OSDs",
+        os: "OpenStack",
+        osSub: "Nova + Cinder (RBD)",
+        vmw: "VMware-Klasse",
+        vmwSub: "kein natives RBD",
+        ceph: "Ceph-Cluster auf eigenen Hosts",
+        cephSub: "cephadm · MON · MGR · OSD (dm-crypt)",
+        pools: "ssd-rbd · hdd-rbd · images",
+        gw: "NVMe-oF-Gateway",
+        gwSub: "oder Hersteller-Array",
+        gwSub2: "NVMe-oF · iSCSI · NFS",
+        cephx: "cephx · librbd",
+        librbd: "librbd",
+        nvme: "NVMe/TCP",
+    },
+    en: {
+        title: "Block storage: a Ceph cluster that belongs to no hypervisor",
+        desc: "At the top are the custom resources Volume, VolumeClass, Snapshot and Image. The IaaS controller talks to two ports. The StorageDriver creates volumes, snapshots and images directly in the Ceph cluster, grows and deletes them; it talks to Ceph via cephx and librbd. The machine driver attaches and detaches volumes in the hypervisor, grows attached disks and freezes file systems for snapshots. Below are three hypervisor classes: Proxmox VE and OpenStack access Ceph directly via librbd and run no OSDs themselves. The VMware class cannot use RBD natively; it gets volumes via NVMe over TCP from an NVMe-oF gateway or from a vendor array. The Ceph cluster runs on hosts of its own, managed with cephadm, with encrypted OSDs and separate pools for SSD, HDD and images.",
+        cr: "Custom resources",
+        crSub: "Volume · VolumeClass · Snapshot · Image",
+        sd: "Port: StorageDriver",
+        sdSub: "EnsureVolume · Snapshot · Delete",
+        drv: "Port: Driver",
+        drvSub: "Attach · Detach · ResizeDisk · Freeze",
+        pve: "Proxmox VE",
+        pveSub: "RBD storage, no OSDs",
+        os: "OpenStack",
+        osSub: "Nova + Cinder (RBD)",
+        vmw: "VMware class",
+        vmwSub: "no native RBD",
+        ceph: "Ceph cluster on hosts of its own",
+        cephSub: "cephadm · MON · MGR · OSD (dm-crypt)",
+        pools: "ssd-rbd · hdd-rbd · images",
+        gw: "NVMe-oF gateway",
+        gwSub: "or vendor array",
+        gwSub2: "NVMe-oF · iSCSI · NFS",
+        cephx: "cephx · librbd",
+        librbd: "librbd",
+        nvme: "NVMe/TCP",
+    },
+}[lang];
+
+const id = `sto-${lang}`;
+const arrow = (x1: number, y1: number, x2: number, y2: number, dashed = false) => ({ x1, y1, x2, y2, dashed });
+const arrows = [
+    // Custom Resources zu den beiden Ports
+    arrow(300, 92, 190, 136),
+    arrow(590, 92, 675, 136),
+    // StorageDriver zu Ceph, links an den Hypervisoren vorbei
+    arrow(40, 216, 40, 396),
+    // Driver zu den Hypervisoren
+    arrow(675, 216, 200, 266),
+    arrow(675, 216, 460, 266),
+    arrow(675, 216, 745, 266, true),
+    // Datenpfade
+    arrow(200, 346, 200, 396),
+    arrow(460, 346, 460, 396),
+    arrow(745, 346, 745, 396, true),
+    arrow(620, 445, 584, 445, true),
+];
+---
+
+<figure class="diagram" lang={lang}>
+    <div class="diagram-scroll" tabindex="0" role="region" aria-label={t.title}>
+        <svg viewBox="0 0 890 506" role="img" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+            <title id={`${id}-t`}>{t.title}</title>
+            <desc id={`${id}-d`}>{t.desc}</desc>
+            <defs>
+                <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+                </marker>
+            </defs>
+
+            <g font-family="inherit" fill="var(--ink)">
+                <!-- Custom Resources -->
+                <rect x="180" y="16" width="530" height="76" rx="6" fill="var(--wash)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="445" y="48" text-anchor="middle" font-size="20" font-weight="800">{t.cr}</text>
+                <text x="445" y="75" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.crSub}</text>
+
+                <!-- Port: StorageDriver (Fokus dieses Teils) -->
+                <rect x="20" y="140" width="340" height="76" rx="6" fill="var(--signal)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="190" y="172" text-anchor="middle" font-size="19" font-weight="800">{t.sd}</text>
+                <text x="190" y="198" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.sdSub}</text>
+
+                <!-- Port: Driver -->
+                <rect x="480" y="140" width="390" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="675" y="172" text-anchor="middle" font-size="19" font-weight="800">{t.drv}</text>
+                <text x="675" y="198" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.drvSub}</text>
+
+                <!-- Hypervisoren -->
+                <rect x="80" y="270" width="240" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="200" y="302" text-anchor="middle" font-size="18" font-weight="800">{t.pve}</text>
+                <text x="200" y="327" text-anchor="middle" font-size="14" fill="var(--slate)">{t.pveSub}</text>
+
+                <rect x="340" y="270" width="240" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="460" y="302" text-anchor="middle" font-size="18" font-weight="800">{t.os}</text>
+                <text x="460" y="327" text-anchor="middle" font-size="14" fill="var(--slate)">{t.osSub}</text>
+
+                <rect x="620" y="270" width="250" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2" stroke-dasharray="6 5"></rect>
+                <text x="745" y="302" text-anchor="middle" font-size="18" font-weight="800">{t.vmw}</text>
+                <text x="745" y="327" text-anchor="middle" font-size="14" fill="var(--slate)">{t.vmwSub}</text>
+
+                <!-- Ceph-Cluster -->
+                <rect x="20" y="400" width="560" height="92" rx="6" fill="var(--ink)"></rect>
+                <text x="300" y="430" text-anchor="middle" font-size="19" font-weight="800" fill="var(--paper)">{t.ceph}</text>
+                <text x="300" y="455" text-anchor="middle" font-size="14" fill="var(--paper)">{t.cephSub}</text>
+                <text x="300" y="479" text-anchor="middle" font-size="13" font-weight="700" fill="var(--paper)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.pools}</text>
+
+                <!-- Gateway oder Array -->
+                <rect x="620" y="400" width="250" height="92" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2" stroke-dasharray="6 5"></rect>
+                <text x="745" y="430" text-anchor="middle" font-size="17" font-weight="800">{t.gw}</text>
+                <text x="745" y="455" text-anchor="middle" font-size="14" fill="var(--slate)">{t.gwSub}</text>
+                <text x="745" y="478" text-anchor="middle" font-size="13" fill="var(--slate)">{t.gwSub2}</text>
+
+                {
+                    arrows.map((a) => (
+                        <line
+                            x1={a.x1}
+                            y1={a.y1}
+                            x2={a.x2}
+                            y2={a.y2}
+                            stroke="var(--ink)"
+                            stroke-width={a.dashed ? 2 : 2.5}
+                            stroke-dasharray={a.dashed ? "6 5" : undefined}
+                            marker-end={`url(#${id}-a)`}
+                        ></line>
+                    ))
+                }
+
+                <!-- Beschriftungen -->
+                <text x="52" y="242" font-size="14" font-weight="700">{t.cephx}</text>
+                <text x="210" y="377" font-size="14" font-weight="700">{t.librbd}</text>
+                <text x="470" y="377" font-size="14" font-weight="700">{t.librbd}</text>
+                <text x="755" y="377" font-size="14" font-weight="700">{t.nvme}</text>
+            </g>
+        </svg>
+    </div>
+    <figcaption>{t.title}</figcaption>
+</figure>
+
+<style>
+    .diagram {
+        margin: 2.5rem 0;
+    }
+
+    .diagram-scroll {
+        overflow-x: auto;
+    }
+
+    .diagram svg {
+        display: block;
+        width: 100%;
+        min-width: 40rem;
+        height: auto;
+        max-width: 46rem;
+        margin-inline: auto;
+    }
+
+    .diagram figcaption {
+        margin-top: 0.75rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+</style>

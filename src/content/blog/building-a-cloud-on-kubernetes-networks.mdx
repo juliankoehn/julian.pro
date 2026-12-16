@@ -519,7 +519,7 @@ The MAC address is the place where it is easiest to build drift into your own sy
 
 Whether the change takes effect immediately depends on hotplug: `network` is among the hotplug features Proxmox enables by default, so a network card can be swapped on a running machine. The API, however, recommends `POST` on `/config` instead of `PUT` for changes involving hotplug – the asynchronous variant with a task. For network cards, the adapter therefore switches to `POST` and returns the UPID as usual.
 
-For this, `Lookup` needs to know more than in part 2. `/cluster/resources` does not return network cards; the adapter additionally reads `GET /nodes/{node}/qemu/{vmid}/config` and parses `net0`. That is one more call per machine and pass – one of the reasons for the cache that part 8 is about.
+For this, `Lookup` needs to know more than in part 2. `/cluster/resources` does not return network cards; the adapter additionally reads `GET /nodes/{node}/qemu/{vmid}/config` and parses `net0`. That is one more call per machine and pass – one of the reasons for the cache that part 10 is about.
 
 ### IP addresses: one truth, not two
 
@@ -685,4 +685,6 @@ Machines now live in networks, networks in VPCs, and the controller knows in whi
 - **[Part 5](/blog/building-a-cloud-on-kubernetes-public-api)** is about the public API: tenants, permissions, quotas and metering.
 - **[Part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations)** defines which labels and annotations exist, who may set them, and how an admin finds out with `kubectl` which tenant an object belongs to – all the way down to the VM in Proxmox.
 - **[Part 7](/blog/building-a-cloud-on-kubernetes-observability)** makes the platform observable: structured logs, controller metrics, tracing from the API request down to the Proxmox task, and alerts that target symptoms rather than causes.
-- **[Part 8](/blog/building-a-cloud-on-kubernetes-day-2-operations)** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.
+- **[Part 8](/blog/building-a-cloud-on-kubernetes-block-storage)** adds storage: volumes, images and snapshots, hyperconverged in the proof of concept and as a separate storage cluster in production.
+- **[Part 9](/blog/building-a-cloud-on-kubernetes-object-storage)** adds object storage with an S3 API: buckets and access keys as resources, cleanly separated by tenant.
+- **[Part 10](/blog/building-a-cloud-on-kubernetes-day-2-operations)** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.

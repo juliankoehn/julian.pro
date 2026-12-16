@@ -339,7 +339,7 @@ The controller only sees Proxmox through the keyhole of its API calls. For the u
 - **External metric server.** Proxmox VE periodically sends metrics of all nodes, guests and storages to an external server. Graphite, InfluxDB and, since Proxmox VE 9.0, OpenTelemetry are supported: the plugin pushes the metrics via OTLP/HTTP to an OpenTelemetry Collector. It is configured cluster-wide under Datacenter → Metric Server and stored in `/etc/pve/status.cfg`. For our pipeline OpenTelemetry is the obvious choice – the collector is there anyway.
 - **[prometheus-pve-exporter](https://github.com/prometheus-pve/prometheus-pve-exporter)** (currently 3.12) queries the Proxmox API and exposes the values in Prometheus format. It needs its own token. As in part 2: one token per purpose, here with the built-in role `PVEAuditor`, which can only read – and with an expiry date and rotation like the controller's.
 
-Both routes deliver capacity data, not a statement about whether customers get their machines. They belong on dashboards and in capacity planning (part 8), and only rarely in an alert.
+Both routes deliver capacity data, not a statement about whether customers get their machines. They belong on dashboards and in capacity planning (part 10), and only rarely in an alert.
 
 ## Tracing
 
@@ -588,7 +588,7 @@ Three widely used tools handle collection and combine well: the **OpenTelemetry 
 More important than the product are three properties:
 
 - **Separate retention.** Debug logs need days to weeks. Audit logs, events and the Proxmox journal are evidence and need the retention period the ISMS defines – often a year or longer. They go into a separate store with its own period. For both: delete as soon as the purpose is fulfilled. Logs contain personal data such as IP addresses and user IDs.
-- **Immutable.** The audit archive lives in object storage with object lock in compliance mode (WORM). Within the retention period nobody can delete or overwrite anything there, not even a platform admin. Access to the archive is separate from platform administration – whoever operates the platform must not also manage their own traces.
+- **Immutable.** The audit archive lives in object storage with object lock in compliance mode (WORM). Within the retention period nobody can delete or overwrite anything through the S3 API, not even a platform admin. That only holds at this level, though: whoever administers the storage cluster underneath can delete whole pools. The archive therefore belongs on a separate cluster with separate administration, or with an external provider ([part 9](/blog/building-a-cloud-on-kubernetes-object-storage)). Access to the archive is separate from platform administration – whoever operates the platform must not also manage their own traces.
 - **Authenticated transport.** Agents and collectors talk mTLS with the identities from part 4. An attacker who takes over a node should not be able to inject arbitrary log entries in the name of other components.
 
 And one inconspicuous prerequisite: **time.** All Kubernetes nodes and all Proxmox hosts synchronise their clocks via NTP (Proxmox uses chrony by default). Without a shared time, events from different systems cannot be put in order, and the task duration from the UPID is wrong.
@@ -891,6 +891,8 @@ In OPS-14, C5:2020 explicitly requires log data to be kept "in an appropriate, u
 
 ## What comes next
 
-The platform is now observable: every machine has a trace from the request to the task, every access leaves a mark in the audit log, and an alert fires when customers wait too long. What is missing is operations over time.
+The platform is now observable: every machine has a trace from the request to the task, every access leaves a mark in the audit log, and an alert fires when customers wait too long. What is still missing is data that outlives a machine – and after that, operations over time.
 
-- **Part 8** goes into operations (day 2): upgrades of controller, Kubernetes and Proxmox without downtime, planned restarts, sharding and capacity planning – and what happens when a hypervisor fails. The signals from this part are the foundation: without an SLO you cannot tell whether an upgrade hurt customers.
+- **[Part 8](/blog/building-a-cloud-on-kubernetes-block-storage)** adds storage: volumes, images and snapshots, hyperconverged in the proof of concept and as a separate storage cluster in production.
+- **[Part 9](/blog/building-a-cloud-on-kubernetes-object-storage)** adds object storage with an S3 API: buckets and access keys as resources, cleanly separated by tenant.
+- **Part 10** goes into operations (day 2): upgrades of controller, Kubernetes and Proxmox without downtime, planned restarts, sharding and capacity planning – and what happens when a hypervisor fails. The signals from this part are the foundation: without an SLO you cannot tell whether an upgrade hurt customers.

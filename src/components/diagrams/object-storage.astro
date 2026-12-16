@@ -1,0 +1,210 @@
+---
+/**
+ * Object Storage (Serie „Eine Cloud auf Kubernetes bauen“, Teil 9).
+ * Bestellen läuft über die Public API und Custom Resources, Daten fließen per S3 direkt zum RGW.
+ * Der Controller spricht nur mit dem ObjectStoreDriver-Port; Schlüssel liegen in OpenBao.
+ */
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "Object Storage: bestellt über die Public API, genutzt per S3 direkt am RGW",
+        desc: "Ein Kunde bestellt Buckets und Zugangsschlüssel über Portal, CLI oder Terraform bei der Public API. Die API legt dafür die Custom Resources Bucket und AccessKey mit Tenant-Labels an und übergibt das Secret eines neuen Schlüssels über OpenBao. Der Object-Storage-Controller gleicht die Ressourcen ab und spricht nur mit dem Port ObjectStoreDriver. Seine Admin-Schlüssel liest er aus OpenBao. Der RGW-Adapter hinter dem Port nutzt die Admin-Ops-API, die S3-API und die IAM-API des RADOS Gateway. Das RGW läuft auf dem getrennten Ceph-Cluster aus Teil 8 und speichert in RADOS-Pools. Aus den Usage-Daten des RGW entstehen Usage-Events für das Billing. Die Anwendungen der Kunden sprechen per S3 über HTTPS direkt mit dem RGW, nicht über die Public API.",
+        customer: "Kunde",
+        customerSub: "Portal · CLI · Terraform",
+        orders: "bestellt",
+        api: "Public API",
+        apiSub: "OpenAPI · AuthN · AuthZ · Quotas",
+        crs: "Bucket · AccessKey",
+        crsSub: "Custom Resources · Tenant-Labels",
+        ctrl: "Object-Storage-Controller",
+        ctrlSub: "Reconcile-Loop · Domänenlogik",
+        port: "Port: ObjectStoreDriver",
+        portSub: "EnsureBucket · CreateKey · Usage",
+        bao: "OpenBao",
+        baoSub: "Admin-Keys · Transit (SSE)",
+        handover: "Secret-Übergabe",
+        adminKeys: "Admin-Keys",
+        billing: "Billing",
+        billingSub: "Metering · Rating",
+        usage: "Usage-Events",
+        adminApis: "Admin Ops · S3 · IAM",
+        cluster: "Ceph-Cluster (Teil 8)",
+        rados: "RADOS",
+        radosSub: "Pools · Usage-Log",
+        rgw: "RADOS Gateway",
+        rgwSub: "Tenants · Accounts · STS",
+        apps: "Kunden-Apps",
+        appsSub: "SDKs · Backups",
+        s3: "S3 · HTTPS",
+    },
+    en: {
+        title: "Object storage: ordered through the public API, used via S3 directly at the RGW",
+        desc: "A customer orders buckets and access keys from the public API through the portal, CLI or Terraform. The API creates the custom resources Bucket and AccessKey with tenant labels and hands over the secret of a new key through OpenBao. The object storage controller reconciles the resources and only talks to the ObjectStoreDriver port. It reads its admin keys from OpenBao. The RGW adapter behind the port uses the Admin Ops API, the S3 API and the IAM API of the RADOS Gateway. The RGW runs on the separate Ceph cluster from part 8 and stores data in RADOS pools. Usage data from the RGW becomes usage events for billing. Customer applications talk S3 over HTTPS directly to the RGW, not through the public API.",
+        customer: "Customer",
+        customerSub: "Portal · CLI · Terraform",
+        orders: "orders",
+        api: "Public API",
+        apiSub: "OpenAPI · AuthN · AuthZ · quotas",
+        crs: "Bucket · AccessKey",
+        crsSub: "Custom resources · tenant labels",
+        ctrl: "Object storage controller",
+        ctrlSub: "Reconcile loop · domain logic",
+        port: "Port: ObjectStoreDriver",
+        portSub: "EnsureBucket · CreateKey · Usage",
+        bao: "OpenBao",
+        baoSub: "Admin keys · transit (SSE)",
+        handover: "secret handover",
+        adminKeys: "admin keys",
+        billing: "Billing",
+        billingSub: "Metering · rating",
+        usage: "usage events",
+        adminApis: "Admin Ops · S3 · IAM",
+        cluster: "Ceph cluster (part 8)",
+        rados: "RADOS",
+        radosSub: "Pools · usage log",
+        rgw: "RADOS Gateway",
+        rgwSub: "Tenants · accounts · STS",
+        apps: "Customer apps",
+        appsSub: "SDKs · backups",
+        s3: "S3 · HTTPS",
+    },
+}[lang];
+
+const id = `obj-${lang}`;
+const arrow = (x1: number, y1: number, x2: number, y2: number, dashed = false) => ({ x1, y1, x2, y2, dashed });
+const arrows = [
+    arrow(600, 52, 344, 52),
+    arrow(190, 88, 190, 124),
+    arrow(190, 200, 190, 236),
+    arrow(190, 312, 190, 348),
+    arrow(340, 84, 646, 236, true),
+    arrow(340, 276, 596, 276),
+    arrow(340, 388, 596, 388),
+    arrow(300, 424, 420, 496),
+    arrow(320, 537, 280, 537),
+    arrow(660, 537, 548, 537),
+];
+---
+
+<figure class="diagram" lang={lang}>
+    <div class="diagram-scroll" tabindex="0" role="region" aria-label={t.title}>
+        <svg viewBox="0 0 890 604" role="img" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+            <title id={`${id}-t`}>{t.title}</title>
+            <desc id={`${id}-d`}>{t.desc}</desc>
+            <defs>
+                <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+                </marker>
+            </defs>
+
+            <g font-family="inherit" fill="var(--ink)">
+                <!-- Kunde -->
+                <rect x="600" y="16" width="250" height="72" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="725" y="46" text-anchor="middle" font-size="18" font-weight="800">{t.customer}</text>
+                <text x="725" y="70" text-anchor="middle" font-size="14" fill="var(--slate)">{t.customerSub}</text>
+
+                <!-- Public API -->
+                <rect x="40" y="16" width="300" height="72" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="190" y="46" text-anchor="middle" font-size="18" font-weight="800">{t.api}</text>
+                <text x="190" y="70" text-anchor="middle" font-size="14" fill="var(--slate)">{t.apiSub}</text>
+
+                <!-- Custom Resources -->
+                <rect x="40" y="128" width="300" height="72" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="190" y="158" text-anchor="middle" font-size="18" font-weight="800">{t.crs}</text>
+                <text x="190" y="182" text-anchor="middle" font-size="14" fill="var(--slate)">{t.crsSub}</text>
+
+                <!-- Controller: Fokus dieses Teils -->
+                <rect x="40" y="240" width="300" height="72" rx="6" fill="var(--signal)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="190" y="270" text-anchor="middle" font-size="19" font-weight="800">{t.ctrl}</text>
+                <text x="190" y="294" text-anchor="middle" font-size="14">{t.ctrlSub}</text>
+
+                <!-- Port -->
+                <rect x="40" y="352" width="300" height="72" rx="6" fill="var(--wash)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="190" y="382" text-anchor="middle" font-size="18" font-weight="800">{t.port}</text>
+                <text x="190" y="406" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.portSub}</text>
+
+                <!-- OpenBao -->
+                <rect x="600" y="240" width="250" height="72" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="725" y="270" text-anchor="middle" font-size="18" font-weight="800">{t.bao}</text>
+                <text x="725" y="294" text-anchor="middle" font-size="14" fill="var(--slate)">{t.baoSub}</text>
+
+                <!-- Billing -->
+                <rect x="600" y="352" width="250" height="72" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="725" y="382" text-anchor="middle" font-size="18" font-weight="800">{t.billing}</text>
+                <text x="725" y="406" text-anchor="middle" font-size="14" fill="var(--slate)">{t.billingSub}</text>
+
+                <!-- Ceph-Cluster -->
+                <rect x="40" y="464" width="520" height="126" rx="6" fill="none" stroke="var(--ink)" stroke-width="2" stroke-dasharray="6 5"></rect>
+                <text x="56" y="488" font-size="14" font-weight="700" fill="var(--slate)">{t.cluster}</text>
+
+                <rect x="56" y="500" width="220" height="74" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="166" y="531" text-anchor="middle" font-size="18" font-weight="800">{t.rados}</text>
+                <text x="166" y="555" text-anchor="middle" font-size="14" fill="var(--slate)">{t.radosSub}</text>
+
+                <rect x="320" y="500" width="224" height="74" rx="6" fill="var(--ink)"></rect>
+                <text x="432" y="531" text-anchor="middle" font-size="18" font-weight="800" fill="var(--paper)">{t.rgw}</text>
+                <text x="432" y="555" text-anchor="middle" font-size="14" fill="var(--paper)">{t.rgwSub}</text>
+
+                <!-- Kunden-Apps -->
+                <rect x="660" y="500" width="190" height="74" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="755" y="531" text-anchor="middle" font-size="18" font-weight="800">{t.apps}</text>
+                <text x="755" y="555" text-anchor="middle" font-size="14" fill="var(--slate)">{t.appsSub}</text>
+
+                {
+                    arrows.map((a) => (
+                        <line
+                            x1={a.x1}
+                            y1={a.y1}
+                            x2={a.x2}
+                            y2={a.y2}
+                            stroke="var(--ink)"
+                            stroke-width={a.dashed ? 2 : 2.5}
+                            stroke-dasharray={a.dashed ? "6 5" : undefined}
+                            marker-end={`url(#${id}-a)`}
+                        ></line>
+                    ))
+                }
+
+                <!-- Beschriftungen -->
+                <text x="470" y="42" text-anchor="middle" font-size="14" font-weight="700">{t.orders}</text>
+                <text x="560" y="140" font-size="14" font-weight="700">{t.handover}</text>
+                <text x="468" y="266" text-anchor="middle" font-size="14" font-weight="700">{t.adminKeys}</text>
+                <text x="468" y="378" text-anchor="middle" font-size="14" font-weight="700">{t.usage}</text>
+                <text x="318" y="458" text-anchor="end" font-size="14" font-weight="700">{t.adminApis}</text>
+                <text x="604" y="526" text-anchor="middle" font-size="14" font-weight="700">{t.s3}</text>
+            </g>
+        </svg>
+    </div>
+    <figcaption>{t.title}</figcaption>
+</figure>
+
+<style>
+    .diagram {
+        margin: 2.5rem 0;
+    }
+
+    .diagram-scroll {
+        overflow-x: auto;
+    }
+
+    .diagram svg {
+        display: block;
+        width: 100%;
+        min-width: 40rem;
+        height: auto;
+        max-width: 46rem;
+        margin-inline: auto;
+    }
+
+    .diagram figcaption {
+        margin-top: 0.75rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+</style>
