@@ -232,7 +232,7 @@ Logo sign plus name at 1.375rem/800 on the left, targets with pictograms on the 
 Native `details` between ink rules; summary fills yellow on hover; a 3px plus mark rotates to a minus (200ms).
 
 ### Reading prose
-Links underlined 2px in ink, filled yellow on hover; external links carry a masked diagonal-arrow pictogram. Square list markers in ink. Code blocks on wash with a 2px ink outline. Tables ruled, header with a 2px ink rule.
+Links underlined 2px in ink, filled yellow on hover; external links carry a masked diagonal-arrow pictogram. Square list markers in ink. Code blocks on paper with a 2px ink outline, highlighted by the own Shiki theme `src/styles/code-theme.json`: ink text, keywords purple bold, strings green, numbers magenta, functions and keys blue, types brown, comments slate italic; every colour at least 7:1 on white. Tables ruled, header with a 2px ink rule.
 
 ### Client logos
 All logos are set in ink through a CSS mask, so third-party colours never enter the palette.

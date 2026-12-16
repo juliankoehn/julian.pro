@@ -1,0 +1,59 @@
+{
+  "name": "leitsystem-light",
+  "type": "light",
+  "colors": {
+    "editor.background": "#ffffff",
+    "editor.foreground": "#111418"
+  },
+  "tokenColors": [
+    { "settings": { "foreground": "#111418" } },
+    {
+      "scope": ["comment", "punctuation.definition.comment"],
+      "settings": { "foreground": "#3f4752", "fontStyle": "italic" }
+    },
+    {
+      "scope": ["keyword", "storage", "storage.type", "storage.modifier", "keyword.control", "keyword.operator.new", "variable.language"],
+      "settings": { "foreground": "#5b2a86", "fontStyle": "bold" }
+    },
+    {
+      "scope": ["string", "string.quoted", "string.template", "punctuation.definition.string"],
+      "settings": { "foreground": "#1d5c32" }
+    },
+    {
+      "scope": ["constant.numeric", "constant.language", "constant.character", "constant.other", "support.constant", "keyword.other.unit"],
+      "settings": { "foreground": "#8a1f5c" }
+    },
+    {
+      "scope": ["entity.name.function", "support.function", "meta.function-call entity.name.function", "variable.function"],
+      "settings": { "foreground": "#1a4f8b" }
+    },
+    {
+      "scope": ["entity.name.type", "entity.name.class", "support.type", "support.class", "entity.other.inherited-class", "storage.type.go"],
+      "settings": { "foreground": "#6b3d00" }
+    },
+    {
+      "scope": ["entity.name.tag", "entity.name.tag.yaml", "support.type.property-name", "meta.object-literal.key", "variable.other.property"],
+      "settings": { "foreground": "#1a4f8b" }
+    },
+    {
+      "scope": ["entity.name.package", "entity.name.import"],
+      "settings": { "foreground": "#6b3d00" }
+    },
+    {
+      "scope": ["constant.other.option", "variable.parameter", "variable.other.normal.shell"],
+      "settings": { "foreground": "#8a1f5c" }
+    },
+    {
+      "scope": ["keyword.operator", "punctuation"],
+      "settings": { "foreground": "#111418" }
+    },
+    {
+      "scope": ["markup.deleted"],
+      "settings": { "foreground": "#9b1c1c" }
+    },
+    {
+      "scope": ["markup.inserted"],
+      "settings": { "foreground": "#1d5c32" }
+    }
+  ]
+}

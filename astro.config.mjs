@@ -10,6 +10,7 @@ import rehypeAutolinkHeadings from "rehype-autolink-headings";
 import sitemap from "@astrojs/sitemap";
 
 import mdx from "@astrojs/mdx";
+import codeTheme from "./src/styles/code-theme.json" with { type: "json" };
 
 // https://astro.build/config
 export default defineConfig({
@@ -65,7 +66,8 @@ export default defineConfig({
     site: "https://julian.pro",
     markdown: {
         shikiConfig: {
-            theme: "github-light",
+            // Eigenes Theme: jede Farbe mindestens 7:1 auf Weiß (WCAG AAA)
+            theme: codeTheme,
         },
         remarkPlugins: [remarkReadingTime],
         rehypePlugins: [rehypeNormalizeHeadings, [rehypeExternalLinks, {

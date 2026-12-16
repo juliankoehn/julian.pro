@@ -406,13 +406,14 @@
 
     .prose-jk pre {
         font-family: var(--font-mono);
-        font-size: 0.875rem;
-        line-height: 1.6;
+        font-size: 0.9375rem;
+        line-height: 1.65;
         padding: 1.1rem 1.25rem;
         border: var(--border-sign) solid var(--ink);
         border-radius: var(--radius-sign);
         overflow-x: auto;
-        background: var(--wash) !important;
+        background: var(--paper) !important;
+        color: var(--ink);
     }
 
     .prose-jk pre code {
