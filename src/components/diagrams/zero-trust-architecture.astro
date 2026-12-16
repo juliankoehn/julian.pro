@@ -1,0 +1,205 @@
+---
+/**
+ * Vertrauensgrenzen und Workload-Identitäten (Serie „Eine Cloud auf Kubernetes bauen“, Teil 4).
+ * Zwei Zonen: der Kubernetes-Cluster einer Zelle und das Management-Netz mit Gateway und Proxmox.
+ * Jeder Pfeil trägt die Identität, mit der eine Komponente sich ausweist.
+ */
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "Zero Trust im Provisionierungspfad: Jede Verbindung trägt eine Identität",
+        desc: "Zwei Vertrauenszonen. Im Kubernetes-Cluster einer Zelle gilt für jeden Pod Default Deny mit Egress-Allowlist, Pod Security restricted, RBAC nach Least Privilege, eine ValidatingAdmissionPolicy und nur signierte Images. Die Public API spricht mit ihrem ServiceAccount-Token mit der Kubernetes-API. Der IaaS-Controller watcht die Kubernetes-API, meldet sich mit einem ServiceAccount-Token mit der Audience openbao bei OpenBao an und erhält von SPIRE ein X.509-SVID. Der Rotation-Job schreibt neue Proxmox-Tokens in OpenBao. Im Management-Netz steht ein mTLS-Gateway, das die SPIFFE-ID des Aufrufers prüft: Der Controller und der Rotation-Job sprechen nur per mTLS mit dem Gateway, der Rotation-Job nur auf die Pfade unter /access. Das Gateway reicht den Proxmox-API-Token an Proxmox VE weiter; pveproxy nimmt nur Verbindungen vom Gateway an.",
+        cluster: "Kubernetes-Cluster einer Zelle · Trust Domain cell-a.example.cloud",
+        mgmt: "Management-Netz · eigenes VLAN",
+        api: "Public API",
+        apiSub: "sa/public-api",
+        kube: "Kubernetes-API",
+        kubeSub: "RBAC · Admission · Audit",
+        spire: "SPIRE",
+        spireSub: "Server + Agent · SVIDs",
+        ctrl: "IaaS-Controller",
+        ctrlSub: "sa/iaas-controller",
+        bao: "OpenBao",
+        baoSub: "Kubernetes-Auth · Audit",
+        rot: "Rotation-Job",
+        rotSub: "sa/iaas-rotator",
+        gw: "mTLS-Gateway",
+        gwSub: "prüft die SPIFFE-ID",
+        pve: "Proxmox VE",
+        pveSub: "pveproxy · nur Gateway",
+        rulesTitle: "Für jeden Pod:",
+        rules: ["Default Deny · Egress-Allowlist", "Pod Security: restricted", "RBAC: Least Privilege", "Admission: VAP", "nur signierte Images"],
+        saToken: "SA-Token",
+        watch: "Watch",
+        svid: "X.509-SVID",
+        aud: "aud: openbao",
+        writes: "schreibt",
+        mtls: "mTLS · X.509-SVID",
+        rotPaths: "nur /access/…",
+        token: "API-Token",
+    },
+    en: {
+        title: "Zero trust in the provisioning path: every connection carries an identity",
+        desc: "Two trust zones. In the Kubernetes cluster of a cell, every pod gets default deny with an egress allowlist, Pod Security restricted, least-privilege RBAC, a ValidatingAdmissionPolicy and signed images only. The public API talks to the Kubernetes API with its service account token. The IaaS controller watches the Kubernetes API, logs in to OpenBao with a service account token whose audience is openbao, and receives an X.509-SVID from SPIRE. The rotation job writes new Proxmox tokens to OpenBao. The management network holds an mTLS gateway that checks the caller's SPIFFE ID: the controller and the rotation job only talk to the gateway over mTLS, the rotation job only to paths under /access. The gateway passes the Proxmox API token on to Proxmox VE; pveproxy only accepts connections from the gateway.",
+        cluster: "Kubernetes cluster of a cell · trust domain cell-a.example.cloud",
+        mgmt: "Management network · dedicated VLAN",
+        api: "Public API",
+        apiSub: "sa/public-api",
+        kube: "Kubernetes API",
+        kubeSub: "RBAC · admission · audit",
+        spire: "SPIRE",
+        spireSub: "server + agent · SVIDs",
+        ctrl: "IaaS controller",
+        ctrlSub: "sa/iaas-controller",
+        bao: "OpenBao",
+        baoSub: "Kubernetes auth · audit",
+        rot: "Rotation job",
+        rotSub: "sa/iaas-rotator",
+        gw: "mTLS gateway",
+        gwSub: "checks the SPIFFE ID",
+        pve: "Proxmox VE",
+        pveSub: "pveproxy · gateway only",
+        rulesTitle: "For every pod:",
+        rules: ["Default deny · egress allowlist", "Pod Security: restricted", "RBAC: least privilege", "Admission: VAP", "Signed images only"],
+        saToken: "SA token",
+        watch: "watches",
+        svid: "X.509-SVID",
+        aud: "aud: openbao",
+        writes: "writes",
+        mtls: "mTLS · X.509-SVID",
+        rotPaths: "only /access/…",
+        token: "API token",
+    },
+}[lang];
+
+const id = `zt-${lang}`;
+const arrow = (x1: number, y1: number, x2: number, y2: number) => ({ x1, y1, x2, y2 });
+const arrows = [
+    arrow(230, 104, 341, 104), // Public API → Kubernetes-API
+    arrow(445, 232, 445, 146), // Controller → Kubernetes-API
+    arrow(720, 142, 552, 236), // SPIRE → Controller
+    arrow(545, 270, 656, 270), // Controller → OpenBao
+    arrow(760, 380, 760, 312), // Rotation-Job → OpenBao
+    arrow(445, 308, 445, 550), // Controller → Gateway
+    arrow(700, 450, 530, 550), // Rotation-Job → Gateway
+    arrow(545, 592, 656, 592), // Gateway → Proxmox
+];
+
+const box = (x: number, y: number, name: string, sub: string, fill = "var(--paper)") => ({ x, y, name, sub, fill });
+const boxes = [
+    box(30, 66, t.api, t.apiSub),
+    box(345, 66, t.kube, t.kubeSub),
+    box(660, 66, t.spire, t.spireSub),
+    box(345, 232, t.ctrl, t.ctrlSub, "var(--signal)"),
+    box(660, 232, t.bao, t.baoSub),
+    box(345, 554, t.gw, t.gwSub, "var(--signal)"),
+];
+---
+
+<figure class="diagram" lang={lang}>
+    <div class="diagram-scroll" tabindex="0" role="region" aria-label={t.title}>
+        <svg viewBox="0 0 890 666" role="img" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+            <title id={`${id}-t`}>{t.title}</title>
+            <desc id={`${id}-d`}>{t.desc}</desc>
+            <defs>
+                <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+                </marker>
+            </defs>
+
+            <g font-family="inherit" fill="var(--ink)">
+                <!-- Vertrauenszone 1: Kubernetes-Cluster der Zelle -->
+                <rect x="8" y="16" width="874" height="454" rx="8" fill="none" stroke="var(--ink)" stroke-width="2" stroke-dasharray="6 5"></rect>
+                <text x="24" y="46" font-size="15" font-weight="800">{t.cluster}</text>
+
+                <!-- Vertrauenszone 2: Management-Netz -->
+                <rect x="8" y="506" width="874" height="146" rx="8" fill="none" stroke="var(--ink)" stroke-width="2" stroke-dasharray="6 5"></rect>
+                <text x="24" y="536" font-size="15" font-weight="800">{t.mgmt}</text>
+
+                {
+                    boxes.map((b) => (
+                        <g>
+                            <rect x={b.x} y={b.y} width="200" height="76" rx="6" fill={b.fill} stroke="var(--ink)" stroke-width="2.5"></rect>
+                            <text x={b.x + 100} y={b.y + 31} text-anchor="middle" font-size="18" font-weight="800">{b.name}</text>
+                            <text x={b.x + 100} y={b.y + 55} text-anchor="middle" font-size="14" fill="var(--slate)">{b.sub}</text>
+                        </g>
+                    ))
+                }
+
+                <!-- Rotation-Job: etwas flacher, unter OpenBao -->
+                <rect x="660" y="380" width="200" height="70" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="760" y="408" text-anchor="middle" font-size="18" font-weight="800">{t.rot}</text>
+                <text x="760" y="432" text-anchor="middle" font-size="14" fill="var(--slate)">{t.rotSub}</text>
+
+                <!-- Proxmox VE -->
+                <rect x="660" y="554" width="200" height="76" rx="6" fill="var(--ink)"></rect>
+                <text x="760" y="585" text-anchor="middle" font-size="18" font-weight="800" fill="var(--paper)">{t.pve}</text>
+                <text x="760" y="609" text-anchor="middle" font-size="14" fill="var(--paper)">{t.pveSub}</text>
+
+                <!-- Regeln für alle Pods -->
+                <text x="30" y="252" font-size="15" font-weight="800">{t.rulesTitle}</text>
+                {
+                    t.rules.map((rule, i) => (
+                        <text x="30" y={280 + i * 26} font-size="14" fill="var(--slate)">{rule}</text>
+                    ))
+                }
+
+                {
+                    arrows.map((a) => (
+                        <line
+                            x1={a.x1}
+                            y1={a.y1}
+                            x2={a.x2}
+                            y2={a.y2}
+                            stroke="var(--ink)"
+                            stroke-width="2.5"
+                            marker-end={`url(#${id}-a)`}
+                        ></line>
+                    ))
+                }
+
+                <!-- Beschriftungen -->
+                <text x="287" y="94" text-anchor="middle" font-size="13" font-weight="700">{t.saToken}</text>
+                <text x="457" y="194" font-size="13" font-weight="700">{t.watch}</text>
+                <text x="652" y="198" font-size="13" font-weight="700">{t.svid}</text>
+                <text x="600" y="294" text-anchor="middle" font-size="13" font-weight="700">{t.aud}</text>
+                <text x="772" y="350" font-size="13" font-weight="700">{t.writes}</text>
+                <text x="457" y="492" font-size="13" font-weight="700">{t.mtls}</text>
+                <text x="606" y="526" font-size="13" font-weight="700">{t.rotPaths}</text>
+                <text x="600" y="582" text-anchor="middle" font-size="13" font-weight="700">{t.token}</text>
+            </g>
+        </svg>
+    </div>
+    <figcaption>{t.title}</figcaption>
+</figure>
+
+<style>
+    .diagram {
+        margin: 2.5rem 0;
+    }
+
+    .diagram-scroll {
+        overflow-x: auto;
+    }
+
+    .diagram svg {
+        display: block;
+        width: 100%;
+        min-width: 40rem;
+        height: auto;
+        max-width: 46rem;
+        margin-inline: auto;
+    }
+
+    .diagram figcaption {
+        margin-top: 0.75rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+</style>

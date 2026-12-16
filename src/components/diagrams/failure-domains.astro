@@ -1,0 +1,212 @@
+---
+/**
+ * Fehlerdomänen und Wiederherstellungswege (Serie „Eine Cloud auf Kubernetes bauen“, Teil 7).
+ * Node, Proxmox-Cluster und Zelle sind verschachtelte Fehlerdomänen. Für jede Ebene gibt es
+ * einen eigenen Weg zurück: etcd-Snapshot oder Velero, Proxmox HA, Proxmox Backup Server.
+ */
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "Fehlerdomänen und Wiederherstellungswege: Node, Proxmox-Cluster, Zelle",
+        desc: "Die Public API routet Projekte in Zellen. Zelle A und Zelle B haben je eine eigene Control Plane mit API-Server, etcd und IaaS-Controller und je einen eigenen Proxmox-Cluster. Im Proxmox-Cluster von Zelle A laufen drei Nodes; Node 3 ist ausgefallen und meldet den Status Unknown. Die VMs tragen den stabilen Key im Namen und eine Beschreibung mit Namespace, Name und UID. Links stehen die Wiederherstellungswege: etcd-Snapshot oder Velero stellen die Control Plane wieder her, Proxmox HA startet HA-verwaltete Maschinen nach dem Fencing auf anderen Nodes neu, und der Proxmox Backup Server stellt VM-Daten wieder her. Ein Ausfall bleibt in seiner Domäne: Fällt ein Node aus, ist der Cluster betroffen, aber nicht die Zelle; fällt eine Zelle aus, laufen die anderen weiter.",
+        api: "Public API",
+        apiSub: "routet Projekte in Zellen",
+        recovery: "Wiederherstellung",
+        cellA: "Zelle A · Region/AZ",
+        cellB: "Zelle B",
+        cp: "Control Plane",
+        cpSub: "API-Server · etcd · IaaS-Controller",
+        cpSubB: "etcd · Controller",
+        pve: "Proxmox-Cluster",
+        pveSub: "HA · Live-Migration",
+        pveSubB: "eigene Nodes",
+        node: "Node",
+        running: "running",
+        unknown: "Unknown",
+        vms: "VMs: Name k8s-<uid>, Beschreibung mit UID",
+        r1: "etcd-Snapshot",
+        r1Sub: "oder Velero",
+        r2: "Proxmox HA",
+        r2Sub: "Fencing · Neustart",
+        r3: "Proxmox Backup",
+        r3Sub: "Server · VM-Daten",
+        note: "Fehlerdomänen von innen nach außen: Node → Proxmox-Cluster → Zelle.",
+        note2: "Ein Ausfall bleibt in seiner Domäne – und jede Domäne hat ihren eigenen Weg zurück.",
+    },
+    en: {
+        title: "Failure domains and recovery paths: node, Proxmox cluster, cell",
+        desc: "The public API routes projects to cells. Cell A and cell B each have their own control plane with API server, etcd and IaaS controller, and each has its own Proxmox cluster. Three nodes run in cell A's Proxmox cluster; node 3 has failed and reports the status Unknown. The VMs carry the stable key in their name and a description with namespace, name and UID. The recovery paths are on the left: an etcd snapshot or Velero restores the control plane, Proxmox HA restarts HA-managed machines on other nodes after fencing, and Proxmox Backup Server restores VM data. A failure stays inside its domain: if a node fails, the cluster is affected but not the cell; if a cell fails, the others keep running.",
+        api: "Public API",
+        apiSub: "routes projects to cells",
+        recovery: "Recovery",
+        cellA: "Cell A · region/AZ",
+        cellB: "Cell B",
+        cp: "Control plane",
+        cpSub: "API server · etcd · IaaS controller",
+        cpSubB: "etcd · controller",
+        pve: "Proxmox cluster",
+        pveSub: "HA · live migration",
+        pveSubB: "own nodes",
+        node: "Node",
+        running: "running",
+        unknown: "Unknown",
+        vms: "VMs: name k8s-<uid>, description with UID",
+        r1: "etcd snapshot",
+        r1Sub: "or Velero",
+        r2: "Proxmox HA",
+        r2Sub: "fencing · restart",
+        r3: "Proxmox Backup",
+        r3Sub: "Server · VM data",
+        note: "Failure domains from the inside out: node → Proxmox cluster → cell.",
+        note2: "A failure stays inside its domain – and every domain has its own way back.",
+    },
+}[lang];
+
+const id = `fd-${lang}`;
+const arrow = (x1: number, y1: number, x2: number, y2: number, dashed = false) => ({ x1, y1, x2, y2, dashed });
+const arrows = [
+    arrow(426, 84, 426, 124),
+    arrow(560, 84, 760, 124),
+    arrow(426, 252, 426, 288),
+    arrow(770, 252, 770, 288),
+    arrow(186, 211, 220, 211, true),
+    arrow(186, 335, 220, 335, true),
+    arrow(186, 427, 220, 427, true),
+];
+const nodes = [
+    { x: 246, label: 1, failed: false },
+    { x: 376, label: 2, failed: false },
+    { x: 506, label: 3, failed: true },
+];
+---
+
+<figure class="diagram" lang={lang}>
+    <div class="diagram-scroll" tabindex="0" role="region" aria-label={t.title}>
+        <svg viewBox="0 0 890 580" role="img" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+            <title id={`${id}-t`}>{t.title}</title>
+            <desc id={`${id}-d`}>{t.desc}</desc>
+            <defs>
+                <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+                </marker>
+            </defs>
+
+            <g font-family="inherit" fill="var(--ink)">
+                <!-- Public API -->
+                <rect x="250" y="16" width="390" height="66" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="445" y="45" text-anchor="middle" font-size="20" font-weight="800">{t.api}</text>
+                <text x="445" y="69" text-anchor="middle" font-size="14" fill="var(--slate)">{t.apiSub}</text>
+
+                <!-- Zelle A -->
+                <rect x="206" y="128" width="440" height="356" rx="8" fill="none" stroke="var(--ink)" stroke-width="2" stroke-dasharray="6 5"></rect>
+                <text x="220" y="154" font-size="15" font-weight="800">{t.cellA}</text>
+
+                <rect x="226" y="170" width="400" height="80" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="426" y="203" text-anchor="middle" font-size="19" font-weight="800">{t.cp}</text>
+                <text x="426" y="229" text-anchor="middle" font-size="14" fill="var(--slate)">{t.cpSub}</text>
+
+                <rect x="226" y="292" width="400" height="176" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="246" y="320" font-size="17" font-weight="800">{t.pve}</text>
+                <text x="606" y="320" text-anchor="end" font-size="13" fill="var(--slate)">{t.pveSub}</text>
+                {
+                    nodes.map((n) => (
+                        <g>
+                            <rect
+                                x={n.x}
+                                y="340"
+                                width="112"
+                                height="62"
+                                rx="5"
+                                fill={n.failed ? "var(--paper)" : "var(--wash)"}
+                                stroke="var(--ink)"
+                                stroke-width={n.failed ? 2 : 1.5}
+                                stroke-dasharray={n.failed ? "6 5" : undefined}
+                            ></rect>
+                            <text x={n.x + 56} y="367" text-anchor="middle" font-size="16" font-weight="800">{`${t.node} ${n.label}`}</text>
+                            <text x={n.x + 56} y="390" text-anchor="middle" font-size="13" fill="var(--slate)" font-weight={n.failed ? 700 : 400}>{n.failed ? t.unknown : t.running}</text>
+                        </g>
+                    ))
+                }
+                <text x="426" y="440" text-anchor="middle" font-size="13" fill="var(--slate)">{t.vms}</text>
+
+                <!-- Zelle B -->
+                <rect x="666" y="128" width="208" height="356" rx="8" fill="none" stroke="var(--ink)" stroke-width="2" stroke-dasharray="6 5"></rect>
+                <text x="680" y="154" font-size="15" font-weight="800">{t.cellB}</text>
+
+                <rect x="682" y="170" width="176" height="80" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="770" y="203" text-anchor="middle" font-size="17" font-weight="800">{t.cp}</text>
+                <text x="770" y="229" text-anchor="middle" font-size="13" fill="var(--slate)">{t.cpSubB}</text>
+
+                <rect x="682" y="292" width="176" height="176" rx="6" fill="var(--ink)"></rect>
+                <text x="770" y="372" text-anchor="middle" font-size="16" font-weight="800" fill="var(--paper)">{t.pve}</text>
+                <text x="770" y="398" text-anchor="middle" font-size="13" fill="var(--paper)">{t.pveSubB}</text>
+
+                <!-- Wiederherstellung: das Thema dieses Teils -->
+                <text x="16" y="154" font-size="15" font-weight="800">{t.recovery}</text>
+
+                <rect x="16" y="172" width="170" height="78" rx="6" fill="var(--signal)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="101" y="205" text-anchor="middle" font-size="15" font-weight="800">{t.r1}</text>
+                <text x="101" y="228" text-anchor="middle" font-size="13">{t.r1Sub}</text>
+
+                <rect x="16" y="300" width="170" height="70" rx="6" fill="var(--signal)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="101" y="330" text-anchor="middle" font-size="15" font-weight="800">{t.r2}</text>
+                <text x="101" y="352" text-anchor="middle" font-size="13">{t.r2Sub}</text>
+
+                <rect x="16" y="392" width="170" height="70" rx="6" fill="var(--signal)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="101" y="422" text-anchor="middle" font-size="15" font-weight="800">{t.r3}</text>
+                <text x="101" y="444" text-anchor="middle" font-size="13">{t.r3Sub}</text>
+
+                {
+                    arrows.map((a) => (
+                        <line
+                            x1={a.x1}
+                            y1={a.y1}
+                            x2={a.x2}
+                            y2={a.y2}
+                            stroke="var(--ink)"
+                            stroke-width={a.dashed ? 2 : 2.5}
+                            stroke-dasharray={a.dashed ? "6 5" : undefined}
+                            marker-end={`url(#${id}-a)`}
+                        ></line>
+                    ))
+                }
+
+                <!-- Fußnote -->
+                <text x="445" y="526" text-anchor="middle" font-size="15" font-weight="700">{t.note}</text>
+                <text x="445" y="552" text-anchor="middle" font-size="14" fill="var(--slate)">{t.note2}</text>
+            </g>
+        </svg>
+    </div>
+    <figcaption>{t.title}</figcaption>
+</figure>
+
+<style>
+    .diagram {
+        margin: 2.5rem 0;
+    }
+
+    .diagram-scroll {
+        overflow-x: auto;
+    }
+
+    .diagram svg {
+        display: block;
+        width: 100%;
+        min-width: 40rem;
+        height: auto;
+        max-width: 46rem;
+        margin-inline: auto;
+    }
+
+    .diagram figcaption {
+        margin-top: 0.75rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+</style>

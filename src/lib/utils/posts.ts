@@ -5,6 +5,8 @@ export type PostRow = {
     title: string;
     description: string;
     date: Date;
+    /** Datum der letzten inhaltlichen Überarbeitung */
+    updated?: Date;
     language: "de" | "en";
     topics: string[];
     minutes: number;
@@ -22,6 +24,7 @@ export async function toPostRows(posts: CollectionEntry<"blog">[], all: Collecti
                 title: post.data.title.trim(),
                 description: post.data.description,
                 date: post.data.date,
+                updated: post.data.updated,
                 language: post.data.language,
                 topics: post.data.topics,
                 minutes: Number(remarkPluginFrontmatter.minutes) || 1,

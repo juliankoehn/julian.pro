@@ -1,0 +1,688 @@
+---
+language: en
+translationKey: cloud-on-kubernetes-3
+series:
+  id: cloud-on-kubernetes
+  part: 3
+title: "Building a cloud on Kubernetes, part 3: Networks and VPCs"
+description: "VPC and Network as custom resources of their own: dependencies in the reconcile loop, ownerReferences and finalizers, a second port for networks – and a Proxmox adapter that serializes EVPN zones, VNets and the cluster-wide SDN apply cleanly."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - networking
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes logo"
+date: 2026-01-20
+updated: 2026-12-16
+---
+
+import SdnMapping from "../../components/diagrams/sdn-mapping.astro";
+
+In [part 1](/blog/kubernetes-controller-golang) we built the control plane, in [part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver) a Proxmox adapter that clones, adjusts and tears down machines. One question stayed open: which network do these machines live in? The spec from part 1 does have a field `networkRef`, but nothing behind it. And the controller's role already contains `SDN.Use` and `VM.Config.Network` – nobody has used them so far.
+
+In this part, networks become resources of their own: a `VPC` as a project's isolated address space, and inside it one or more `Network` objects that machines attach to. For the first time, the controller has **dependencies**: a machine can only come into existence once its network is up, and a network must not disappear while machines are attached to it.
+
+On the Proxmox side, the SDN stack of Proxmox VE 9.3 does the work: zones, VNets, subnets and IPAM. It has one peculiarity that shapes the design: changes only become active through a **cluster-wide apply**. How the controller deals with that, without getting in its own way or an admin's, is the core of this part.
+
+## The model: VPC, Network, VirtualMachine
+
+Three resources, one hierarchy. A **VPC** describes an address space that belongs to one project alone. A **Network** is a slice of it – a layer 2 segment with its own CIDR and gateway, comparable to a subnet at AWS. A **VirtualMachine** is attached to exactly one network.
+
+<SdnMapping lang="en" />
+
+There is deliberately no separate `Subnet` resource. Proxmox does allow several subnets per VNet, but for customers this level brings nothing at first except one more object to create, depend on and delete again. A network has one CIDR; the adapter creates exactly one subnet for it. Should that prove too narrow, the field becomes a list in `v1alpha2`.
+
+```go
+// VPCSpec describes a project's address space.
+type VPCSpec struct {
+	// Address space of the VPC, e.g. "10.20.0.0/16".
+	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 4",message="must be an IPv4 CIDR"
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="cidrBlock is immutable"
+	CIDRBlock string `json:"cidrBlock"`
+}
+
+// NetworkSpec describes a segment within a VPC.
+type NetworkSpec struct {
+	// Name of the VPC in the same namespace.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="vpcRef is immutable"
+	VPCRef string `json:"vpcRef"`
+
+	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).prefixLength() >= 16 && cidr(self).prefixLength() <= 28",message="must be a CIDR between /16 and /28"
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="cidr is immutable"
+	CIDR string `json:"cidr"`
+}
+
+type NetworkStatus struct {
+	// Identifier in the provider; for Proxmox, the name of the VNet.
+	// +optional
+	ProviderID string `json:"providerID,omitempty"`
+	// +optional
+	Gateway string `json:"gateway,omitempty"`
+	// How many machines are currently attached to this network.
+	// +optional
+	AttachedMachines int32 `json:"attachedMachines,omitempty"`
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// +optional
+	PendingTask *TaskRecord `json:"pendingTask,omitempty"`
+	// +optional
+	LastTask *TaskRecord `json:"lastTask,omitempty"`
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+```
+
+`VPCStatus` looks the same, just without gateway and counter. `TaskRecord` is the same type as in part 2 – network changes run as tasks in Proxmox, too.
+
+The validation uses CEL's CIDR library, which Kubernetes has shipped since version 1.31. `isCIDR`, `prefixLength` and transition rules with `oldSelf` are thus checked by the API server already; invalid networks never reach the controller. What CEL cannot do is look beyond its own object: whether a network's CIDR lies within its VPC's address space and does not overlap a neighbouring network is checked by the controller – or better, by the public API before it creates the resource.
+
+Making CIDRs immutable is a deliberate restriction. Renumbering a network would mean re-addressing every machine in it. That is not a reconcile, that is a migration.
+
+## Dependencies in the reconcile loop
+
+Until now, every resource stood on its own. Now there is an order – top-down when building up, bottom-up when tearing down. A controller, however, knows no order, only states. So the dependencies themselves have to become states.
+
+### Waiting is a state, not an error
+
+Suppose a customer creates a VPC, a network and three machines at once via Terraform. The machines probably reach the controller first. An error would be the wrong answer: it lands in the work queue's backoff, fills the log and needlessly delays the machine once the network is up.
+
+Instead, the controller reports what it is waiting for, and stops:
+
+```go
+// No machine without a finished network.
+var network computev1alpha1.Network
+err := r.Get(ctx, client.ObjectKey{Namespace: vm.Namespace, Name: vm.Spec.NetworkRef}, &network)
+if apierrors.IsNotFound(err) {
+	r.setReady(&vm, metav1.ConditionFalse, "NetworkNotFound",
+		fmt.Sprintf("network %q does not exist", vm.Spec.NetworkRef))
+	return ctrl.Result{}, r.Status().Update(ctx, &vm)
+}
+if err != nil {
+	return ctrl.Result{}, err
+}
+if !meta.IsStatusConditionTrue(network.Status.Conditions, "Ready") {
+	r.setReady(&vm, metav1.ConditionFalse, "NetworkNotReady",
+		fmt.Sprintf("waiting for network %q", network.Name))
+	_ = r.Status().Update(ctx, &vm)
+	return ctrl.Result{RequeueAfter: time.Minute}, nil // safety net, see below
+}
+```
+
+The condition tells the customer why their machine is not running yet. `kubectl wait --for=condition=Ready` keeps working, and the API can pass the reason on directly.
+
+### Waking up when the network is ready
+
+The `RequeueAfter` of one minute is only the safety net. The machine should really continue the moment its network becomes `Ready`. To do that, the VM controller additionally watches networks and translates every change into the affected machines. So that this does not scan all machines in a namespace every time, `spec.networkRef` gets an index in the manager's cache:
+
+```go
+const networkRefField = ".spec.networkRef"
+
+func (r *VirtualMachineReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager) error {
+	// Index: which machines reference which network?
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &computev1alpha1.VirtualMachine{}, networkRefField,
+		func(o client.Object) []string {
+			vm := o.(*computev1alpha1.VirtualMachine)
+			if vm.Spec.NetworkRef == "" {
+				return nil
+			}
+			return []string{vm.Spec.NetworkRef}
+		}); err != nil {
+		return err
+	}
+
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&computev1alpha1.VirtualMachine{},
+			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// No GenerationChangedPredicate: "Ready" lives in the status, which does not change the generation.
+		Watches(&computev1alpha1.Network{}, handler.EnqueueRequestsFromMapFunc(r.machinesForNetwork)).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 4}).
+		Named("virtualmachine").
+		Complete(r)
+}
+
+func (r *VirtualMachineReconciler) machinesForNetwork(ctx context.Context, o client.Object) []reconcile.Request {
+	var vms computev1alpha1.VirtualMachineList
+	if err := r.List(ctx, &vms, client.InNamespace(o.GetNamespace()),
+		client.MatchingFields{networkRefField: o.GetName()}); err != nil {
+		return nil
+	}
+	reqs := make([]reconcile.Request, 0, len(vms.Items))
+	for _, vm := range vms.Items {
+		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&vm)})
+	}
+	return reqs
+}
+```
+
+A detail that is easy to trip over: for the controller's own resource, `GenerationChangedPredicate` filters out status updates – we wanted exactly that in part 1. For the watch on networks, the same filter would be wrong. That a network becomes `Ready` is recorded in its status, and status updates do not increase the `generation`. With the predicate, the machine would never learn about it and would only continue after the `RequeueAfter`.
+
+The same index later serves the network controller: it uses it to count how many machines are attached to a network.
+
+### ownerReferences: who belongs to whom
+
+The hierarchy is also recorded in the objects themselves. Every network carries an `ownerReference` to its VPC, every machine one to its network. The controllers set them, not the API – that way they always match `vpcRef` and `networkRef`:
+
+```go
+// In the network controller: the VPC is the network's controller owner.
+if err := controllerutil.SetControllerReference(&vpc, &network, r.Scheme); err != nil {
+	return ctrl.Result{}, err
+}
+
+// In the VM controller: the network is an owner, but not the controller of the machine –
+// the machine is still managed by the VM controller.
+if err := controllerutil.SetOwnerReference(&network, &vm, r.Scheme,
+	controllerutil.WithBlockOwnerDeletion(true)); err != nil {
+	return ctrl.Result{}, err
+}
+```
+
+`SetControllerReference` sets `controller: true` and `blockOwnerDeletion: true`. For the machine, the network is not a controller – an object can only have one, and `controller: true` would suggest that the network controller manages machines. `SetOwnerReference` does not set the flag; `blockOwnerDeletion` is added via the `WithBlockOwnerDeletion` option that controller-runtime provides for this.
+
+Three rules from the Kubernetes documentation matter here:
+
+- **Owner and dependent live in the same namespace.** Cross-namespace references are disallowed. In our case everything lives in the project's namespace, so that fits.
+- **`blockOwnerDeletion` requires permissions.** If the `OwnerReferencesPermissionEnforcement` admission controller is enabled, only someone with `update` on the owner's `finalizers` subresource may set it. The VM controller therefore needs `// +kubebuilder:rbac:groups=compute.example.cloud,resources=networks/finalizers,verbs=update`.
+- **If a machine switches networks**, the controller removes the old reference with `RemoveOwnerReference` before setting the new one.
+
+### Teardown: cascade or block
+
+Part 1 said that when a VPC is deleted, garbage collection removes its networks and their machines along with it. That is true – but only under one condition, and that condition is decisive for the design.
+
+Kubernetes knows two ways to delete an object with dependents. With **background** (the default, including for `kubectl delete`), the owner disappears first and garbage collection cleans up the dependents afterwards. With **foreground**, the owner gets a `deletionTimestamp` and the `foregroundDeletion` finalizer; garbage collection first deletes the dependents with `blockOwnerDeletion: true` and only then the owner.
+
+This is where our own finalizer comes in. A network with a finalizer does not vanish immediately on background deletion; it stays around with a `deletionTimestamp`. To garbage collection it is therefore an **existing owner** – it does not delete the network's machines. Only an owner that additionally carries `foregroundDeletion` counts as "waiting for dependents". That is what the garbage collector's code says (`classifyReferences`); the documentation only implies it.
+
+This yields exactly the behaviour we want:
+
+- **Background deletion of a network with machines** blocks. The finalizer stays until no machine is attached to the network any more. The network sits there as `Terminating`, with a condition that says why.
+- **Foreground deletion of a VPC** cascades. Garbage collection deletes the networks, which in turn delete their machines. Every machine goes through its finalizer and is torn down in Proxmox; after that every network releases its finalizer, and finally the VPC.
+
+The network controller on deletion:
+
+```go
+const networkFinalizer = "compute.example.cloud/network-cleanup"
+
+if !network.DeletionTimestamp.IsZero() {
+	if !controllerutil.ContainsFinalizer(&network, networkFinalizer) {
+		return ctrl.Result{}, nil
+	}
+	var vms computev1alpha1.VirtualMachineList
+	if err := r.List(ctx, &vms, client.InNamespace(network.Namespace),
+		client.MatchingFields{networkRefField: network.Name}); err != nil {
+		return ctrl.Result{}, err
+	}
+	if n := len(vms.Items); n > 0 {
+		// Do not delete while machines are attached. Machines being torn down
+		// count too: their network card is still attached to the VNet.
+		meta.SetStatusCondition(&network.Status.Conditions, metav1.Condition{
+			Type:               "DeletionBlocked",
+			Status:             metav1.ConditionTrue,
+			Reason:             "MachinesAttached",
+			Message:            fmt.Sprintf("%d machines still attached", n),
+			ObservedGeneration: network.Generation,
+		})
+		network.Status.AttachedMachines = int32(n)
+		_ = r.Status().Update(ctx, &network)
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+	}
+	task, err := r.Networks.DeleteNetwork(ctx, string(network.UID), network.Status.ProviderID)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if task.ID != "" {
+		return r.startTask(ctx, &network, "delete", task)
+	}
+	controllerutil.RemoveFinalizer(&network, networkFinalizer)
+	return ctrl.Result{}, r.Update(ctx, &network)
+}
+```
+
+The network controller watches machines as well (with the same mapping via the index, just reversed). When the last machine disappears, it runs again right away; here too, the `RequeueAfter` is only a safety net.
+
+That leaves the question of what the public API does. A network that sits around as `Terminating` for weeks is poor UX. So the API checks before deleting whether anything is still inside and answers with `409 Conflict` – just as AWS refuses to delete a VPC while resources are still in it. Whoever explicitly wants to delete everything says so:
+
+```go
+// DELETE /v1/projects/{project}/vpcs/{vpc}?cascade=true
+policy := metav1.DeletePropagationBackground
+if cascade {
+	policy = metav1.DeletePropagationForeground
+}
+err := c.Delete(ctx, &vpc, client.PropagationPolicy(policy))
+```
+
+The finalizer is therefore not a UX feature but the last line of defence: against a manual `kubectl delete`, against a GitOps tool that removes a resource too early, and against bugs in the API itself.
+
+## A second port: the NetworkDriver
+
+Where do the network calls belong? The obvious move would be to extend the `Driver` interface from part 2 with `CreateNetwork`, `DeleteNetwork` and friends. That would be a mistake, for three reasons:
+
+- **Interface segregation.** The VM controller needs no network methods, the network controller no machine methods. A fake adapter for tests would still have to implement everything.
+- **Different backends.** Machines and networks do not necessarily come from the same system. Machines from Proxmox, networks from a dedicated EVPN fabric with NetBox as IPAM – that is common in larger data centres. What the architecture looks like for this, and for several hypervisors side by side, is shown in the chapter "Several hypervisors, one platform" further down.
+- **Different permissions.** A Proxmox token needs considerably more for SDN changes than for machines. More on that shortly. A port of its own with an adapter of its own gets a token of its own.
+
+So the controller gets a second port that sits next to the first:
+
+```go
+package driver
+
+// TaskPoller polls running tasks. Both ports need it.
+type TaskPoller interface {
+	TaskStatus(ctx context.Context, t Task) (done bool, err error)
+}
+
+type Driver interface {
+	TaskPoller
+	Lookup(ctx context.Context, key string) (*Machine, error)
+	Create(ctx context.Context, owner Owner, spec computev1alpha1.VirtualMachineSpec) (Task, error)
+	Update(ctx context.Context, id string, spec computev1alpha1.VirtualMachineSpec, nics []NIC) (Task, error)
+	Delete(ctx context.Context, id string) (Task, error)
+}
+
+// NIC describes a network card the way the controller wants it.
+type NIC struct {
+	Network string // NetworkInfo.ID; for Proxmox, the VNet name
+	MAC     string
+}
+
+// NetworkInfo is the actual state of a network.
+type NetworkInfo struct {
+	ID      string
+	Gateway string
+	Ready   bool // active on all hosts
+}
+
+// NetworkDriver is the port for VPCs and networks.
+type NetworkDriver interface {
+	TaskPoller
+	// EnsureVPC brings a VPC's address space into the desired state.
+	EnsureVPC(ctx context.Context, owner Owner, spec computev1alpha1.VPCSpec) (ready bool, t Task, err error)
+	DeleteVPC(ctx context.Context, key string) (Task, error)
+	// EnsureNetwork brings a network into the desired state. vpcKey is the VPC's UID.
+	EnsureNetwork(ctx context.Context, owner Owner, vpcKey string, spec computev1alpha1.NetworkSpec) (NetworkInfo, Task, error)
+	DeleteNetwork(ctx context.Context, key, id string) (Task, error)
+}
+```
+
+Two things stand out. First, the machine port changes once more: `Update` receives the desired network cards, `Machine` gets a field `NICs` with the actual ones. The drift check compares the two just like cores and RAM.
+
+Second, the network methods are called `Ensure` instead of `Lookup`, `Create` and `Update`. That is a deliberate deviation. In Proxmox a network consists of several objects – zone, VNet, subnet – that only become active through a shared apply. If the controller created each object separately, it would have to know Proxmox concepts and trigger a separate apply for each. `Ensure` leaves it to the adapter to work out what is missing or differs. It writes only the difference, triggers at most one apply and returns its task. If everything is already in place, an empty task comes back – and then `NetworkInfo.Ready` says whether the network is active on all hosts. As with machines, creation is just a special case of drift correction.
+
+## Proxmox SDN in five minutes
+
+The SDN stack of Proxmox VE manages networks cluster-wide. Its configuration lives under `/etc/pve/sdn` in the cluster file system and is therefore identical on all hosts. The building blocks:
+
+- **Zones** define *how* separation works. Each zone has a type and applies to a set of hosts.
+- **VNets** are the actual networks. On each host a bridge is created for them, to which machines attach their network cards.
+- **Subnets** give a VNet a CIDR, and optionally a gateway, SNAT and DHCP ranges.
+- **IPAM** tracks which address is assigned to which machine.
+- **Controllers** (for EVPN) speak BGP, implemented with FRRouting.
+
+### Which zone type for a VPC?
+
+The Proxmox documentation describes five zone types. They differ widely in how well they isolate tenants:
+
+| Zone type | How it separates | For tenant VPCs |
+| --- | --- | --- |
+| Simple | Local bridge per host, without a physical interface; routing or NAT | No: traffic stays on the respective host, machines on different hosts cannot reach each other |
+| VLAN | VLAN tag on an existing bridge | Only at small scale: at most 4094 networks, each must be configured in the physical network |
+| QinQ | Two stacked VLAN tags (service VLAN per zone) | Possible, but needs suitable switches and stays layer 2 |
+| VXLAN | Layer 2 overlay in UDP, port 4789 | Layer 2 without routing: no gateway, no VRF |
+| EVPN | VXLAN with BGP EVPN as control plane, own VRF per zone, anycast gateway | Yes |
+
+**EVPN fits best.** Every EVPN zone gets its own VRF – a separate routing table on each host, with its own VNI (`vrf-vxlan`). The VNets of a zone route between each other through an anycast gateway that has the same IP and MAC on every host. A machine therefore always reaches its gateway locally, no matter which host it runs on. The mapping is direct: **a VPC becomes an EVPN zone, a network a VNet with one subnet.**
+
+What EVPN requires: FRRouting on all hosts (the `frr-pythontools` package and an enabled `frr` service – still opt-in according to the docs), an EVPN controller with ASN and peers, and an underlay through which the hosts reach each other via UDP. Since Proxmox VE 9.0 there are **fabrics** for this (OpenFabric and OSPF, since 9.2 also WireGuard and BGP), which configure the underlay themselves. Getting from the VPC to the internet requires **exit nodes** that announce a default route into the zone – and with SNAT or an upstream router without ECMP, also a primary exit node.
+
+### Pending, apply, lock
+
+The peculiarity that drives the design: every change to zones, VNets and subnets first lands in the configuration as **pending**. It only becomes active through an apply that takes over all pending changes at once. Proxmox describes this as an atomic roll-out of several changes.
+
+The API for it:
+
+| Call | Purpose |
+| --- | --- |
+| `POST /cluster/sdn/lock` | Acquire the global SDN lock; returns a `lock-token`. Fails if changes are already pending – unless `allow-pending=1` |
+| `POST /cluster/sdn/zones`, `…/vnets`, `…/vnets/{vnet}/subnets` | Create objects, each with `lock-token` |
+| `GET /cluster/sdn/dry-run` | Diff between running and pending configuration (interfaces, FRR) |
+| `PUT /cluster/sdn` | Apply: commit the configuration and reload it on all hosts; with `lock-token`, releases the lock by default (`release-lock`) |
+| `POST /cluster/sdn/rollback` | Discard pending changes |
+| `GET /nodes/{node}/sdn/zones` | Status of each zone on a host: `available`, `pending` or `error` |
+
+Three of its properties are decisive for a controller.
+
+**The apply is cluster-wide.** It takes over *all* pending changes, not just your own. If an admin has just prepared half a zone change in the web UI, an apply by the controller would roll it out as well. That is why it is so valuable that `POST /cluster/sdn/lock` without `allow-pending` fails as soon as foreign changes are pending. The controller never rolls out anything it did not write itself.
+
+**The apply requires far-reaching permissions.** `PUT /cluster/sdn` checks `SDN.Allocate` on `/sdn` – the root of all SDN objects. Whoever may apply may also change every zone in the cluster. That is exactly why the network adapter has a token of its own and the machine adapter from part 2 does not get this scope.
+
+**A successful apply task does not mean every host succeeded.** In the Proxmox source, the apply starts a `reloadnetworkall` task, which in turn kicks off one reload task per host and only logs failures as warnings. The controller therefore does not rely on the task alone but afterwards queries the zone status on every host. Only when the zone is `available` everywhere does the network become `Ready`.
+
+## The Proxmox network adapter
+
+### Stable keys in eight characters
+
+In part 2, the stable key lived in the machine's name: `k8s-<uid>`. That does not work for SDN objects. Zone and VNet IDs are **at most eight characters** long, start with a letter and consist only of letters and digits – no hyphen, let alone a UUID.
+
+The adapter therefore derives the ID deterministically from the UID: a prefix for the type and seven characters of a hash. Lower-case base32 yields exactly the allowed characters.
+
+```go
+// sdnID maps a stable key to a valid Proxmox ID:
+// at most 8 characters, letter first, letters and digits only.
+func sdnID(prefix byte, key string) string {
+	sum := sha256.Sum256([]byte(key))
+	enc := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:]))
+	return string(prefix) + enc[:7]
+}
+
+func zoneID(vpcKey string) string     { return sdnID('z', vpcKey) }
+func vnetID(networkKey string) string { return sdnID('n', networkKey) }
+```
+
+Seven base32 characters are 35 bits, a good 34 billion values. With a few thousand networks per cluster, collisions are unlikely but not impossible – so the adapter checks for them. VNets have an `alias` field with up to 256 characters; it holds `k8s-<uid>`. If the adapter finds a VNet with the computed ID but a foreign alias, it creates nothing and reports a conflict. Zones have no such field; their mapping follows from the ID and is safeguarded through the VNets inside them.
+
+This derivation has a pleasant side effect: because the ID is computed from the UID, the adapter finds the zone and VNet again even after a crash between creation and status update. The same principle as in part 2, just in eight characters.
+
+### One lock, one apply, one task
+
+All writes go through one function that keeps lock, changes and apply together:
+
+```go
+// withSDNLock writes changes under the global SDN lock and rolls them out.
+// There is only ever one writer: in-process via the mutex, cluster-wide via the lock.
+func (a *NetworkAdapter) withSDNLock(ctx context.Context, change func(token string) error) (driver.Task, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	var token string
+	// Without allow-pending this fails if foreign changes are pending. Intended.
+	if err := a.call(ctx, http.MethodPost, "/cluster/sdn/lock", url.Values{}, &token); err != nil {
+		return driver.Task{}, fmt.Errorf("%w: %v", driver.ErrBackendBusy, err)
+	}
+	if err := change(token); err != nil {
+		// Discard half-written changes and release the lock.
+		_ = a.call(ctx, http.MethodPost, "/cluster/sdn/rollback",
+			url.Values{"lock-token": {token}, "release-lock": {"1"}}, nil)
+		return driver.Task{}, err
+	}
+	var upid string
+	err := a.call(ctx, http.MethodPut, "/cluster/sdn",
+		url.Values{"lock-token": {token}, "release-lock": {"1"}}, &upid)
+	return driver.Task{ID: upid}, err
+}
+```
+
+The mutex suffices within one process; leader election ensures only one controller is active. The Proxmox lock protects against everyone else: admins, Terraform, a second controller in another cell that accidentally points at the same cluster. Since Proxmox VE 9.3, `pve-sdn-commit` also takes this lock when a host boots – so an apply no longer collides with a host that is just starting.
+
+`driver.ErrBackendBusy` is a new error in the port. The controller does not treat it as a failure; it sets a condition (`SDNLocked` with the message from Proxmox) and retries after 30 seconds. If foreign changes stay pending for longer, that calls for an alert – someone prepared something and did not roll it out, and as long as that is the case, the platform cannot change networks.
+
+Because every change triggers a reload on all hosts, the network controller sets `MaxConcurrentReconciles` to 1. More parallelism would gain nothing; the reconciles would just wait on the mutex. Anyone creating many networks at once can collect changes and roll them out in one apply. To start with, one apply per network is simpler and good enough.
+
+### EnsureNetwork
+
+```go
+func (a *NetworkAdapter) EnsureNetwork(ctx context.Context, owner driver.Owner, vpcKey string,
+	spec computev1alpha1.NetworkSpec) (driver.NetworkInfo, driver.Task, error) {
+	zone, vnet := zoneID(vpcKey), vnetID(owner.Key)
+	gw, err := firstHost(spec.CIDR) // e.g. 10.20.1.1 for 10.20.1.0/24
+	if err != nil {
+		return driver.NetworkInfo{}, driver.Task{}, err
+	}
+	info := driver.NetworkInfo{ID: vnet, Gateway: gw}
+
+	// pending=1 also shows objects that were created but not yet rolled out.
+	var vnets []struct {
+		VNet  string `json:"vnet"`
+		Zone  string `json:"zone"`
+		Tag   int    `json:"tag"`
+		Alias string `json:"alias"`
+	}
+	if err := a.call(ctx, http.MethodGet, "/cluster/sdn/vnets?pending=1", nil, &vnets); err != nil {
+		return info, driver.Task{}, err
+	}
+	used := map[int]bool{}
+	for _, v := range vnets {
+		used[v.Tag] = true
+		if v.VNet != vnet {
+			continue
+		}
+		if v.Alias != "k8s-"+owner.Key || v.Zone != zone {
+			return info, driver.Task{}, fmt.Errorf("vnet %s belongs to someone else (alias %q)", vnet, v.Alias)
+		}
+		// Already exists: is it active on all hosts?
+		info.Ready, err = a.zoneAvailable(ctx, zone)
+		return info, driver.Task{}, err
+	}
+
+	task, err := a.withSDNLock(ctx, func(token string) error {
+		vni, err := freeVNI(used, a.VNIRange) // under the lock: no race for the same VNI
+		if err != nil {
+			return err
+		}
+		if err := a.call(ctx, http.MethodPost, "/cluster/sdn/vnets", url.Values{
+			"vnet": {vnet}, "zone": {zone}, "tag": {strconv.Itoa(vni)},
+			"alias": {"k8s-" + owner.Key}, "lock-token": {token},
+		}, nil); err != nil {
+			return err
+		}
+		return a.call(ctx, http.MethodPost, "/cluster/sdn/vnets/"+vnet+"/subnets", url.Values{
+			"type": {"subnet"}, "subnet": {spec.CIDR}, "gateway": {gw}, "lock-token": {token},
+		}, nil)
+	})
+	return info, task, err
+}
+```
+
+The VNI is the only thing the adapter cannot derive. 24 bits are too few to hash it safely: with ten thousand networks, collisions would already be likely. So under the lock, the adapter looks for the next free VNI in a configured range. Under the lock means: nobody else can create a VNet at that moment. Proxmox itself remains the source of truth for assigned VNIs; the controller keeps no list of its own.
+
+`EnsureVPC` works the same way: create a zone of type `evpn` with `controller`, `vrf-vxlan`, `exitnodes`, `mtu` and `ipam` if it is missing. `zoneAvailable` queries `GET /nodes/{node}/sdn/zones` for all hosts the zone applies to. And `DeleteNetwork` deletes the VNet with its subnet under the lock and rolls out – but only if the alias matches.
+
+### Permissions for the network token
+
+The network adapter gets a user and a role of its own. The rotation from part 2 applies to it just the same, with its own path in OpenBao (`secret/iaas/proxmox-sdn/<cluster>`).
+
+```bash
+pveum role add IaaSNetwork -privs "SDN.Allocate SDN.Audit"
+pveum user add iaas-network@pve
+pveum acl modify /sdn -user iaas-network@pve -role IaaSNetwork
+pveum user token add iaas-network@pve net-20261216 --privsep 1 --expire "$(date -d '+14 days' +%s)"
+pveum acl modify /sdn -token 'iaas-network@pve!net-20261216' -role IaaSNetwork
+```
+
+The ACL on `/sdn` is broader than one would like. But it is necessary, because lock, rollback and apply check `SDN.Allocate` exactly there. All the more important that only this one token has it, and that every one of its calls can be traced in the task log and in OpenBao's audit log.
+
+And the machine token? It needs `SDN.Use` on every VNet it attaches machines to (path `/sdn/zones/<zone>/<vnet>`). Since Proxmox VE 9.3, VNets can be added to resource pools, and the permissions on the pool then also apply to its VNets. If the network adapter adds every new VNet to the `iaas` pool (`PUT /pools/iaas` with `network=vnet/<zone>/<vnet>`), the pool ACL from part 2 is enough. For that, the network token additionally needs `Pool.Allocate` on this pool. Anyone who does not want that sets the ACL per VNet – then the network token needs the right to change permissions on SDN paths, which since 9.3 is also possible with `SDN.Allocate` for subsets of its own privileges.
+
+## Attaching machines to the network
+
+The machine adapter from part 2 had an `Update` that sets cores, RAM and tags via `PUT` on the VM config. A network card is just another key in that config:
+
+```go
+// MAC from the UID: stable across every reconcile, locally administered, unicast.
+func macFor(key string) string {
+	sum := sha256.Sum256([]byte("mac:" + key))
+	sum[0] = (sum[0] | 0x02) &^ 0x01 // bit 1: locally administered, bit 0: unicast
+	return fmt.Sprintf("%02X:%02X:%02X:%02X:%02X:%02X", sum[0], sum[1], sum[2], sum[3], sum[4], sum[5])
+}
+
+// In the machine adapter's Update:
+for i, nic := range nics {
+	form.Set(fmt.Sprintf("net%d", i),
+		fmt.Sprintf("virtio=%s,bridge=%s,firewall=1", nic.MAC, nic.Network))
+}
+```
+
+The MAC address is the place where it is easiest to build drift into your own system. If you do not pass one, Proxmox generates a new one every time `net0` is set – the next drift check would see a difference, set `net0` again, and the machine would get a new MAC on every pass. Derived from the UID, it stays stable, and the Proxmox API requires a unicast address anyway (the I/G bit not set). The set second bit marks it as locally administered; that way it cannot collide with vendor addresses. The controller writes it to the machine's status so that it later matches the address in the IPAM.
+
+Whether the change takes effect immediately depends on hotplug: `network` is among the hotplug features Proxmox enables by default, so a network card can be swapped on a running machine. The API, however, recommends `POST` on `/config` instead of `PUT` for changes involving hotplug – the asynchronous variant with a task. For network cards, the adapter therefore switches to `POST` and returns the UPID as usual.
+
+For this, `Lookup` needs to know more than in part 2. `/cluster/resources` does not return network cards; the adapter additionally reads `GET /nodes/{node}/qemu/{vmid}/config` and parses `net0`. That is one more call per machine and pass – one of the reasons for the cache that part 8 is about.
+
+### IP addresses: one truth, not two
+
+That leaves the address inside the machine. Here lurks the classic trap: the controller keeps its own list of assigned addresses in the networks' status, Proxmox keeps one in the IPAM – and at some point the two diverge. So the same rule applies as for VNIs: **the IPAM is the source of truth, the controller only mirrors.**
+
+Proxmox ships its own IPAM (`pve`) and can connect NetBox or phpIPAM. Per VNet there is an API for MAC-to-IP mappings (`POST`, `PUT`, `DELETE` on `/cluster/sdn/vnets/{vnet}/ips`), and with the PVE IPAM, `GET /cluster/sdn/ipams/pve/status` lists all entries.
+
+How the address gets into the machine depends on the zone type:
+
+- **With DHCP.** Proxmox can run a dnsmasq service per zone that hands out addresses from the IPAM. According to the docs, however, this currently works **only in simple zones** and is still a technology preview.
+- **Without DHCP**, i.e. in EVPN zones. The controller registers the MAC-to-IP mapping itself via the API and passes the address to the machine via cloud-init (`ipconfig0`). For that, the machine token additionally needs `VM.Config.Cloudinit`.
+
+One caveat: the SDN IPAM and the external IPAM plugins are still listed under "stabilize" on the Proxmox roadmap. If NetBox is already the source of truth in your data centre, you can also let the controller allocate there directly and only hand Proxmox the finished mapping. What matters is not which system keeps the addresses, but that it is exactly one. As soon as more than one hypervisor is involved, that can no longer be any hypervisor's IPAM – more on that shortly.
+
+## Several hypervisors, one platform
+
+So far there has been exactly one hypervisor. In practice that rarely lasts. A typical picture: Proxmox for general workloads, OpenStack from an existing data centre – and VMware for software whose vendor only certifies certain hypervisors. SAP is the best-known example: if a customer wants a certified setup, their machine has to run on a platform approved for it, whatever else would work technically.
+
+The architecture from parts 1 and 2 is built for this: the controller knows ports, not hypervisors. For several platforms to run side by side, though, three decisions have to be made early – in the proof of concept, not when the second hypervisor arrives.
+
+### Placement: machine classes instead of hypervisor names
+
+Customers should not order "VMware" but a property: "certified for SAP", "standard", "GPU". Which platform provides it is the operator's decision. Kubernetes knows this pattern from `StorageClass` and `IngressClass`; we adopt it as `MachineClass`, a cluster-scoped resource maintained only by operators:
+
+```go
+// MachineClassSpec describes what machines of this class run on.
+// Cluster-scoped, maintained by the operator – like a StorageClass.
+type MachineClassSpec struct {
+	// Adapter, e.g. "proxmox", "openstack" or "vsphere".
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="driver is immutable"
+	Driver string `json:"driver"`
+	// Target in the backend: Proxmox cluster, OpenStack region, vCenter cluster.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="target is immutable"
+	Target string `json:"target"`
+	// Properties customers choose by, e.g. "certification": "sap".
+	// +optional
+	Capabilities map[string]string `json:"capabilities,omitempty"`
+}
+
+type VirtualMachineSpec struct {
+	// … fields from parts 1 and 2 …
+
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="machineClassName is immutable"
+	MachineClassName string `json:"machineClassName"`
+}
+```
+
+The controller holds one instance per adapter and picks one per machine via its class:
+
+```go
+func (r *VirtualMachineReconciler) driverFor(ctx context.Context, vm *computev1alpha1.VirtualMachine) (driver.Driver, error) {
+	var mc computev1alpha1.MachineClass
+	if err := r.Get(ctx, client.ObjectKey{Name: vm.Spec.MachineClassName}, &mc); err != nil {
+		return nil, err
+	}
+	d, ok := r.Drivers[mc.Spec.Driver] // map[string]driver.Driver, filled at startup
+	if !ok {
+		return nil, fmt.Errorf("machine class %q: no driver %q", mc.Name, mc.Spec.Driver)
+	}
+	return d, nil
+}
+```
+
+Two rules make this robust. First, class, driver and target are immutable: a machine does not quietly move from Proxmox to VMware because someone edited a class. Changing platforms is a planned migration, not a reconcile. Second, the controller also writes driver and target into the machine's status – that is where what actually applies is recorded, even if the class is deleted later.
+
+In the public API from part 5, classes appear as an offering, for example as a flavor that combines size and class. Customers see "sap-certified", not the name of a vCenter.
+
+### One IPAM for all platforms
+
+Further up we said: the IPAM is the source of truth, the controller only mirrors it. With several hypervisors this has a hard consequence: **the IPAM must not belong to any hypervisor.** If one network holds machines from Proxmox and from VMware, neither the Proxmox IPAM nor a vSphere pool can manage the addresses – otherwise two systems hand out addresses from the same network.
+
+So the IPAM becomes a port of its own, next to `Driver` and `NetworkDriver`:
+
+```go
+// IPAM allocates addresses independently of any platform.
+type IPAM interface {
+	// Allocate gives owner an address in the network. Idempotent via owner.Key:
+	// a second call returns the same address.
+	Allocate(ctx context.Context, owner Owner, networkKey string) (netip.Addr, error)
+	Release(ctx context.Context, owner Owner, networkKey string) error
+}
+```
+
+An obvious adapter is [NetBox](https://netboxlabs.com/docs/netbox/): via `POST /api/ipam/prefixes/{id}/available-ips/` it hands out the next free address of a prefix, and besides addresses it also manages VRFs, route targets and L2VPNs with their VNI. The adapter makes this idempotent by first looking for an address carrying the stable key, for example in a custom field.
+
+The most important point is not only about IP addresses. **VNIs, route targets and gateway addresses come from this IPAM too** – even in the proof of concept, where Proxmox SDN still builds the network. Proxmox can be told these values: a VNet's VNI is its `tag` field, an EVPN zone's VRF VNI is its `vrf-vxlan` field. So the Proxmox adapter does not compute these values itself but fetches them from the IPAM. That costs little in the PoC and saves renumbering later.
+
+### Networks across platforms: EVPN in the fabric
+
+Anyone who wants machines from different hypervisors in the same network needs a network that belongs to no hypervisor. Every platform has its own overlay – Proxmox SDN, Neutron, NSX – and they do not reliably talk to each other. The common denominator is one level down: an **EVPN fabric in the leaf switches**. That is where VXLAN tunnels, VRFs and the anycast gateway live. The hypervisors hand their machines to the leaf via VLAN, and the leaf maps the VLAN to the VNI:
+
+- **Proxmox** with a VLAN zone instead of an EVPN zone,
+- **OpenStack** with provider networks of type VLAN,
+- **VMware** with a port group with a VLAN ID on the distributed switch.
+
+Creating a network thus splits into two parts. The fabric creates VNI, VRF and gateway; a fabric adapter does that, for example through the switches' API or an automation tool. Then every platform involved provides its VLAN; the respective network adapter does that. For the controller nothing changes: it calls `EnsureNetwork` on a `NetworkDriver`. Which one is decided – just like `MachineClass` – by a `NetworkClass` that a VPC gets when it is created.
+
+One caveat: VLAN IDs are limited to about 4,000 per leaf. With many tenants per rack you need VLANs that only apply locally at the leaf and are mapped to the global VNI there. Many fabrics support this, but not all.
+
+### From proof of concept to your own fabric
+
+This part uses Proxmox SDN with EVPN zones – exactly right for a proof of concept, because nothing but Proxmox is needed. To make the move to your own fabric easy later, six rules apply from day one:
+
+1. **The spec stays free of platform terms.** VPC and Network know CIDR, gateway and class, but no zones, VNets or port groups. Platform IDs live only in the status.
+2. **All identifiers come from the central IPAM:** IP addresses, VNIs, route targets, gateway addresses. Proxmox is given them.
+3. **The gateway is an anycast gateway with a fixed address,** for example the first address in the network. Whether it runs on the Proxmox hosts or on the leafs, the guests then cannot tell.
+4. **The guests' MTU is a platform constant.** Proxmox defaults to 1450 for EVPN zones. If the fabric later delivers 1500, every machine's MTU changes. Better: plan the underlay with jumbo frames from the start and give guests 1500 everywhere – or 1450 everywhere.
+5. **Every VPC records its `NetworkClass` in its status.** That way the controller knows which adapter is responsible, and new VPCs can already be created on the fabric while old ones still run on Proxmox SDN.
+6. **A contract test for the `NetworkDriver` port.** The same test suite runs against the fake adapter, the Proxmox SDN adapter and later the fabric adapter. Whatever passes it is interchangeable.
+
+The move itself then happens per VPC. The fabric creates the VRF and VNIs with the same values Proxmox already uses. Because Proxmox speaks EVPN via BGP with FRR, the fabric can peer with the Proxmox hosts over BGP for the duration of the move: both sides know the same VNIs and the same MAC addresses. Then the Proxmox hosts switch this network from the EVPN zone to the VLAN handoff to the leaf, and the Proxmox SDN adapter removes the old zone. The machines keep their address, MAC and gateway. Whether peering with your own fabric works like this depends on the vendor and belongs in a test before you plan it for customers.
+
+Machines are a different matter: there is no live migration between hypervisors. Moving a machine from Proxmox to VMware means converting its disks and restarting it. The network can span platforms – the machine stays on its platform until someone deliberately moves it.
+
+## Micro-segmentation with the Proxmox firewall
+
+A VPC separates tenants from each other. Within a VPC, however, every machine can initially talk to every other. For micro-segmentation, Proxmox ships a firewall at several levels: cluster, host, VM and – with SDN – VNet.
+
+- **VM level.** Rules per machine in `/etc/pve/firewall/<vmid>.fw`, for incoming and outgoing traffic. For them to apply, the network card needs `firewall=1` (which is why it is already in `net0` above) and the VM the option `enable=1` – it is off by default. With `ipfilter=1`, Proxmox drops outgoing packets whose source address does not belong to the card; the MAC filter is on by default. Against IP spoofing from inside your own machine, this is the first measure.
+- **Security groups.** Named rule sets that are included in machines via `GROUP <name>`. They live cluster-wide in `cluster.fw`, though, their names are limited to 18 characters, and creating one requires `Sys.Modify` on `/`. That is too coarse for tenant-owned groups; the controller should use only a few groups defined by the platform and write customer rules per machine.
+- **IP sets.** SDN creates them automatically, for example `vnet-all` with all CIDRs of a VNet or – with the PVE IPAM – `guest-ipam-<vmid>` with all addresses of a machine. Rules like "only the own network may reach port 5432" become short and stay current.
+- **VNet firewall.** Rules for the traffic passing through a VNet (direction `forward`), including between machines on the same host. It requires the nftables-based `proxmox-firewall`; the classic `pve-firewall` ignores VNet rules. With Proxmox VE 9.3, the nftables firewall has left technology preview, but remains opt-in.
+
+A warning from the Proxmox docs belongs here: addresses and IP sets in firewall rules do not distinguish between zones. If the subnets of two zones overlap, a rule matches the traffic of both. And with the classic `pve-firewall`, machines share connection tracking state across zones. Anyone allowing tenants overlapping address spaces needs the nftables firewall – or, as we do in the first step, assigns unique CIDRs per cell. The public API then simply rejects overlaps.
+
+More depth comes in part 4. There the question is how such rules turn into a zero trust model – with identities instead of IP addresses wherever possible.
+
+## What already exists
+
+- **[OpenStack Neutron](https://docs.openstack.org/neutron/latest/)** is the most mature model for exactly this: networks, subnets, routers, ports and security groups as an API, nowadays usually with OVN as the backend. If you run OpenStack anyway, you get all of this ready-made. As a network layer for a Proxmox estate, it is a heavy package.
+- **[Kube-OVN](https://kube-ovn.io/)** brings VPCs and subnets to Kubernetes as custom resources, based on OVN, with explicit support for KubeVirt. It is a CNCF sandbox project. The machines there run inside the cluster – it does not fit external hypervisors.
+- **CNI plugins such as Cilium or Calico** segment pods and, with KubeVirt, also VMs inside the cluster. They do not reach machines on a separate Proxmox cluster.
+- **The Terraform provider [bpg/proxmox](https://registry.terraform.io/providers/bpg/proxmox/latest)** knows SDN zones, VNets and subnets – and a separate resource just for the apply. The same problem, a different answer: there, the user has to model the dependency on the apply themselves.
+
+For an IaaS layer on top of Proxmox, the built-in SDN remains the most direct route: no additional overlay, no second control plane for the network, and admins see in the web UI what the controller has created.
+
+## Limits
+
+- **The apply is cluster-wide.** Every network change reloads the network configuration on all hosts. Normally that is non-disruptive, but it is a global operation triggered by a single customer request. Anyone creating many networks per minute has to batch changes.
+- **Foreign changes block.** If an admin prepares an SDN change and does not roll it out, the platform stands still until someone intervenes. That is intended – but it needs an alert and an operating rule: only whoever rolls out SDN changes makes them.
+- **Scaling the zones.** One EVPN zone per VPC means one VRF per VPC on every host of the zone, plus FRR configuration for each. How many zones a cluster can handle is not documented by Proxmox. You have to measure that before promising it to customers – and if necessary restrict zones to parts of the cluster with the `nodes` option.
+- **MTU.** VXLAN costs 50 bytes per packet. Proxmox sets an MTU of 1450 for EVPN zones by default; VirtIO cards inherit the bridge MTU. Many guests still assume 1500, and broken path MTU discovery shows up as a connection that hangs on large packets. Cleaner is an underlay with a larger MTU (around 9000), so that guests can stay at 1500. If the tunnels additionally run over IPsec, another 60 (IPv4) or 80 bytes (IPv6) are added.
+- **No encryption.** VXLAN does not encrypt. Within a data centre that is common; between sites you need a VPN or a WireGuard fabric underneath.
+- **Technology preview.** IPAM, DHCP and the external IPAM plugins are not yet marked stable. For production that means: test, upgrade cautiously and read the known issues in the release notes.
+
+## Compliance from the start
+
+| Measure | ISO/IEC 27001:2022, Annex A | BSI C5:2020 |
+| --- | --- | --- |
+| Own EVPN zone (VRF) per VPC, unique CIDRs per cell | 8.22 Segregation of networks | COS-06 |
+| Firewall per machine, IP and MAC filters against spoofing, VNet firewall | 8.20 Networks security | COS-01 |
+| Network token separate from the machine token, only it may apply | 8.2 Privileged access rights | IDM-06 |
+| Topology as custom resources, VNet alias pointing to the resource | 8.20 Networks security | COS-07 |
+| Roll out only your own changes (lock without `allow-pending`), dry run before the apply | 8.32 Change management | – |
+
+COS-07 requires documentation of the network topology. Here it falls out of the architecture: the custom resources *are* the topology, versioned in etcd and queryable through the API, and every VNet in Proxmox points via its alias to the resource it was created from. As in part 2: with C5:2026 the numbers change, not the measures.
+
+## What comes next
+
+Machines now live in networks, networks in VPCs, and the controller knows in which order to build up and tear down. So far the firewall separates by address – and addresses are a weak identity.
+
+- **[Part 4](/blog/building-a-cloud-on-kubernetes-zero-trust)** brings zero trust to the infrastructure: every component has its own workload identity, talks only over mTLS and only to what a policy allows – inside the cluster too, all the way to the hypervisor.
+- **[Part 5](/blog/building-a-cloud-on-kubernetes-public-api)** is about the public API: tenants, permissions, quotas and metering.
+- **[Part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations)** defines which labels and annotations exist, who may set them, and how an admin finds out with `kubectl` which tenant an object belongs to – all the way down to the VM in Proxmox.
+- **[Part 7](/blog/building-a-cloud-on-kubernetes-observability)** makes the platform observable: structured logs, controller metrics, tracing from the API request down to the Proxmox task, and alerts that target symptoms rather than causes.
+- **[Part 8](/blog/building-a-cloud-on-kubernetes-day-2-operations)** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.

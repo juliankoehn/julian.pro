@@ -1,0 +1,170 @@
+---
+/**
+ * VPC, Network und VirtualMachine auf Proxmox SDN abgebildet (Serie „Eine Cloud auf Kubernetes bauen“, Teil 3).
+ * Links die Custom Resources mit ownerReferences, rechts Zone, VNet und VM-Config in Proxmox VE.
+ * Unten der clusterweite Apply-Schritt, den der Adapter serialisiert.
+ */
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "VPC, Network und VirtualMachine auf Proxmox SDN abgebildet",
+        desc: "Links stehen die Custom Resources in Kubernetes, der Desired State: eine VPC mit ihrem Adressraum, ein Network mit Verweis auf die VPC und eigenem CIDR, eine VirtualMachine mit Verweis auf das Network. Jedes Network trägt eine ownerReference auf seine VPC, jede VirtualMachine eine auf ihr Network. Rechts steht Proxmox VE SDN, der Actual State: Der NetworkDriver bildet die VPC auf eine EVPN-Zone mit eigener VRF ab und das Network auf ein VNet mit Subnet, VNI und Anycast-Gateway. Der Maschinen-Driver hängt die Netzwerkkarte der VM per net0 mit bridge gleich VNet an. Die Zone enthält das VNet. Unten: Änderungen an Zonen und VNets werden erst durch einen clusterweiten Apply aktiv, den der Adapter unter einem globalen Lock serialisiert – Lock holen, Änderungen schreiben, PUT auf /cluster/sdn.",
+        k8s: "Kubernetes · Desired State",
+        pve: "Proxmox VE SDN · Actual State",
+        vpcSub: "Namespace des Projekts · cidrBlock",
+        netSub: "vpcRef · cidr",
+        vmSub: "networkRef",
+        zone: "EVPN-Zone",
+        zoneSub: "eigene VRF · vrf-vxlan",
+        vnet: "VNet + Subnet",
+        vnetSub: "VNI · CIDR · Anycast-Gateway",
+        vmcfg: "VM-Config",
+        owner: "ownerReference",
+        contains: "enthält",
+        attached: "hängt an",
+        apply: "Apply: clusterweit, serialisiert",
+        applySub: "POST /cluster/sdn/lock → Änderungen → PUT /cluster/sdn",
+    },
+    en: {
+        title: "VPC, Network and VirtualMachine mapped to Proxmox SDN",
+        desc: "On the left are the custom resources in Kubernetes, the desired state: a VPC with its address space, a Network that references the VPC and has its own CIDR, a VirtualMachine that references the Network. Every Network carries an ownerReference to its VPC, every VirtualMachine one to its Network. On the right is Proxmox VE SDN, the actual state: the NetworkDriver maps the VPC to an EVPN zone with its own VRF and the Network to a VNet with subnet, VNI and anycast gateway. The machine driver attaches the VM's network card via net0 with bridge set to the VNet. The zone contains the VNet. At the bottom: changes to zones and VNets only become active through a cluster-wide apply, which the adapter serializes under a global lock – acquire the lock, write the changes, PUT to /cluster/sdn.",
+        k8s: "Kubernetes · desired state",
+        pve: "Proxmox VE SDN · actual state",
+        vpcSub: "project namespace · cidrBlock",
+        netSub: "vpcRef · cidr",
+        vmSub: "networkRef",
+        zone: "EVPN zone",
+        zoneSub: "own VRF · vrf-vxlan",
+        vnet: "VNet + subnet",
+        vnetSub: "VNI · CIDR · anycast gateway",
+        vmcfg: "VM config",
+        owner: "ownerReference",
+        contains: "contains",
+        attached: "attached to",
+        apply: "Apply: cluster-wide, serialized",
+        applySub: "POST /cluster/sdn/lock → changes → PUT /cluster/sdn",
+    },
+}[lang];
+
+const id = `sdn-${lang}`;
+const arrow = (x1: number, y1: number, x2: number, y2: number, dashed = false) => ({ x1, y1, x2, y2, dashed });
+const arrows = [
+    // ownerReferences: vom Dependent zum Owner
+    arrow(210, 206, 210, 140),
+    arrow(210, 356, 210, 290),
+    // Abbildung Kubernetes → Proxmox
+    arrow(364, 96, 526, 96),
+    arrow(364, 246, 526, 246),
+    arrow(364, 396, 526, 396),
+    // Proxmox: Zone enthält VNet, NIC hängt am VNet
+    arrow(680, 136, 680, 202),
+    arrow(680, 356, 680, 290),
+];
+---
+
+<figure class="diagram" lang={lang}>
+    <div class="diagram-scroll" tabindex="0" role="region" aria-label={t.title}>
+        <svg viewBox="0 0 890 580" role="img" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+            <title id={`${id}-t`}>{t.title}</title>
+            <desc id={`${id}-d`}>{t.desc}</desc>
+            <defs>
+                <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+                </marker>
+            </defs>
+
+            <g font-family="inherit" fill="var(--ink)">
+                <!-- Spaltenköpfe -->
+                <text x="210" y="34" text-anchor="middle" font-size="16" font-weight="700" fill="var(--slate)">{t.k8s}</text>
+                <text x="680" y="34" text-anchor="middle" font-size="16" font-weight="700" fill="var(--slate)">{t.pve}</text>
+
+                <!-- Kubernetes: Custom Resources -->
+                <rect x="60" y="56" width="300" height="80" rx="6" fill="var(--signal)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="210" y="90" text-anchor="middle" font-size="22" font-weight="800">VPC</text>
+                <text x="210" y="116" text-anchor="middle" font-size="14">{t.vpcSub}</text>
+
+                <rect x="60" y="206" width="300" height="80" rx="6" fill="var(--signal)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="210" y="240" text-anchor="middle" font-size="22" font-weight="800">Network</text>
+                <text x="210" y="266" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.netSub}</text>
+
+                <rect x="60" y="356" width="300" height="80" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="210" y="390" text-anchor="middle" font-size="22" font-weight="800">VirtualMachine</text>
+                <text x="210" y="416" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.vmSub}</text>
+
+                <!-- Proxmox VE SDN -->
+                <rect x="530" y="56" width="300" height="80" rx="6" fill="var(--ink)"></rect>
+                <text x="680" y="90" text-anchor="middle" font-size="21" font-weight="800" fill="var(--paper)">{t.zone}</text>
+                <text x="680" y="116" text-anchor="middle" font-size="14" fill="var(--paper)">{t.zoneSub}</text>
+
+                <rect x="530" y="206" width="300" height="80" rx="6" fill="var(--ink)"></rect>
+                <text x="680" y="240" text-anchor="middle" font-size="21" font-weight="800" fill="var(--paper)">{t.vnet}</text>
+                <text x="680" y="266" text-anchor="middle" font-size="14" fill="var(--paper)">{t.vnetSub}</text>
+
+                <rect x="530" y="356" width="300" height="80" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="680" y="390" text-anchor="middle" font-size="21" font-weight="800">{t.vmcfg}</text>
+                <text x="680" y="416" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">net0: virtio,bridge=&lt;vnet&gt;</text>
+
+                <!-- Apply -->
+                <rect x="60" y="484" width="770" height="80" rx="6" fill="var(--wash)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="445" y="518" text-anchor="middle" font-size="19" font-weight="800">{t.apply}</text>
+                <text x="445" y="545" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.applySub}</text>
+
+                {
+                    arrows.map((a) => (
+                        <line
+                            x1={a.x1}
+                            y1={a.y1}
+                            x2={a.x2}
+                            y2={a.y2}
+                            stroke="var(--ink)"
+                            stroke-width={a.dashed ? 2 : 2.5}
+                            stroke-dasharray={a.dashed ? "6 5" : undefined}
+                            marker-end={`url(#${id}-a)`}
+                        ></line>
+                    ))
+                }
+
+                <!-- Beschriftungen -->
+                <text x="222" y="178" font-size="14" font-weight="700">{t.owner}</text>
+                <text x="222" y="328" font-size="14" font-weight="700">{t.owner}</text>
+                <text x="445" y="84" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">NetworkDriver</text>
+                <text x="445" y="234" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">NetworkDriver</text>
+                <text x="445" y="384" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Driver</text>
+                <text x="692" y="178" font-size="14" font-weight="700">{t.contains}</text>
+                <text x="692" y="328" font-size="14" font-weight="700">{t.attached}</text>
+            </g>
+        </svg>
+    </div>
+    <figcaption>{t.title}</figcaption>
+</figure>
+
+<style>
+    .diagram {
+        margin: 2.5rem 0;
+    }
+
+    .diagram-scroll {
+        overflow-x: auto;
+    }
+
+    .diagram svg {
+        display: block;
+        width: 100%;
+        min-width: 40rem;
+        height: auto;
+        max-width: 46rem;
+        margin-inline: auto;
+    }
+
+    .diagram figcaption {
+        margin-top: 0.75rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+</style>

@@ -1,0 +1,896 @@
+---
+language: en
+translationKey: cloud-on-kubernetes-7
+series:
+  id: cloud-on-kubernetes
+  part: 7
+title: "Building a cloud on Kubernetes, part 7: Observability"
+description: "Structured logs without secrets, IaaS controller metrics, one trace from the API request to the Proxmox task, audit logs with retention, and alerts on an SLO with multi-window burn rates."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+  - observability
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes logo"
+date: 2026-06-23
+updated: 2026-12-16
+---
+
+import ObservabilityPipeline from "../../components/diagrams/observability-pipeline.astro";
+
+In [part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver) we built a chain: API request → custom resource → event with UPID → task in Proxmox → VM with a reference back to the custom resource. Two things were left open. Kubernetes keeps events for only one hour by default. And while the links of the chain are connected, you only find them if you know where to look.
+
+Since then the platform has grown: networks and VPCs in [part 3](/blog/building-a-cloud-on-kubernetes-networks), workload identities and mTLS in [part 4](/blog/building-a-cloud-on-kubernetes-zero-trust), tenants and metering in the [public API](/blog/building-a-cloud-on-kubernetes-public-api). Every component adds places where something can go wrong.
+
+In this part we make the platform observable. That does not mean "turn on logs everywhere". It means: for every question asked in operations or in an audit, there is a signal that answers it – and a path from one signal to the next. At the end there is an alert that fires when customers notice something, not when a CPU somewhere gets warm.
+
+## Four signals, one pipeline
+
+Each signal answers a different question:
+
+- **Metrics** tell you *that* something is wrong. They are cheap, aggregated and the basis for alerts.
+- **Traces** tell you *where* it is stuck: in the API, in the work queue, in the Proxmox call or in the task.
+- **Logs** tell you *what* exactly happened – with error message, UPID and context.
+- **Audit logs** tell you *who* did it. They are not a debugging tool but evidence, and they are treated differently: kept longer, immutable, with restricted access.
+
+<ObservabilityPipeline lang="en" />
+
+All signals pass through a shared collector layer. It is the place where secrets are filtered out a second time, signals are enriched with cell and project, and data is buffered when a backend fails. Because every cell from part 1 has its own control plane, every cell also has its own collector instances – the backends may be central.
+
+## Structured logs
+
+### What controller-runtime brings along
+
+controller-runtime logs through [logr](https://github.com/go-logr/logr), a narrow interface. In the Kubebuilder scaffold, [zap](https://github.com/uber-go/zap) sits behind it. For every run, controller-runtime itself puts a logger into the context that already carries the most important keys: `controller`, `controllerGroup`, `controllerKind`, the object as `VirtualMachine` with name and namespace, plus `namespace`, `name` and a `reconcileID` – a UUID that identifies exactly this one run.
+
+One detail of the scaffold should be changed before the first deployment: `cmd/main.go` sets `zap.Options{Development: true}`. That means human-readable console output, debug level and stack traces from warnings onwards. For production it belongs on JSON:
+
+```bash
+# Production: JSON, info level, timestamps as RFC 3339
+manager --zap-devel=false --zap-log-level=info --zap-time-encoding=rfc3339nano
+```
+
+With `--zap-devel=false`, controller-runtime picks the JSON encoder automatically. If you prefer `log/slog` from the standard library in your own code, you do not have to swap the logger: since version 1.3, logr ships a bridge in both directions. `logr.ToSlogHandler` turns the controller logger into a `slog.Handler`, and `logr.FromContextAsSlogLogger(ctx)` returns a `*slog.Logger` with all the keys of the current run.
+
+### What belongs in every line
+
+The keys from controller-runtime are not enough. Name and namespace are not unique over time: a `vm-8c1f2d` that was deleted and recreated is a different machine. The UID is unique – the same stable key that sits in the VM name in Proxmox. Add the generation and the trace ID, which lets you jump from the log into the trace:
+
+```go
+func (r *VirtualMachineReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl.Result, retErr error) {
+	var vm computev1alpha1.VirtualMachine
+	if err := r.Get(ctx, req.NamespacedName, &vm); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	ctx, span := r.startReconcileSpan(ctx, &vm) // see the tracing section
+	defer func() {
+		if retErr != nil {
+			span.RecordError(retErr)
+			span.SetStatus(codes.Error, retErr.Error())
+		}
+		span.End()
+	}()
+
+	// controller-runtime already sets controller, namespace, name and reconcileID.
+	log := logf.FromContext(ctx).WithValues(
+		"uid", vm.UID,
+		"generation", vm.Generation,
+		"traceID", span.SpanContext().TraceID().String(),
+	)
+	ctx = logf.IntoContext(ctx, log)
+
+	// … continues as in parts 1 and 2
+}
+```
+
+Where the controller starts or finishes a task, operation and UPID are added. That makes every line understandable without context:
+
+```go
+logf.FromContext(ctx).Info("proxmox task started", "operation", op, "upid", task.ID)
+```
+
+In the log store this looks like this (shortened):
+
+```json
+{"level":"info","ts":"2026-12-16T09:14:03.512408Z","msg":"proxmox task started",
+ "controller":"virtualmachine","namespace":"p-7f3k2m","name":"vm-8c1f2d",
+ "reconcileID":"8d0c…","uid":"3f2c9a1e-…","generation":1,
+ "traceID":"4bf92f3577b34da6a3ce929d0e0e4736",
+ "operation":"clone","upid":"UPID:pve1:0004A1B2:01C3D4E5:6B22565B:qmclone:9000:iaas-controller@pve!ctrl-20261216:"}
+```
+
+The trace ID is also the **correlation ID** towards the outside. The request ID that the public API from part 5 returns on errors for support is exactly this trace ID – and it is in every response as a header, not only on errors. When a customer reports a problem, they quote this ID, and support finds the request, middlewares, reconcile runs, Proxmox calls and log lines with a single search.
+
+### What never belongs in a log
+
+Proxmox tokens, OpenBao tokens, service account tokens, `Authorization` headers, contents of KV secrets. That sounds obvious. In practice secrets still end up in logs – not on purpose, but through a `log.Info("config", "creds", creds)` while debugging, or an error that contains the full request.
+
+So we do not rely on discipline but on the type system. The secret from part 2 gets its own type that redacts itself on every output path:
+
+```go
+package proxmox
+
+// Secret is a value that must never appear in a log, an error message or a span.
+type Secret string
+
+const redacted = "[redacted]"
+
+func (Secret) String() string               { return redacted } // fmt, %v, %s
+func (Secret) GoString() string             { return redacted } // %#v
+func (Secret) MarshalJSON() ([]byte, error) { return []byte(`"` + redacted + `"`), nil }
+func (Secret) MarshalLog() any              { return redacted } // logr, including via zapr
+func (Secret) LogValue() slog.Value         { return slog.StringValue(redacted) } // log/slog
+
+type Credentials struct {
+	TokenID string
+	Secret  Secret
+}
+```
+
+The plain text exists in exactly one place, the adapter's header: `"PVEAPIToken=" + creds.TokenID + "=" + string(creds.Secret)`. The explicit conversion is visible in code review. The token ID, on the other hand, may go into the log – it is not a secret but exactly the piece of information you find again in the Proxmox task log.
+
+The second safety net is the collector. The redaction processor of the OpenTelemetry Collector masks attributes whose value matches a pattern. A pattern for UUIDs would be wrong here, by the way: the secret of a Proxmox token is a UUID – but so is the UID of every custom resource. So we mask what clearly looks like credentials:
+
+```yaml
+processors:
+  redaction:
+    allow_all_keys: true
+    blocked_values:
+      - "PVEAPIToken=\\S+"
+      - "(?i)bearer\\s+[A-Za-z0-9._~+/=-]+"
+    summary: info
+```
+
+With `summary: info`, the processor attaches to every record what it masked. If something shows up there regularly, that is a bug in the code, not a success of the filter.
+
+## Metrics
+
+### What controller-runtime already counts
+
+Without a single line of your own code, every controller based on controller-runtime v0.25 provides these metrics:
+
+| Metric | Type | What it shows |
+| --- | --- | --- |
+| `controller_runtime_reconcile_total` | counter, labels `controller`, `result` | runs by result (`success`, `error`, `requeue`, `requeue_after`) |
+| `controller_runtime_reconcile_errors_total` | counter | runs that returned an error |
+| `controller_runtime_reconcile_time_seconds` | histogram | duration of a run |
+| `controller_runtime_reconcile_panics_total` | counter | recovered panics |
+| `controller_runtime_active_workers` | gauge | busy workers, compared with `controller_runtime_max_concurrent_reconciles` |
+| `workqueue_depth` | gauge, labels `name`, `controller` | items waiting for a worker |
+| `workqueue_queue_duration_seconds` | histogram | time spent waiting in the queue |
+| `workqueue_retries_total` | counter | retries with backoff |
+
+On top of that come the Go runtime and process metrics and the metrics of the client-go client. One thing to keep in mind: a run is short. It starts a task and returns with `RequeueAfter`. So `reconcile_time_seconds` measures the controller's work, not the time until a machine is running. For that we need metrics of our own.
+
+### Custom metrics
+
+Kubebuilder registers custom collectors in the controller-runtime registry; they then appear on the same endpoint:
+
+```go
+package controller
+
+var (
+	taskDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "iaas_proxmox_task_duration_seconds",
+		Help:    "Duration of finished Proxmox tasks.",
+		Buckets: []float64{5, 10, 30, 60, 120, 300, 600, 1800},
+	}, []string{"operation", "result"}) // clone|update|stop|delete × Succeeded|Failed
+
+	driftDetected = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "iaas_drift_detected_total",
+		Help: "Deviations between spec and hypervisor.",
+	}, []string{"field", "action"}) // cores|memory|power × corrected|reported
+
+	provisioningTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "iaas_vm_provisioning_total",
+		Help: "New machines by whether they became Ready within the objective.",
+	}, []string{"result"}) // Met|Missed
+)
+
+func init() {
+	metrics.Registry.MustRegister(taskDuration, driftDetected, provisioningTotal)
+}
+```
+
+**Duration and failures of Proxmox tasks.** The start time of a task is part of the UPID itself: the fifth field is a hexadecimal Unix timestamp. So we need no additional status field and simply extend `finishTask` from part 2:
+
+```go
+func (r *VirtualMachineReconciler) finishTask(ctx context.Context, vm *computev1alpha1.VirtualMachine, taskErr error) {
+	t := vm.Status.PendingTask
+	now := time.Now()
+	t.FinishedAt = &metav1.Time{Time: now}
+	// … set the result and write the event as in part 2 …
+
+	if started, ok := upidStart(t.ID); ok {
+		taskDuration.WithLabelValues(t.Operation, t.Result).Observe(now.Sub(started).Seconds())
+		recordTaskSpan(ctx, t, started, now, taskErr) // see the tracing section
+	}
+	logf.FromContext(ctx).Info("proxmox task finished", "operation", t.Operation, "upid", t.ID, "result", t.Result)
+	vm.Status.LastTask = t
+	vm.Status.PendingTask = nil
+}
+
+// upidStart reads the start time from "UPID:<node>:<pid>:<pstart>:<starttime>:…" (hexadecimal).
+func upidStart(upid string) (time.Time, bool) {
+	parts := strings.Split(upid, ":")
+	if len(parts) < 5 || parts[0] != "UPID" {
+		return time.Time{}, false
+	}
+	sec, err := strconv.ParseInt(parts[4], 16, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(sec, 0), true
+}
+```
+
+Two limitations: because the controller polls every three seconds, the measured duration can be up to three seconds too long – that is why the buckets start at five seconds. And the start time comes from the clock of the Proxmox node, the end time from the controller's clock. Without time synchronisation on both sides the metric is wrong. We will come back to this under compliance. Failed tasks need no separate counter: `iaas_proxmox_task_duration_seconds_count{result="Failed"}` already is that counter.
+
+**Drift.** The drift check from part 1 counts every deviation, split by field and by whether the controller corrects or only reports. One trap: after cloning, every new VM carries the template's cores, and the first drift check adjusts them (part 2: "creating is just a special case of drift correction"). That is not drift. So we only count when `status.observedGeneration` equals `generation` – meaning the machine had already reached the desired state once and has deviated from it.
+
+```go
+drifted := vm.Status.ObservedGeneration == vm.Generation
+if machine.Cores != vm.Spec.Cores && drifted {
+	driftDetected.WithLabelValues("cores", "corrected").Inc()
+}
+```
+
+**Pending tasks.** A gauge that goes up in `startTask` and down in `finishTask` would be wrong after every restart. The truth lives in the status of the resources – so we count there, at scrape time, from the informer cache:
+
+```go
+// PendingTasks counts pending Proxmox tasks from the cache – not from an
+// in-memory counter that starts at zero after every restart.
+type PendingTasks struct {
+	Reader client.Reader
+}
+
+var (
+	pendingDesc = prometheus.NewDesc("iaas_pending_tasks",
+		"Proxmox tasks the controller is waiting for.", []string{"operation"}, nil)
+	oldestDesc = prometheus.NewDesc("iaas_pending_task_oldest_seconds",
+		"Age of the oldest pending Proxmox task.", nil, nil)
+)
+
+func (p PendingTasks) Describe(ch chan<- *prometheus.Desc) {
+	ch <- pendingDesc
+	ch <- oldestDesc
+}
+
+func (p PendingTasks) Collect(ch chan<- prometheus.Metric) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var vms computev1alpha1.VirtualMachineList
+	if err := p.Reader.List(ctx, &vms); err != nil {
+		return
+	}
+	counts := map[string]int{}
+	var oldest time.Duration
+	for _, vm := range vms.Items {
+		t := vm.Status.PendingTask
+		if t == nil {
+			continue
+		}
+		counts[t.Operation]++
+		if started, ok := upidStart(t.ID); ok && time.Since(started) > oldest {
+			oldest = time.Since(started)
+		}
+	}
+	for op, n := range counts {
+		ch <- prometheus.MustNewConstMetric(pendingDesc, prometheus.GaugeValue, float64(n), op)
+	}
+	ch <- prometheus.MustNewConstMetric(oldestDesc, prometheus.GaugeValue, oldest.Seconds())
+}
+```
+
+In `cmd/main.go`, `metrics.Registry.MustRegister(controller.PendingTasks{Reader: mgr.GetCache()})` is all it takes.
+
+**Credential age.** In part 2 we promised an alert when the current Proxmox token is older than seven days. The `BaoSource` already knows that age: KV v2 returns, for every version, the time at which the rotation job wrote it. Following Prometheus convention we export a timestamp, not an age – the query computes the age:
+
+```go
+var credentialCreated = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+	Name: "iaas_credential_created_timestamp_seconds",
+	Help: "Creation time of the Proxmox credentials currently in use (KV v2 version).",
+}, []string{"pve_cluster"})
+
+// in BaoSource.Get, after reading from KV v2:
+if md := secret.VersionMetadata; md != nil {
+	credentialCreated.WithLabelValues(path.Base(s.Path)).Set(float64(md.CreatedTime.Unix()))
+}
+```
+
+The label is deliberately called `pve_cluster`, not `cluster`: many Prometheus setups set `cluster` as an external label for the Kubernetes cluster, and the two would collide.
+
+### The metrics endpoint is protected
+
+Kubebuilder projects serve metrics over HTTPS on port 8443 by default: the Kustomize patch sets `--metrics-bind-address=:8443`, and `--metrics-secure` defaults to `true` in the scaffold. Since Kubebuilder 4.1, authentication and authorisation are switched on as well. So the endpoint checks every scrape: the caller's bearer token goes to the API server via TokenReview, the permission via SubjectAccessReview – a `get` on the path `/metrics`. The filter for this is `filters.WithAuthenticationAndAuthorization` from controller-runtime. Who may read metrics is governed by the `metrics-reader` role; you create the matching ClusterRoleBinding for Prometheus's service account yourself.
+
+With the Prometheus Operator you configure the scrape through a ServiceMonitor, which Kubebuilder ships under `config/prometheus/`. It contains one point you must not overlook:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: controller-manager-metrics-monitor
+  namespace: iaas-system
+spec:
+  endpoints:
+    - path: /metrics
+      port: https
+      scheme: https
+      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      tlsConfig:
+        insecureSkipVerify: true # scaffold default – replace in production
+  selector:
+    matchLabels:
+      control-plane: controller-manager
+```
+
+Without further configuration the controller generates a self-signed certificate, and Prometheus does not verify it. Prometheus's bearer token then goes to an endpoint whose identity nobody has checked. Kubebuilder prepares the way out: enable cert-manager in `config/default/kustomization.yaml`, plus the TLS patch for the ServiceMonitor. With the workload identity from part 4 this can also be solved through the existing mTLS infrastructure. The Prometheus scrape is subject to the same rules as any other call in the platform.
+
+### Measuring Proxmox itself
+
+The controller only sees Proxmox through the keyhole of its API calls. For the utilisation of nodes, storage and guests there are two routes:
+
+- **External metric server.** Proxmox VE periodically sends metrics of all nodes, guests and storages to an external server. Graphite, InfluxDB and, since Proxmox VE 9.0, OpenTelemetry are supported: the plugin pushes the metrics via OTLP/HTTP to an OpenTelemetry Collector. It is configured cluster-wide under Datacenter → Metric Server and stored in `/etc/pve/status.cfg`. For our pipeline OpenTelemetry is the obvious choice – the collector is there anyway.
+- **[prometheus-pve-exporter](https://github.com/prometheus-pve/prometheus-pve-exporter)** (currently 3.12) queries the Proxmox API and exposes the values in Prometheus format. It needs its own token. As in part 2: one token per purpose, here with the built-in role `PVEAuditor`, which can only read – and with an expiry date and rotation like the controller's.
+
+Both routes deliver capacity data, not a statement about whether customers get their machines. They belong on dashboards and in capacity planning (part 8), and only rarely in an alert.
+
+## Tracing
+
+### From the API request to the Proxmox task
+
+Part 2 promised to join the chain into a single trace. The tool for that is [OpenTelemetry](https://opentelemetry.io/), for Go currently at version 1.48. Traces, metrics and, since version 1.47, the logs API are stable there.
+
+In a synchronous world this would be easy: the trace context travels in the `traceparent` header from service to service. Our chain is not synchronous, though. Between the API and the controller there is no call, but a custom resource in etcd. Nor does the API server pass the context on: it can create spans of its own, but according to the documentation it ignores the trace context of incoming requests because it is often a public endpoint. So the context has to travel with the object.
+
+The public API instruments every request with `otelhttp`; the middlewares from part 5 – AuthN, AuthZ, quota – each create their own span below it. Customers can send their own `traceparent` headers. We do not adopt them as parent but only link them – otherwise a customer decides which trace our spans fall into and whether they are sampled:
+
+```go
+handler := otelhttp.NewHandler(mux, "public-api",
+	// External trace context is linked, not adopted.
+	otelhttp.WithPublicEndpointFn(func(*http.Request) bool { return true }),
+)
+```
+
+When creating or changing a resource, the API writes the current context into an annotation – in the same write as the spec:
+
+```go
+const traceAnnotation = "trace.example.cloud/traceparent"
+
+func injectTrace(ctx context.Context, obj metav1.Object) {
+	carrier := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(ctx, carrier)
+	if tp := carrier.Get("traceparent"); tp != "" {
+		ann := obj.GetAnnotations()
+		if ann == nil {
+			ann = map[string]string{}
+		}
+		ann[traceAnnotation] = tp
+		obj.SetAnnotations(ann)
+	}
+}
+```
+
+### Why an annotation is good enough here
+
+In part 2 we explicitly rejected annotations for the UPID. The reason was: anyone who may edit the resource may change its annotations, so they are no good as evidence. That still holds – but the trace context is not evidence. It is a **correlation hint**.
+
+If someone forges the annotation, the next reconcile run ends up in the wrong trace. That is annoying when debugging, but not a security problem. No audit relies on it, no decision of the controller depends on it. The evidence stays where it belongs: UPID in the status, events, audit logs. The other two objections do not apply here either. The API writes the annotation in the same request as the spec, so there is no extra watch event and no competing write. And because `GenerationChangedPredicate` only reacts to spec changes, a changed annotation alone does not trigger a run.
+
+The controller still treats the value as foreign input. `propagation.TraceContext` validates the format; an invalid value yields an empty context – and the run simply starts a trace of its own.
+
+### The reconcile span
+
+A controller works level-based: the same resource is touched every five minutes for the drift check, for months. If you hang every run as a child under the original API request, you get a trace that never ends. So we distinguish two cases:
+
+- **New spec.** If `status.observedGeneration` is lower than `generation`, this run continues the API request. It becomes a child of the span from the annotation.
+- **Routine.** If the spec has already been applied, a new trace starts. It gets a **span link** to the origin so you can still jump across.
+
+```go
+var tracer = otel.Tracer("example.cloud/iaas-controller")
+
+func (r *VirtualMachineReconciler) startReconcileSpan(ctx context.Context,
+	vm *computev1alpha1.VirtualMachine) (context.Context, trace.Span) {
+
+	carrier := propagation.MapCarrier{"traceparent": vm.Annotations[traceAnnotation]}
+	origin := trace.SpanContextFromContext(
+		propagation.TraceContext{}.Extract(context.Background(), carrier))
+
+	opts := []trace.SpanStartOption{
+		trace.WithAttributes(
+			attribute.String("k8s.namespace.name", vm.Namespace),
+			attribute.String("iaas.vm.name", vm.Name),
+			attribute.String("iaas.vm.uid", string(vm.UID)),
+			attribute.Int64("iaas.vm.generation", vm.Generation),
+		),
+	}
+	if origin.IsValid() {
+		if vm.Status.ObservedGeneration < vm.Generation {
+			// New spec: this run continues the API request.
+			ctx = trace.ContextWithRemoteSpanContext(ctx, origin)
+		} else {
+			// Routine run: a trace of its own, with a reference to the origin.
+			opts = append(opts, trace.WithLinks(trace.Link{SpanContext: origin}))
+		}
+	}
+	return tracer.Start(ctx, "reconcile VirtualMachine", opts...)
+}
+```
+
+The UID is a span attribute here, and that is right. High cardinality is desired in traces – you are looking for exactly that one machine. In metrics it would be fatal; more on that below.
+
+### Proxmox calls and tasks as spans
+
+Every call to the Proxmox API becomes a client span once the adapter's `http.Client` gets an instrumented transport:
+
+```go
+adapter.HTTP = &http.Client{
+	Transport: otelhttp.NewTransport(baseTransport, // baseTransport: TLS with the cluster CA from part 2
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			return "proxmox " + r.Method
+		}),
+	),
+}
+```
+
+By default `otelhttp` does not record headers, so the `Authorization` header with the token does not end up in the span. You should still pin that down in a test so that it is noticed when the library is updated.
+
+The task itself is harder. It spans several reconcile runs, and no span can stay open that long – the controller might restart in between. The solution: the span is written only when the task has finished, with start and end time set after the fact. The start time again comes from the UPID:
+
+```go
+func recordTaskSpan(ctx context.Context, t *computev1alpha1.TaskRecord,
+	started, finished time.Time, taskErr error) {
+
+	_, span := tracer.Start(ctx, "proxmox task "+t.Operation,
+		trace.WithTimestamp(started),
+		trace.WithAttributes(
+			attribute.String("proxmox.upid", t.ID),
+			attribute.String("iaas.task.operation", t.Operation),
+		),
+	)
+	if taskErr != nil {
+		span.SetStatus(codes.Error, taskErr.Error())
+	}
+	span.End(trace.WithTimestamp(finished))
+}
+```
+
+The result is a trace that begins with the customer's `POST` and runs through the reconcile runs, the Proxmox calls and the clone task up to the run that sets the machine to `Ready`. One gap remains: between the runs there is waiting time in the work queue and in `RequeueAfter`. It shows up in the trace as empty space – and that is often the most interesting information.
+
+The tracer is set up once in `cmd/main.go`:
+
+```go
+func setupTracing(ctx context.Context) (func(context.Context) error, error) {
+	// Endpoint and TLS from OTEL_EXPORTER_OTLP_ENDPOINT and friends.
+	exp, err := otlptracegrpc.New(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(exp),
+		sdktrace.WithResource(resource.NewSchemaless(
+			attribute.String("service.name", "iaas-controller"),
+		)),
+		// Follow the parent's decision; sample our own traces (drift checks) at 1 %.
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(0.01))),
+	)
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	return tp.Shutdown, nil
+}
+```
+
+### Sampling
+
+Keeping every trace is expensive. Fortunately, the distribution works in our favour: write requests – create, change, delete a machine – are rare and valuable; reads and drift checks are frequent and mostly boring. The API therefore samples with its own sampler by method: `POST`, `PUT`, `PATCH` and `DELETE` always, `GET` at a small ratio. The controller adopts that decision through `ParentBased` and samples its own routine traces at 1 %.
+
+Tail sampling in the collector would be the obvious alternative: collect all spans and decide at the end, for example "keep every trace with an error". That fits poorly here. Our traces take minutes, because a clone task takes minutes. Tail sampling, however, waits only a fixed time for further spans and needs all spans of a trace on the same collector instance. For errors there is a better route anyway: logs and events are never sampled.
+
+## Collecting logs, events and audit centrally
+
+### Kubernetes events
+
+The events from part 2 – `TaskStarted`, `TaskSucceeded`, `TaskFailed` – are the history of every machine. The API server deletes them after one hour (`--event-ttl`, default `1h`). Raising that value is no solution, because events would then fill etcd. They have to leave the cluster, and there are several ways to do that:
+
+- The **OpenTelemetry Collector** watches events with the `k8s_objects` receiver in watch mode and turns them into log records. The older, dedicated events receiver is still marked alpha, `k8s_objects` beta.
+- **Fluent Bit** has a `kubernetes_events` input, which has also used a watch since version 3.1.
+- Standalone **event exporters** exist as well, but many of them are barely maintained any more. If you already run a collector, you do not need another service.
+
+```yaml
+receivers:
+  k8s_objects:
+    objects:
+      - name: events
+        mode: watch
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+exporters:
+  otlp_http/logs:
+    endpoint: https://logs.observability.example.cloud
+    sending_queue:
+      batch: {}
+
+service:
+  pipelines:
+    logs:
+      receivers: [k8s_objects, otlp]
+      processors: [redaction]
+      exporters: [otlp_http/logs]
+```
+
+Two details about the current collector version 0.167: components have been renamed (`k8s_objects` instead of `k8sobjects`, `otlp_http` instead of `otlphttp`; the old names still work but are deprecated). And the `batch` processor is deprecated. Batching now happens in the exporter via `sending_queue.batch`. Also important: only **one** instance may run the events receiver, otherwise every event arrives several times. It therefore belongs in its own deployment with one replica, not in the DaemonSet that collects the nodes' container logs.
+
+### Kubernetes audit log
+
+The API server's audit log answers who created, changed or deleted a custom resource. It is controlled by a policy, and that policy needs care. Too little, and the question stays open. Too much, and every status update of the controller lands in the log with its full body.
+
+```yaml
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: ["RequestReceived"]
+rules:
+  # Secrets: who, when, what – never the content
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: ["secrets"]
+  # Changes to cloud resources in full, but without the status subresource
+  - level: RequestResponse
+    verbs: ["create", "update", "patch", "delete"]
+    resources:
+      - group: "compute.example.cloud"
+        resources: ["virtualmachines", "networks", "vpcs"]
+  # Reads and watches of the controllers: just noise
+  - level: None
+    verbs: ["get", "list", "watch"]
+  # Everything else: metadata
+  - level: Metadata
+```
+
+`resources: ["virtualmachines"]` does not cover the subresource `virtualmachines/status`. The controller's status updates therefore fall through to the last rule and are logged with metadata only. The policy is enabled with `--audit-policy-file`; events are written to a file with `--audit-log-path` or to a webhook with `--audit-webhook-config-file`.
+
+The audit log has one gap: as the user it sees the public API's service account, not the customer. Who did what in the tenant is known only to the API itself. So the API writes its own audit log at tenant level, with the trace ID and the UID of the resource. And it records the **audit ID** that the API server returns in every response in the `Audit-Id` header – a small `RoundTripper` in each cell's client reads it and attaches it to the current span and log line. That makes the path from the customer request to the entry in the Kubernetes audit log unambiguous.
+
+### OpenBao audit log
+
+OpenBao logs every access, with secrets only as HMAC (part 2). Since OpenBao 2.3.2, creating audit devices through the API is disabled by default (`unsafe_allow_api_audit_creation`). The reason was a vulnerability: audit devices can write to arbitrary files and sockets, and that could be used to execute code (CVE-2025-6000). Audit devices are therefore declared in the server configuration:
+
+```hcl
+audit "file" "stdout" {
+  description = "Audit log to stdout, where the log agent picks it up."
+  options {
+    file_path = "stdout"
+  }
+}
+```
+
+The entries contain the requesting service account (via the metadata of the Kubernetes auth method), the path and the time. Together with the Kubernetes audit log this proves which pod read which Proxmox token and when. A second audit device is worth having: OpenBao does not answer a request that no device can log. If the only target fails, the secret store stops.
+
+### Proxmox task log
+
+Proxmox writes a log for every task on the node where it ran, under `/var/log/pve/tasks/`. Start and end of every task are also recorded in the journal, with the UPID and the user or token that triggered it. A log agent on every node – Fluent Bit, Vector or the OpenTelemetry Collector with the journald receiver – ships the journal into the pipeline. It must not stay local: if a node is lost or reinstalled, its task logs are gone.
+
+That makes the UPID the key across three systems. The same string appears in the Kubernetes event, in the status of the resource and in the journal of the Proxmox node. And the token ID in the UPID shows which token from OpenBao was used.
+
+### Collector, storage, retention
+
+Three widely used tools handle collection and combine well: the **OpenTelemetry Collector** (currently 0.167) for OTLP, events and as a central gateway, and **Fluent Bit** (currently 5.2) and **Vector** (currently 0.64) as lightweight agents on the nodes. Which backend sits behind them is secondary. For logs, Loki, OpenSearch or ClickHouse are common; for traces, Jaeger or Tempo; for metrics, Prometheus with Thanos, Mimir or VictoriaMetrics for long-term storage. OTLP as the protocol between collector and backend keeps switching an option.
+
+More important than the product are three properties:
+
+- **Separate retention.** Debug logs need days to weeks. Audit logs, events and the Proxmox journal are evidence and need the retention period the ISMS defines – often a year or longer. They go into a separate store with its own period. For both: delete as soon as the purpose is fulfilled. Logs contain personal data such as IP addresses and user IDs.
+- **Immutable.** The audit archive lives in object storage with object lock in compliance mode (WORM). Within the retention period nobody can delete or overwrite anything there, not even a platform admin. Access to the archive is separate from platform administration – whoever operates the platform must not also manage their own traces.
+- **Authenticated transport.** Agents and collectors talk mTLS with the identities from part 4. An attacker who takes over a node should not be able to inject arbitrary log entries in the name of other components.
+
+And one inconspicuous prerequisite: **time.** All Kubernetes nodes and all Proxmox hosts synchronise their clocks via NTP (Proxmox uses chrony by default). Without a shared time, events from different systems cannot be put in order, and the task duration from the UPID is wrong.
+
+## Alerts on symptoms
+
+### An SLO for what customers notice
+
+A customer does not notice that the work queue holds 40 items. They notice that their machine is still not running after ten minutes. Alerts should therefore be based on **symptoms**, measured against a service level objective:
+
+> 99 % of all new machines are `Ready` within five minutes, measured over 30 days.
+
+This yields an error budget of 1 %. The controller does the measuring, because only it knows when a machine becomes `Ready`. Every machine is counted exactly once, as `Met` or `Missed`, and the result is stored in the status. Without that entry, every controller restart would count again:
+
+```go
+// Objective: a new machine is Ready within five minutes.
+const provisioningObjective = 5 * time.Minute
+
+// observeProvisioning counts every machine exactly once. It returns when the next run is
+// needed at the latest, so that a "Missed" is noticed even without any other trigger.
+func (r *VirtualMachineReconciler) observeProvisioning(vm *computev1alpha1.VirtualMachine) time.Duration {
+	if vm.Status.ProvisioningResult != "" {
+		return 0
+	}
+	age := time.Since(vm.CreationTimestamp.Time)
+	switch {
+	case meta.IsStatusConditionTrue(vm.Status.Conditions, "Ready") && age <= provisioningObjective:
+		vm.Status.ProvisioningResult = "Met"
+	case age > provisioningObjective:
+		vm.Status.ProvisioningResult = "Missed"
+	default:
+		return provisioningObjective - age
+	}
+	provisioningTotal.WithLabelValues(vm.Status.ProvisioningResult).Inc()
+	return 0
+}
+```
+
+The field `provisioningResult` goes into the status with the marker `+kubebuilder:validation:Enum=Met;Missed`. The controller folds the return value into its `RequeueAfter`. That way a machine that is stuck is counted even if nothing else happens.
+
+### Multi-window, multi-burn-rate
+
+An alert "error ratio above 1 %" would be too noisy and too slow at the same time. Too noisy, because two slow machines in a quiet hour already break 1 %. Too slow, because a total outage takes a while to show up over 30 days. Instead, [Google's SRE Workbook](https://sre.google/workbook/alerting-on-slos/) recommends measuring the **burn rate**: how fast the error budget is being consumed. A burn rate of 1 consumes exactly the budget in 30 days; a burn rate of 14.4 consumes 2 % of the budget in one hour.
+
+| Severity | Long window | Short window | Burn rate | Budget consumed |
+| --- | --- | --- | --- | --- |
+| Page | 1 hour | 5 minutes | 14.4 | 2 % |
+| Page | 6 hours | 30 minutes | 6 | 5 % |
+| Ticket | 3 days | 6 hours | 1 | 10 % |
+
+The long window ensures that enough budget has been consumed to wake someone up. The short window (one twelfth of the long one) ensures that the alert stops as soon as the problem is fixed. As a `PrometheusRule` for the Prometheus Operator:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: iaas-provisioning-slo
+  namespace: iaas-system
+spec:
+  groups:
+    - name: iaas-provisioning-sli
+      rules:
+        - record: iaas:vm_provisioning_missed:ratio_rate5m
+          expr: |
+            sum(rate(iaas_vm_provisioning_total{result="Missed"}[5m]))
+            / sum(rate(iaas_vm_provisioning_total[5m]))
+        - record: iaas:vm_provisioning_missed:ratio_rate30m
+          expr: |
+            sum(rate(iaas_vm_provisioning_total{result="Missed"}[30m]))
+            / sum(rate(iaas_vm_provisioning_total[30m]))
+        - record: iaas:vm_provisioning_missed:ratio_rate1h
+          expr: |
+            sum(rate(iaas_vm_provisioning_total{result="Missed"}[1h]))
+            / sum(rate(iaas_vm_provisioning_total[1h]))
+        - record: iaas:vm_provisioning_missed:ratio_rate6h
+          expr: |
+            sum(rate(iaas_vm_provisioning_total{result="Missed"}[6h]))
+            / sum(rate(iaas_vm_provisioning_total[6h]))
+        - record: iaas:vm_provisioning_missed:ratio_rate3d
+          expr: |
+            sum(rate(iaas_vm_provisioning_total{result="Missed"}[3d]))
+            / sum(rate(iaas_vm_provisioning_total[3d]))
+    - name: iaas-provisioning-alerts
+      rules:
+        - alert: VMProvisioningErrorBudgetBurn
+          expr: |
+            (
+              iaas:vm_provisioning_missed:ratio_rate1h > (14.4 * 0.01)
+              and iaas:vm_provisioning_missed:ratio_rate5m > (14.4 * 0.01)
+            )
+            or
+            (
+              iaas:vm_provisioning_missed:ratio_rate6h > (6 * 0.01)
+              and iaas:vm_provisioning_missed:ratio_rate30m > (6 * 0.01)
+            )
+          labels:
+            severity: page
+          annotations:
+            summary: "Too many new machines do not become Ready within 5 minutes"
+            runbook_url: "https://runbooks.example.cloud/iaas/vm-provisioning"
+        - alert: VMProvisioningErrorBudgetBurnSlow
+          expr: |
+            iaas:vm_provisioning_missed:ratio_rate3d > 0.01
+            and iaas:vm_provisioning_missed:ratio_rate6h > 0.01
+          labels:
+            severity: ticket
+```
+
+Every cell has its own Prometheus and therefore its own SLO. That fits the cell architecture: a problem in one cell should not disappear in the average of all cells.
+
+### A few cause alerts that are worth it
+
+Symptom alerts say *that* customers are affected. A few causes are still worth alerting on directly – namely those where the symptom only appears when it is too late:
+
+```yaml
+    - name: iaas-causes
+      rules:
+        # From part 2: the token expires after 14 days. After 7 days without rotation, something is off.
+        - alert: ProxmoxCredentialNotRotated
+          expr: time() - max by (pve_cluster) (iaas_credential_created_timestamp_seconds) > 7 * 86400
+          for: 30m
+          labels:
+            severity: ticket
+        # The queue has not drained for 15 minutes: the controller cannot keep up.
+        - alert: IaaSWorkQueueBacklog
+          expr: sum by (controller) (workqueue_depth{controller="virtualmachine"}) > 100
+          for: 15m
+          labels:
+            severity: ticket
+        # A Proxmox task has been running for 30 minutes. No clone takes that long.
+        - alert: ProxmoxTaskStuck
+          expr: max(iaas_pending_task_oldest_seconds) > 1800
+          for: 5m
+          labels:
+            severity: ticket
+```
+
+The expired token is the textbook case: until it expires, no customer notices anything; afterwards nothing works at all. A ticket after seven days leaves a week. The other two are early indicators. They wake nobody up but create a ticket.
+
+And one alert always belongs in the set: one that **fires all the time**. A so-called watchdog goes continuously to an external system that raises the alarm when it stops arriving. If Prometheus or Alertmanager fails, there are otherwise no alerts – and nobody notices.
+
+## A shared package against drift
+
+By now several services write logs, traces and errors: the public API, the IaaS controller, the meter from part 5 and the rotation job from part 2. Each of them is correct on its own. Together they only work as long as all follow the same conventions. The chain from this part shows how fragile that is: the API writes the trace context into an annotation, the controller reads it there. If one team changes the key or the format, nothing breaks with an error message. The trace simply ends at the point where you would need it most.
+
+The same goes for field names in logs (`uid` or `vmUID`?), for the error format from part 5 and for the tenant labels from part 6. This kind of drift does not come from mistakes but from copying. The answer is a shared package – with the `meta` package from [part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations), its beginnings already exist.
+
+### What goes in
+
+A Go module of its own, for example `example.cloud/platform-kit`, with a few clearly scoped packages:
+
+- **`meta`**: labels, annotations, finalizers (part 6) – used by all services.
+- **`telemetry`**: setup of tracer, logger and metrics; propagation via HTTP, Kubernetes objects and events – used by all services.
+- **`logfields`**: fixed field names (`uid`, `upid`, `operation`, `organization`, `project`, `traceID`) and the `Secret` type from above – used by all services.
+- **`httpmw`**: request ID, AuthN, the client to the policy service for AuthZ, rate limit, idempotency key (part 5) – used by the public API and internal HTTP services.
+- **`problem`**: errors as problem details per RFC 9457 (part 5) – used by all services with an HTTP interface.
+- **`kittest`**: conformance tests, see below – run in every service's CI.
+
+Just as important is what does **not** go in: domain logic. Quota rules, reconcile logic, adapters and the authorization decisions themselves stay in their services – the policy service decides, `httpmw` only asks. The rule of thumb: if a change to the package forces all services to release at the same time, something is in the wrong place. The shared package has then become a distributed monolith.
+
+### Propagation in exactly one place
+
+The code from the tracing section moves into the package. Instead of `injectTrace` and a separate extract in the controller, there is a carrier that treats a Kubernetes object like an HTTP header:
+
+```go
+package telemetry
+
+// ObjectCarrier turns a Kubernetes object into a carrier for the trace context.
+// Only traceparent is carried, in the annotation from part 6.
+type ObjectCarrier struct{ Obj metav1.Object }
+
+func (c ObjectCarrier) Get(key string) string {
+	if key != "traceparent" {
+		return ""
+	}
+	return c.Obj.GetAnnotations()[meta.AnnotationTraceparent]
+}
+
+func (c ObjectCarrier) Set(key, value string) {
+	if key != "traceparent" {
+		return
+	}
+	ann := c.Obj.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	ann[meta.AnnotationTraceparent] = value
+	c.Obj.SetAnnotations(ann)
+}
+
+func (c ObjectCarrier) Keys() []string { return []string{"traceparent"} }
+
+// InjectObject writes the current context into obj – in the same write as the spec.
+func InjectObject(ctx context.Context, obj metav1.Object) {
+	otel.GetTextMapPropagator().Inject(ctx, ObjectCarrier{obj})
+}
+
+// OriginOf reads the origin. An invalid value yields an empty SpanContext.
+func OriginOf(obj metav1.Object) trace.SpanContext {
+	return trace.SpanContextFromContext(
+		otel.GetTextMapPropagator().Extract(context.Background(), ObjectCarrier{obj}))
+}
+```
+
+The API calls `telemetry.InjectObject(ctx, vm)`, the controller calls `telemetry.OriginOf(vm)` in `startReconcileSpan`. Neither service knows the annotation name itself any more.
+
+The third asynchronous hop is the one from the meter to the billing service. There is a standard for that too: the CloudEvents specification defines an extension for distributed tracing with the attribute `traceparent`. `telemetry.InjectEvent` sets it, and the billing service reads it with `telemetry.OriginOf` for events. A trace thus reaches from the API request to the invoice line – across three boundaries where no HTTP header travels along.
+
+On top of that comes a `telemetry.Setup(ctx, "iaas-controller")` that replaces `setupTracing` from above: exporter, resource attributes, sampler, propagator and logger come from the same function everywhere. The service name is the only parameter each service really chooses for itself.
+
+### Conformance tests: making drift visible
+
+A shared package only prevents drift for those who use it – and only in the version they currently pin. Drift really becomes visible through tests that check behaviour, not code. So the package ships them:
+
+```go
+package kittest
+
+// HTTP checks a handler against the platform conventions.
+func HTTP(t *testing.T, h http.Handler) {
+	t.Helper()
+	rec := tracetest.NewSpanRecorder()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+
+	const parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	req := httptest.NewRequest(http.MethodGet, "/does-not-exist", nil)
+	req.Header.Set("traceparent", parent)
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, req)
+
+	// 1. The incoming trace is continued, not restarted.
+	spans := rec.Ended()
+	if len(spans) == 0 || spans[0].SpanContext().TraceID().String() != "4bf92f3577b34da6a3ce929d0e0e4736" {
+		t.Errorf("incoming traceparent was not continued")
+	}
+	// 2. Every response carries the trace ID as request ID.
+	if got := res.Header().Get("X-Request-Id"); got != "4bf92f3577b34da6a3ce929d0e0e4736" {
+		t.Errorf("X-Request-Id = %q, want the trace ID", got)
+	}
+	// 3. Errors come as problem details.
+	if res.Code >= 400 && res.Header().Get("Content-Type") != "application/problem+json" {
+		t.Errorf("error response is not application/problem+json")
+	}
+}
+```
+
+Alongside it, `kittest.Object` checks a Kubernetes object for tenant labels and `managed-by`, and `kittest.LogLine` checks a log line for the mandatory fields from `logfields`. Every service runs these tests in its own CI. A team that renames a header or forgets a field notices it in the pull request – not support, when a trace is missing.
+
+The tests deliberately check from the outside: request in, check response and spans. That way they also apply to a service that does not use the package – one written in another language, for example. For such a service the same checks exist as a small command-line tool run against a live endpoint.
+
+### Versioning and distribution
+
+- **A module of its own with semantic versioning.** Every service pins a version. Renovate or Dependabot opens a pull request for each new version, and the conformance tests run in it.
+- **Deprecate first, remove later.** A function stays marked as deprecated for at least one minor version before it disappears. In Go, incompatible changes mean a new major version with `/v2` in the import path anyway – the two versions can then run side by side for a while.
+- **One team owns it, everyone reviews.** The platform team owns the module; changes need a review from at least one consuming team, for example via `CODEOWNERS`.
+
+One caveat belongs here: a bug in the package sits in every service. That is the price – and also the advantage, because it is fixed in one place too.
+
+### What the platform does instead of the package
+
+Not everything that should be uniform belongs in a library. A library only works if every service uses it correctly. Whatever the platform can enforce itself, it should enforce:
+
+- **mTLS** is handled by the mesh or gateway from [part 4](/blog/building-a-cloud-on-kubernetes-zero-trust), not by each service.
+- **Enrichment and redaction** happen in the collector, as a second net behind the `Secret` type.
+- **Tenant labels** are enforced by the admission policy from part 6, whichever client writes.
+
+The division of labour fits in one sentence: **the library makes the right thing easy, the infrastructure enforces it, the tests make deviations visible.**
+
+## Limits
+
+**Cardinality.** Every combination of label values is a time series of its own. A machine's UID as a label would mean one time series per machine and metric, forever, and even after deletion until the end of retention. That gets Prometheus into trouble at a few tens of thousands of machines. The rule is simple: metric labels only take values from a small, fixed set – operation, result, field. UID, name, UPID and trace ID belong in logs and traces. Project or tenant do not belong in the controller's labels either; usage per tenant is the job of the metering from part 5, with its own store.
+
+**Multiple replicas.** The controller runs with leader election. All replicas have a cache and therefore report the same `iaas_pending_tasks` – hence the `max()` in the queries. Counters such as `iaas_vm_provisioning_total`, on the other hand, are only incremented by the active leader. On a leader change a new time series starts; `rate()` and `sum()` handle that.
+
+**Low traffic.** An SLO on "new machines" may see three events per hour at night in a small cell. A single missed machine is then an error ratio of 33 %, and the short window fires. For small cells, a minimum volume in the rule helps (`and sum(rate(iaas_vm_provisioning_total[1h])) * 3600 > 10`), or an SLO that spans several cells.
+
+**Counted twice.** `observeProvisioning` increments the counter before the status is saved. If saving fails, the next run counts the same machine again. That is rare and shifts the SLO minimally. Exact counting would need a second write, which is not worth it.
+
+**Cost.** Observability can easily cost as much as the platform it observes. The big items are debug-level logs, unsampled traces and high cardinality. Retention per data type, sampling by value and a budget for the number of time series per component are not an optimisation for later.
+
+**What the metrics do not see.** Everything here measures the control plane. Whether the customer's VM works inside, whether its network drops packets, whether its disk is slow – the controller does not see that. That needs measurements from the customer's point of view, for example synthetic checks that regularly create a test VM, ping it and delete it again. These checks test the public API along the way, and their result is the SLO closest to what customers actually experience.
+
+## Compliance
+
+As in part 2, the measures map to common controls:
+
+| Measure | ISO/IEC 27001:2022, Annex A | BSI C5:2020 |
+| --- | --- | --- |
+| Logging concept: which signals, which purpose, which retention, who is responsible | 8.15 Logging | OPS-10 |
+| No secrets in logs: dedicated type, redaction in the collector | 8.11 Data masking, 8.15 | OPS-11 |
+| Access to logs for authorised people only, deletion after the retention period | 8.15 | OPS-12 |
+| Audit logs central, immutable (WORM), transport over mTLS | 8.15 | OPS-14 |
+| Correlation via trace ID, UID, UPID and audit ID; the API's own tenant-level audit log | 8.15 | OPS-15 |
+| Alerts on SLOs and selected causes, automatic notification of on-call | 8.16 Monitoring activities | OPS-13 |
+| Metrics endpoint with authN/authZ, pipeline configuration via GitOps | 8.16 | OPS-16 |
+| Watchdog alert: failure of monitoring is reported | 8.16 | OPS-17 |
+| NTP on all Kubernetes nodes and Proxmox hosts | 8.17 Clock synchronization | OPS-10 |
+
+In OPS-14, C5:2020 explicitly requires log data to be kept "in an appropriate, unchangeable and aggregated form", and authentication between logging servers and the logged assets. In OPS-10, time synchronisation is one of the mandatory contents of the concept. The successor C5:2026 reorganises the criteria; the measures stay the same.
+
+## What comes next
+
+The platform is now observable: every machine has a trace from the request to the task, every access leaves a mark in the audit log, and an alert fires when customers wait too long. What is missing is operations over time.
+
+- **Part 8** goes into operations (day 2): upgrades of controller, Kubernetes and Proxmox without downtime, planned restarts, sharding and capacity planning – and what happens when a hypervisor fails. The signals from this part are the foundation: without an SLO you cannot tell whether an upgrade hurt customers.

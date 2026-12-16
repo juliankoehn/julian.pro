@@ -61,12 +61,19 @@ export const series: Series[] = [
             {
                 part: 6,
                 title: {
+                    de: "Labels, Annotations und Ownership: Wem gehört was?",
+                    en: "Labels, annotations and ownership: who owns what?",
+                },
+            },
+            {
+                part: 7,
+                title: {
                     de: "Observability: Logging, Metriken, Tracing und Alerts",
                     en: "Observability: logging, metrics, tracing and alerts",
                 },
             },
             {
-                part: 7,
+                part: 8,
                 title: {
                     de: "Day 2 Operations: Upgrades, Scaling und Ausfälle",
                     en: "Day 2 operations: upgrades, scaling and failures",

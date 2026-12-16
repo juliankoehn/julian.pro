@@ -1,0 +1,603 @@
+---
+language: en
+translationKey: cloud-on-kubernetes-6
+series:
+  id: cloud-on-kubernetes
+  part: 6
+title: "Building a cloud on Kubernetes, part 6: Labels, annotations and ownership"
+description: "A binding order for metadata: tenant labels on the namespace and on every custom resource, an admission policy that makes them immutable, a key registry in Go and kubectl recipes that let admins map any object to its tenant – down to the VM in Proxmox."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+  - security
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes logo"
+date: 2026-05-12
+updated: 2026-12-16
+---
+
+import MetadataFlow from "../../components/diagrams/metadata-flow.astro";
+
+In [part 5](/blog/building-a-cloud-on-kubernetes-public-api) the platform got a front door: organisations, projects, one namespace per project, quotas and a meter that turns status transitions into usage events. With that, objects in every cell carry information about who they belong to for the first time.
+
+Customers never see this. For operations it is the most important question of all: a Proxmox host reports a VM at 100 % CPU, a network hangs in `Terminating`, an audit asks for all resources of a particular customer. In each of these cases a Kubernetes admin must be able to say within a minute which organisation and which project an object belongs to – and, the other way round, which objects belong to an organisation.
+
+This part establishes a binding order for that: which labels and annotations exist, who may set them, how Kubernetes enforces this and how the information reaches the description of a VM in Proxmox. At the end there are `kubectl` recipes an admin can use to answer these questions.
+
+## Who owns what?
+
+The question has two levels that are easy to confuse:
+
+- **Which object belongs to which object?** The `ownerReferences` from [part 3](/blog/building-a-cloud-on-kubernetes-networks) answer that: a machine belongs to its network, a network to its VPC. They drive garbage collection and only apply within a namespace.
+- **Which customer owns an object?** Tenant labels answer that. They drive nothing in the cluster but everything in operations: selection, billing, log enrichment, inventory.
+
+This part is about the second level. And here the series has not been tidy so far. In the first version of part 5, the public API used keys such as `cloud.example/organization`, `cloud.example/project` and `cloud.example/display-name`. All other parts use the form `<component>.example.cloud/…`: the finalizer `compute.example.cloud/cleanup` from [part 1](/blog/kubernetes-controller-golang), `compute.example.cloud/network-cleanup` from part 3, `metering.example.cloud/flush` and `api.example.cloud/request-fingerprint` from part 5, `trace.example.cloud/traceparent` from part 7, `compute.example.cloud/cluster` and `compute.example.cloud/restart-policy` from part 8, plus the SPIFFE IDs under `cell-a.example.cloud` and the registry `registry.example.cloud` from part 4.
+
+Two spellings for the same platform are not a cosmetic issue. An admission policy that protects reserved prefixes, a `grep` across all manifests, a selector in the collector – all of these fail as soon as there are two conventions. This part settles the question. Part 5 has been updated accordingly.
+
+## The rules
+
+### Labels, annotations, spec, status
+
+Kubernetes offers four places for information on an object. For each of them, exactly one rule applies here:
+
+| Place | What for | Who writes | Example |
+| --- | --- | --- | --- |
+| Labels | Identity and selection | Public API, once | Organisation, project, Proxmox cluster |
+| Annotations | Data for tools | Public API, conversion webhook | Display name, fingerprint, trace context |
+| Spec | What the customer wants | Public API | Cores, memory, image, network |
+| Status | What the controller observed | IaaS controller | UPID, conditions, usage segments |
+
+Labels are small, few and immutable once set. Kubernetes indexes them for selectors – in `kubectl -l`, in controller-runtime's caches, in the `namespaceSelector` of admission policies. Annotations cannot be selected on and may be larger; they carry data that a tool reads but nobody searches for. Status is the evidence, as argued in [part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver): only whoever observed writes it.
+
+The syntax adds hard limits. A label key consists of an optional prefix (a DNS subdomain, at most 253 characters) and a name (at most 63 characters). A label value has at most 63 characters, only letters, digits, `-`, `_` and `.`, and starts and ends with an alphanumeric character. The prefixes `kubernetes.io/` and `k8s.io/` are reserved for Kubernetes itself.
+
+This leads to a decision that part 5 already made: **label values are internal IDs, never names.** "Müller Logistik GmbH" does not fit into a label value, and it should not go there either. Customer names are personal or at least confidential data. Labels end up in logs, metrics, backups, tickets and screenshots. An ID like `q4x9ta` reveals nothing there; only the API's project registry knows the mapping to a name, with its own access control.
+
+### One domain, one subdomain per component
+
+All of the platform's keys live under one reserved domain family: `*.example.cloud`. The subdomain names the component that owns the key:
+
+- `tenant.example.cloud` – tenancy: organisation and project.
+- `api.example.cloud` – the public API.
+- `compute.example.cloud` – the IaaS controller and its resources.
+- `metering.example.cloud` – the meter.
+- `trace.example.cloud` – trace context for part 7.
+
+This has three benefits. First, every key shows who maintains it, and therefore whom to ask when it is wrong. Second, the whole family can be reserved with a single rule: no customer and no third-party tool sets keys under `*.example.cloud`. Third, the form follows the convention Kubernetes uses itself (`node.kubernetes.io/…`, `pod-security.kubernetes.io/…`) – admins recognise the pattern.
+
+Tenancy has its own subdomain rather than `api.example.cloud`, even though the API sets the labels. The reason: organisation and project are not an implementation detail of the API. The controller, the meter, the collector and admins read them. If the API is split into two services one day, the key stays.
+
+### The registry
+
+That gives the complete list. It is exhaustive: whatever is not listed here, the platform does not set.
+
+| Key | Kind | Set by | On | Purpose |
+| --- | --- | --- | --- | --- |
+| `tenant.example.cloud/organization` | Label | Public API | Namespace, VPC, Network, VirtualMachine | Organisation ID |
+| `tenant.example.cloud/project` | Label | Public API | Namespace, VPC, Network, VirtualMachine | Project ID |
+| `compute.example.cloud/cluster` | Label | Public API (placement) | VirtualMachine | Proxmox cluster, sharding (part 8) |
+| `app.kubernetes.io/managed-by` | Label | Public API | all objects it creates | `iaas-api` |
+| `app.kubernetes.io/part-of` | Label | Public API | all objects it creates | `example-cloud` |
+| `api.example.cloud/display-name` | Annotation | Public API | VPC, Network, VirtualMachine | Customer's display name |
+| `api.example.cloud/request-fingerprint` | Annotation | Public API | VirtualMachine | Idempotency (part 5) |
+| `trace.example.cloud/traceparent` | Annotation | Public API | VPC, Network, VirtualMachine | Correlation hint (part 7) |
+| `compute.example.cloud/restart-policy` | Annotation | Conversion webhook | VirtualMachine, only in `v1alpha1` | Round trip of `restartPolicy` (part 8) |
+| `compute.example.cloud/cleanup` | Finalizer | IaaS controller | VirtualMachine | Teardown in Proxmox (part 1) |
+| `compute.example.cloud/network-cleanup` | Finalizer | IaaS controller | Network | Teardown of the VNet (part 3) |
+| `metering.example.cloud/flush` | Finalizer | Meter | VirtualMachine | Last usage events (part 5) |
+
+Two rows need an explanation. `app.kubernetes.io/managed-by` and `app.kubernetes.io/part-of` are among Kubernetes' recommended labels. They state which tool manages an object and which larger application it belongs to. For tenant objects that is the public API; the platform's own deployments carry them anyway, like the `app.kubernetes.io/name` from part 4.
+
+And `compute.example.cloud/restart-policy` is not an annotation anyone sets. In part 8, `v1beta1` gets the field `spec.restartPolicy`, which `v1alpha1` does not know. When an old client reads the object as `v1alpha1`, the conversion webhook puts the value into this annotation so it is not lost when the client writes back, and removes it again when converting to `v1beta1`. It never appears in the storage version. It is the interim form from the `v1alpha1` era and disappears with that version.
+
+## Tenant labels: on the namespace and on every resource
+
+Part 5 decided that the API attaches organisation and project as labels to the namespace **and** to every custom resource. That looks redundant – a namespace belongs to exactly one project, so everything could be derived from the namespace. But the two places answer different questions.
+
+**The label on the namespace** serves everything that works with namespaces:
+
+- `namespaceSelector` in admission policy bindings and other policies, for example a rule that should only apply in tenant namespaces (`tenant.example.cloud/project` exists).
+- Mapping signals that only know a namespace. Kubernetes events carry the affected object with namespace, name and UID, but not its labels. Audit events likewise. The collector from part 7 therefore looks up the tenant via the namespace.
+
+A network policy with a `namespaceSelector`, on the other hand, does not help here: no pods run in tenant namespaces. They only contain custom resources; the machines run in Proxmox.
+
+**The label on the resource** serves everything that works across namespaces:
+
+- `kubectl get vm -A -l tenant.example.cloud/organization=q4x9ta` – a label selector on a list filters by the labels of the objects, not by those of their namespace. An organisation has many projects and therefore many namespaces.
+- The meter from part 5 reads organisation and project straight from the object it is processing, without an extra lookup.
+- An object leaves its namespace context more often than one might think: as YAML in a ticket, in a Velero backup, as a body in the audit log at level `RequestResponse`, as a log record from the `k8s_objects` receiver. Its labels travel with it there; the namespace alone says nothing without a lookup.
+
+Velero is a good argument for labels. After a restore, every custom resource has a new UID (part 8), but labels are preserved. The tenant mapping therefore survives exactly the case in which the stable key from part 2 breaks.
+
+The price of the redundancy is that namespace and resource could contradict each other. The admission policy in the next section prevents that.
+
+## Labels you can trust
+
+In part 2 we rejected annotations as evidence: anyone allowed to edit a resource may also change its annotations. Technically the same holds for labels. RBAC knows no fields – whoever has `update` or `patch` on a `VirtualMachine` can set, change or delete any label. A tenant label that anyone can change is worthless for the question "who owns this?". A wrong organisation on an object means: a wrong invoice, the wrong customer in an incident, wrong data in a subject access request.
+
+The difference is not between label and annotation but whether a rule protects the value. Tenant labels get a ValidatingAdmissionPolicy, following the same pattern as in [part 4](/blog/building-a-cloud-on-kubernetes-zero-trust). It establishes three things:
+
+1. **Who.** Only the public API's service account, `system:serviceaccount:iaas-api:public-api`, sets tenant labels and the placement label.
+2. **When.** Once. After a value is set, nobody changes it, not even the API.
+3. **How.** Custom resources need organisation and project on creation, and these must match the labels of their namespace.
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tenant-labels
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["namespaces"]
+      - apiGroups: ["compute.example.cloud"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["vpcs", "networks", "virtualmachines"]
+  matchConditions:
+    # Namespaces only if they are tenant namespaces or are about to be marked as such.
+    - name: tenant-scope
+      expression: >-
+        request.resource.group == 'compute.example.cloud' ||
+        object.metadata.name.startsWith('p-') ||
+        object.?metadata.labels['tenant.example.cloud/project'].hasValue()
+  variables:
+    - name: isPublicAPI
+      expression: "request.userInfo.username == 'system:serviceaccount:iaas-api:public-api'"
+    - name: labels
+      expression: >-
+        [object.?metadata.labels['tenant.example.cloud/organization'].orValue(''),
+         object.?metadata.labels['tenant.example.cloud/project'].orValue(''),
+         object.?metadata.labels['compute.example.cloud/cluster'].orValue('')]
+    - name: oldLabels
+      expression: >-
+        request.operation == 'CREATE' ? ['', '', ''] :
+        [oldObject.?metadata.labels['tenant.example.cloud/organization'].orValue(''),
+         oldObject.?metadata.labels['tenant.example.cloud/project'].orValue(''),
+         oldObject.?metadata.labels['compute.example.cloud/cluster'].orValue('')]
+  validations:
+    - expression: "variables.isPublicAPI || variables.labels == variables.oldLabels"
+      messageExpression: "'tenant labels are set by the public API only, not by ' + request.userInfo.username"
+    - expression: "[0, 1, 2].all(i, variables.oldLabels[i] == '' || variables.labels[i] == variables.oldLabels[i])"
+      message: "tenant and placement labels are immutable"
+    - expression: >-
+        request.resource.group != 'compute.example.cloud' || request.operation != 'CREATE' ||
+        (variables.labels[0] != '' && variables.labels[1] != '')
+      message: "custom resources need organization and project labels"
+    - expression: >-
+        request.resource.group != 'compute.example.cloud' ||
+        (variables.labels[0] == namespaceObject.?metadata.labels['tenant.example.cloud/organization'].orValue('') &&
+         variables.labels[1] == namespaceObject.?metadata.labels['tenant.example.cloud/project'].orValue(''))
+      message: "tenant labels must match the namespace"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tenant-labels
+spec:
+  policyName: tenant-labels
+  validationActions: [Deny, Audit]
+```
+
+A few details that hold the policy together:
+
+- **`oldObject`** is null on `CREATE`. That is why the expression for `oldLabels` handles this case up front with empty values instead of accessing `oldObject`.
+- **Optional fields.** `object.?metadata.labels['…'].orValue('')` is safe even when an object has no labels at all. The Kubernetes documentation recommends this optional syntax for access across several levels.
+- **`matchConditions`** limit the policy to what it concerns. System namespaces such as `kube-system` drop out, as long as nobody tries to give them a tenant label. If a condition evaluates to `false`, the policy is skipped; on an error, `failurePolicy` decides.
+- **`messageExpression`** names in the rejection who tried. If the expression itself fails, the API server uses the static `message`.
+- **Subresources** are not affected. The rule names `virtualmachines`, not `virtualmachines/status`. The controller writes its status unhindered, and the `finalize` subresource through which Kubernetes tears down namespaces stays free.
+
+As a side effect, the policy closes a gap from part 4. The rule `vm-spec-from-public-api` there lets the controller update as long as the spec stays the same – it needs that for finalizers and `ownerReferences`. That would have allowed it to change labels too. Not any more: it may still maintain finalizers and `ownerReferences`, but not tenant labels.
+
+And admins? Even `cluster-admin` can no longer change a tenant label. That is intentional. Whoever must do it anyway, for example after a bug in the API, deletes the binding, corrects the label and recreates the binding. All three steps are in the audit log, and `Audit` in the `validationActions` additionally records every rejected change.
+
+That makes the difference from part 2 clear. Annotations such as the trace context remain freely changeable because nothing depends on them. Tenant labels are admission-protected: exactly one writer, exactly once, consistent with the namespace. Only that makes them a reliable statement about ownership. Evidence of what happened in the hypervisor still belongs in the status – written by whoever observed, not by whoever ordered.
+
+### Reserved prefixes in the public API
+
+The admission policy is the second line of defence. The first is the API itself. The public schema from part 5 knows no Kubernetes labels; the translation in `toCR` only writes keys from the registry. If the API later offers customers their own labels, for example for filtering in the portal, they go into the API's database, not into `metadata.labels`. Nobody in the cells selects by customer keys, and customer data does not belong in the cluster's metadata.
+
+The API still rejects keys under `*.example.cloud`, `kubernetes.io` and `k8s.io`, with `422` and a problem type as in part 5. Dropping them silently would be more convenient, but surprising: a customer who sets `tenant.example.cloud/project` should learn that this does not work. And no customer key that looks like one of the platform's should ever appear in exports, invoices or Terraform states.
+
+## The registry as code
+
+A table in a wiki goes stale. The keys therefore belong in a small Go package that the API, the controller and the meter import. A typo in a key becomes a compile error, and the table in the documentation is generated from the same code. The package is the start of a larger shared module for all cross-cutting concerns, introduced in [part 7](/blog/building-a-cloud-on-kubernetes-observability).
+
+```go
+// Package meta is the registry of all labels, annotations and finalizers of the platform.
+// Whatever is not listed here, the platform does not set.
+package meta
+
+import "strings"
+
+// Labels: identity and selection. Small, immutable, admission-protected.
+const (
+	LabelOrganization = "tenant.example.cloud/organization"
+	LabelProject      = "tenant.example.cloud/project"
+	LabelCluster      = "compute.example.cloud/cluster"
+	LabelManagedBy    = "app.kubernetes.io/managed-by"
+	LabelPartOf       = "app.kubernetes.io/part-of"
+)
+
+// Annotations: data for tools. Never for selection, never as evidence.
+const (
+	AnnotationDisplayName        = "api.example.cloud/display-name"
+	AnnotationRequestFingerprint = "api.example.cloud/request-fingerprint"
+	AnnotationTraceparent        = "trace.example.cloud/traceparent"
+	// Only in the v1alpha1 representation, set by the conversion webhook (part 8).
+	AnnotationRestartPolicy = "compute.example.cloud/restart-policy"
+)
+
+const (
+	FinalizerCleanup        = "compute.example.cloud/cleanup"
+	FinalizerNetworkCleanup = "compute.example.cloud/network-cleanup"
+	FinalizerMeteringFlush  = "metering.example.cloud/flush"
+)
+
+const (
+	ManagedByPublicAPI = "iaas-api"
+	PartOfPlatform     = "example-cloud"
+)
+
+// Key describes one entry. The table in the docs is generated from Registry.
+type Key struct {
+	Name    string
+	Kind    string // Label, Annotation, Finalizer
+	SetBy   string
+	On      string
+	Purpose string
+}
+
+var Registry = []Key{
+	{LabelOrganization, "Label", "public-api", "Namespace, VPC, Network, VirtualMachine", "organisation ID"},
+	{LabelProject, "Label", "public-api", "Namespace, VPC, Network, VirtualMachine", "project ID"},
+	{LabelCluster, "Label", "public-api", "VirtualMachine", "Proxmox cluster, sharding"},
+	// … all other keys from the table above …
+}
+
+// Reserved reports whether a key lives under a prefix customers may never set.
+func Reserved(key string) bool {
+	prefix, _, ok := strings.Cut(key, "/")
+	if !ok {
+		return false
+	}
+	for _, d := range []string{"example.cloud", "kubernetes.io", "k8s.io"} {
+		if prefix == d || strings.HasSuffix(prefix, "."+d) {
+			return true
+		}
+	}
+	return false
+}
+
+// TenantLabels returns the labels the API attaches to every object of a project.
+func TenantLabels(organization, project string) map[string]string {
+	return map[string]string{
+		LabelOrganization: organization,
+		LabelProject:      project,
+		LabelManagedBy:    ManagedByPublicAPI,
+		LabelPartOf:       PartOfPlatform,
+	}
+}
+```
+
+Code that needs the package next to `k8s.io/apimachinery/pkg/api/meta` – the API from part 5 uses `meta.FindStatusCondition` from there – imports it under an alias, such as `cloudmeta`. In `toCR`, the map literal becomes a call to `cloudmeta.TenantLabels(p.Organization, p.ID)`.
+
+A test checks the registry against Kubernetes' rules and against our own:
+
+```go
+func TestRegistry(t *testing.T) {
+	seen := map[string]bool{}
+	for _, k := range Registry {
+		if seen[k.Name] {
+			t.Errorf("%s: duplicate", k.Name)
+		}
+		seen[k.Name] = true
+		// Same syntax check as in the API server: prefix as DNS subdomain, name at most 63 characters.
+		if errs := validation.IsQualifiedName(k.Name); len(errs) > 0 {
+			t.Errorf("%s: %v", k.Name, errs)
+		}
+		// Our own keys live under example.cloud or are recommended Kubernetes labels.
+		if !strings.HasPrefix(k.Name, "app.kubernetes.io/") && !Reserved(k.Name) {
+			t.Errorf("%s: outside the reserved domain", k.Name)
+		}
+	}
+}
+```
+
+`validation.IsQualifiedName` comes from `k8s.io/apimachinery/pkg/util/validation` and is the same check the API server applies to label keys. A `go generate` step writes the Markdown table for the operations documentation from `Registry`. A new key is therefore always a pull request that changes code and documentation at the same time – and that someone reviews.
+
+## Down to Proxmox
+
+<MetadataFlow lang="en" />
+
+An admin looking at a VM in the Proxmox UI sees no Kubernetes labels. Part 2 gave them two hints: the name `k8s-<uid>` and a description with namespace, name and UID. Now organisation and project are added. The port gets two fields in `Owner` for this:
+
+```go
+// Owner describes the custom resource a machine belongs to.
+type Owner struct {
+	Key          string // stable key: the UID of the custom resource
+	Namespace    string
+	Name         string
+	Organization string // value of tenant.example.cloud/organization
+	Project      string // value of tenant.example.cloud/project
+}
+```
+
+The controller fills them from the labels, the adapter builds the description from them. One key per line, and parsing goes by key, never by line number – otherwise `FindByOwner` from part 8 breaks on the first new line:
+
+```go
+// In the controller
+owner := driver.Owner{
+	Key:          string(vm.UID),
+	Namespace:    vm.Namespace,
+	Name:         vm.Name,
+	Organization: vm.Labels[cloudmeta.LabelOrganization],
+	Project:      vm.Labels[cloudmeta.LabelProject],
+}
+
+// In the Proxmox adapter: IDs only, no names.
+func description(o driver.Owner) string {
+	return fmt.Sprintf("Managed by iaas-controller – do not edit.\n\n"+
+		"namespace: %s\nname: %s\nuid: %s\norganization: %s\nproject: %s",
+		o.Namespace, o.Name, o.Key, o.Organization, o.Project)
+}
+
+func parseDescription(s string) map[string]string {
+	out := map[string]string{}
+	for line := range strings.Lines(s) {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), ": "); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+```
+
+The adapter deliberately does not write the display name from `api.example.cloud/display-name` into the description. It is customer content, and anyone with `VM.Audit` on the machine in Proxmox can see the description – including the exporter from part 7 with its `PVEAuditor` role. The name of the custom resource is harmless: since part 5 the API assigns it as an ID.
+
+Why not tags? Proxmox allows letters, digits, `_`, `-`, `+` and `.` in tags (part 2), so a tag `org-q4x9ta` would be possible. But tags appear directly in the resource tree and in the overview of all guests, without anyone opening a VM. One ID per organisation would turn into a clickable customer map for everyone with read access. Tags therefore stay what they were in part 2: `k8s-managed`, the statement "the controller manages this machine". Tenant information lives in the description, and only as IDs.
+
+Two limitations apply. First, a Proxmox admin with `VM.Config.Options` can change the description. It is a hint, not evidence. What is binding is the name `k8s-<uid>`, assigned by the clone call, and from there the path leads via the UID to the custom resource with its protected labels. Second, only new machines get the new description, because the adapter sets it on clone. A one-off job brings existing machines up to date by calling `Adopt` from part 8 with an unchanged name for every custom resource.
+
+For networks, part 3 stays as it is. A VNet's alias is `k8s-<uid>` and points to the Network. Zones have no such field; their ID is derived from the VPC's UID.
+
+## Recipes for admins
+
+Now to the practical part. For `vm` to work in the examples, the types get two markers: a short name and a shared category. A category groups resources for `kubectl get`, as `all` does for built-in types:
+
+```go
+// +kubebuilder:resource:shortName=vm,categories=iaas
+type VirtualMachine struct { /* … */ }
+
+// +kubebuilder:resource:categories=iaas
+type Network struct { /* … */ }
+
+// +kubebuilder:resource:categories=iaas
+type VPC struct { /* … */ }
+```
+
+All examples use the IDs from part 5: organisation `q4x9ta`, project `7f3k2m`, namespace `p-7f3k2m`.
+
+### Everything of an organisation
+
+```bash
+# All resources of an organisation in this cell, across all namespaces
+kubectl get iaas -A -l tenant.example.cloud/organization=q4x9ta
+
+# Spelled out, in case the category is missing
+kubectl get vpc,network,vm -A -l tenant.example.cloud/organization=q4x9ta
+
+# The namespaces, i.e. projects, of this organisation
+kubectl get namespaces -l tenant.example.cloud/organization=q4x9ta
+```
+
+Label selectors support equality, inequality, `in`, `notin` and existence. Several organisations at once: `-l 'tenant.example.cloud/organization in (q4x9ta,b7k2pd)'`.
+
+### Tenant columns
+
+`-L` shows label values as additional columns. It is the fastest answer to "who owns this list?":
+
+```bash
+kubectl get vm -A \
+  -L tenant.example.cloud/organization,tenant.example.cloud/project,compute.example.cloud/cluster
+```
+
+Whoever needs this daily sets up an alias. These columns do not belong in the CRD as a `printcolumn`: they make every output wider, for everyone, and which tenant columns someone needs is a question of operations, not of the type.
+
+### From the Proxmox VM to the custom resource
+
+Proxmox reports the VM `k8s-3f2c9a1e-5b7d-4c1e-9a0f-2d6e8b4c7a11`. The quick way is the description:
+
+```bash
+pvesh get /nodes/pve1/qemu/4711/config --output-format json | jq -r .description
+```
+
+The reliable way goes via the UID. A field selector would be the obvious choice. It does not exist: custom resources only support field selectors on `metadata.name` and `metadata.namespace`. Further fields can be enabled through `selectableFields` in the CRD, but not fields from `metadata`. `--field-selector metadata.uid=…` ends in an error. So `jq` does the filtering:
+
+```bash
+uid=3f2c9a1e-5b7d-4c1e-9a0f-2d6e8b4c7a11
+kubectl get vm -A -o json | jq -r --arg uid "$uid" '
+  .items[] | select(.metadata.uid == $uid)
+  | [.metadata.namespace, .metadata.name,
+     .metadata.labels["tenant.example.cloud/organization"],
+     .metadata.labels["tenant.example.cloud/project"]] | @tsv'
+```
+
+This loads all machines of the cell, a few megabytes for a few thousand objects. That is enough for everyday use. Whoever needs it more often builds the lookup into the small plugin below or into an internal admin tool with its own index.
+
+### From the namespace to the tenant
+
+An event, a log line or an audit entry only names `p-7f3k2m`. The namespace's labels answer the rest:
+
+```bash
+kubectl get namespace p-7f3k2m \
+  -o jsonpath='{.metadata.labels.tenant\.example\.cloud/organization}{"\n"}'
+```
+
+Dots in the key are escaped with `\.` in JSONPath. No `kubectl` command leads from the ID to the customer name, and that is intended. The project registry knows the name, and every access there goes through the API's admin tool with its own audit log.
+
+### Objects without a tenant
+
+With the admission policy there should be no custom resource without tenant labels. "Should" is not enough for an audit. The check is a one-liner:
+
+```bash
+# Must be empty
+kubectl get iaas -A -l '!tenant.example.cloud/project'
+```
+
+`!key` selects objects that do not have the label. For namespaces it is less simple, because system namespaces rightly carry no tenant labels. `jq` helps here, together with a cross-check between resource and namespace:
+
+```bash
+kubectl get ns -o json | jq -r '.items[]
+  | select(.metadata.name | startswith("p-"))
+  | select(.metadata.labels["tenant.example.cloud/project"] == null) | .metadata.name'
+
+# Resources whose project does not match the namespace
+kubectl get iaas -A -o json | jq -r '.items[]
+  | select("p-" + (.metadata.labels["tenant.example.cloud/project"] // "") != .metadata.namespace)
+  | "\(.kind) \(.metadata.namespace)/\(.metadata.name)"'
+```
+
+These checks run as a CronJob in every cell. Their result becomes a metric, and a number greater than zero is an alert under the rules from part 7.
+
+### Inventory reconciliation with Proxmox
+
+The opposite direction belongs here too: are there machines in Proxmox without a custom resource? Part 1 calls them orphans, and the controller removes them after a grace period. A reconciliation shows them beforehand:
+
+```bash
+# Managed VMs in Proxmox (tags are separated by ";" in /cluster/resources)
+pvesh get /cluster/resources --type vm --output-format json \
+  | jq -r '.[] | select((.tags // "") | split(";") | index("k8s-managed")) | .name' \
+  | sed 's/^k8s-//' | sort > proxmox.txt
+
+kubectl get vm -A -o jsonpath='{range .items[*]}{.metadata.uid}{"\n"}{end}' | sort > kubernetes.txt
+
+comm -23 proxmox.txt kubernetes.txt   # in Proxmox, but without a custom resource
+comm -13 proxmox.txt kubernetes.txt   # custom resource, but no VM
+```
+
+The second list is not automatically an error – machines that are being created appear in it briefly. What matters is what remains over several runs.
+
+### The audit log knows no labels
+
+The obvious question "Who changed anything on resources of organisation `q4x9ta` last month?" cannot be answered with a label in the Kubernetes audit log. An audit event names the object through `objectRef`: resource, API group, namespace, name, UID. Labels are not in it. At most they show up in the request or response body if the policy provides `Request` or `RequestResponse` for it – not for deletions, metadata events or anything else.
+
+The way goes through the namespace, which corresponds to exactly one project:
+
+```bash
+namespaces=$(kubectl get ns -l tenant.example.cloud/organization=q4x9ta \
+  -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+
+jq -c --arg ns "$namespaces" '
+  select(.objectRef.namespace as $n | ($ns | split("\n") | index($n)))
+  | {ts: .requestReceivedTimestamp, user: .user.username, verb, res: .objectRef.resource, name: .objectRef.name}
+' audit.log
+```
+
+This works but has two catches. It needs the current cluster to resolve namespaces; deleted projects are missing. And as part 7 shows, the user in the Kubernetes audit log is usually the public API itself, not the customer. That is why the collector from part 7 enriches every entry with organisation and project when collecting it, while the namespace still exists – and the API writes its own audit log at tenant level.
+
+### A small kubectl plugin
+
+For `kubectl`, an executable named `kubectl-<name>` in the `PATH` is a plugin. The recipes above fit into a few lines of shell:
+
+```bash
+#!/usr/bin/env bash
+# kubectl-iaas: tenant questions for admins. Usage: kubectl iaas whois <k8s-uid|namespace>
+set -euo pipefail
+arg=${2:?usage: kubectl iaas whois <k8s-uid|namespace>}
+
+case "$arg" in
+  k8s-*)
+    kubectl get vm -A -o json | jq -r --arg uid "${arg#k8s-}" '
+      .items[] | select(.metadata.uid == $uid)
+      | "\(.metadata.namespace)/\(.metadata.name) organization=\(.metadata.labels["tenant.example.cloud/organization"]) project=\(.metadata.labels["tenant.example.cloud/project"])"' ;;
+  *)
+    kubectl get namespace "$arg" \
+      -L tenant.example.cloud/organization,tenant.example.cloud/project ;;
+esac
+```
+
+That is all it takes to start with. If the plugin grows, it belongs in Go, using the constants from the `meta` package instead of strings kept in sync by hand.
+
+## Multiple cells
+
+Every cell has its own control plane, and therefore its own labels, its own policies and its own audit log. Three rules hold this together:
+
+- **The same keys everywhere.** The `meta` package and the admission policy are rolled out identically to every cell, via GitOps as described in part 4.
+- **IDs are globally unique.** The project registry assigns organisation and project IDs centrally. `7f3k2m` denotes the same project in every cell, and it only exists in one.
+- **The cell is not a label.** An object always lives in exactly the cell whose API server stores it. A label `cell: fra1` on every object would be redundant and could only become wrong. In signals outside the cell, the cell comes from the pipeline: as an external label in Prometheus and as a resource attribute in the collector, as described in part 7.
+
+For admins this means: `kubectl get -l tenant.example.cloud/organization=q4x9ta` only shows the part of the organisation that lives in the current cell. The project registry knows which projects live in which cell. Without it, a loop over all contexts remains:
+
+```bash
+for ctx in fra1 fra2; do
+  kubectl --context "$ctx" get iaas -A -l tenant.example.cloud/organization=q4x9ta
+done
+```
+
+## What may go into metrics, logs and traces
+
+Part 7 builds the observability pipeline. This part defines which metadata may appear where in it:
+
+| Signal | Organisation, project | UID, name | Cell |
+| --- | --- | --- | --- |
+| Controller metrics | no | no | external label |
+| Logs | yes, as fields | yes | resource attribute |
+| Traces | yes, as span attributes | yes | resource attribute |
+| Usage events (part 5) | yes | yes | the event's `source` |
+
+The rule for metrics follows cardinality: every label value is a time series of its own. There are thousands of projects and tens of thousands of machines. Usage per tenant is the job of metering with its own store, not of Prometheus. In logs and traces, on the other hand, high cardinality is wanted; that is exactly where one searches for the one organisation. The controller therefore attaches both IDs to every log line and every reconcile span, next to UID and generation from part 7:
+
+```go
+log := logf.FromContext(ctx).WithValues(
+	"organization", vm.Labels[cloudmeta.LabelOrganization],
+	"project", vm.Labels[cloudmeta.LabelProject],
+)
+span.SetAttributes(
+	attribute.String("iaas.organization", vm.Labels[cloudmeta.LabelOrganization]),
+	attribute.String("iaas.project", vm.Labels[cloudmeta.LabelProject]),
+)
+```
+
+Because labels only contain IDs, these fields are harmless – a log store that contains "organisation q4x9ta" contains no customer name.
+
+## Limits
+
+Some things this order does not solve:
+
+- **The admission policy only protects as long as it exists.** Whoever may delete policies and bindings can bypass it. That shows up in the audit log, but it does not prevent it. The permissions on `validatingadmissionpolicies` and `validatingadmissionpolicybindings` therefore belong to the most tightly granted in the cluster.
+- **Immutable also means: not movable.** A project that should be assigned to another organisation, say after an acquisition, is not a label change but a migration – with new objects or a deliberately opened maintenance window for the policy. The same holds for `compute.example.cloud/cluster`: a machine only changes its Proxmox cluster as an operation of its own, never through a label.
+- **Changing the convention takes time.** Whoever already runs objects with old keys cannot simply rename them. The usual path: the API writes both keys for one release, a job adds the new ones to existing objects – the policy allows the API to fill in missing values – then readers switch, and finally the old keys go away.
+- **The description in Proxmox is not protected.** It helps with searching but proves nothing. Whoever does not trust Proxmox admins relies only on the name.
+- **Cross-cell questions need the registry.** No `kubectl` command answers "everything of organisation X, everywhere". That is the price of cells, and part 5 already announced it.
+
+## Compliance
+
+This part, too, maps onto common controls:
+
+| Measure | ISO/IEC 27001:2022, Annex A | BSI C5:2020 |
+| --- | --- | --- |
+| Tenant labels on every object, registry as code, reconciliation between custom resources and Proxmox | 5.9 Inventory of information and other associated assets | AM-01 |
+| Tenant labels only via the public API, immutable, rejections in the audit log | 8.3 Information access restriction | AM-01 |
+| IDs instead of names in labels, tags and description, names only in the project registry | 5.34 Privacy and protection of PII | – |
+| Organisation and project in logs and traces, enrichment in the collector | 8.15 Logging | AM-01 (additional criterion) |
+
+In its basic criterion, AM-01 requires procedures for inventorying assets that ensure a complete, accurate, valid and consistent inventory throughout the asset lifecycle, with changes logged. The notes on continuous auditing suggest capturing virtual assets directly on creation and regularly comparing the actual assets with the inventory. That is exactly what custom resources with labels and the reconciliation with Proxmox are. The additional criterion requires logging and monitoring to take the inventory information into account, so that affected customers can be informed – that is what organisation and project in every log line are for.
+
+ISO 5.12 and C5 AM-06 do not belong in the table. Both are about classification by protection needs, not by owner. Tenant labels are not a classification. If the platform needs one, it gets its own key in the registry. As in the other parts: C5:2026 has been published, the numbers change, the measures do not.
+
+## What comes next
+
+Every object of the platform now knows who it belongs to – protected by an admission policy, queryable with `kubectl` and traceable down to the description of the VM in Proxmox. What is still missing is a view into the running platform.
+
+- **[Part 7](/blog/building-a-cloud-on-kubernetes-observability)** makes the platform observable: structured logs with organisation, project and UID, controller metrics without a cardinality trap, tracing from the API request to the Proxmox task, audit logs with retention and alerts that target symptoms rather than causes.
+- **[Part 8](/blog/building-a-cloud-on-kubernetes-day-2-operations)** moves into operations (day 2): upgrades, planned restarts, sharding via the `compute.example.cloud/cluster` label and what happens when a hypervisor fails.

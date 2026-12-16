@@ -15,7 +15,8 @@ author: "Julian Köhn"
 image:
   url: "../../assets/images/kubernetes.jpg"
   alt: "Kubernetes-Logo"
-date: 2026-12-16
+date: 2025-12-09
+updated: 2026-12-16
 ---
 
 import DriverArchitecture from "../../components/diagrams/driver-architecture.astro";
@@ -73,13 +74,13 @@ Den laufenden Task merkt sich der Controller im Status der Ressource, in einem n
 
 ```go
 // Läuft noch ein Task aus einem früheren Durchlauf?
-if vm.Status.PendingTask != "" {
-	done, err := r.Driver.TaskStatus(ctx, driver.Task{ID: vm.Status.PendingTask})
+if vm.Status.PendingTask != nil {
+	done, err := r.Driver.TaskStatus(ctx, driver.Task{ID: vm.Status.PendingTask.ID})
 	if err == nil && !done {
 		return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
 	}
 	// Fertig oder gescheitert: Der Durchlauf beginnt wieder beim Lookup – idempotent.
-	vm.Status.PendingTask = ""
+	r.finishTask(&vm, err)
 	if err != nil {
 		r.setReady(&vm, metav1.ConditionFalse, "TaskFailed", err.Error())
 		_ = r.Status().Update(ctx, &vm)
@@ -207,7 +208,7 @@ func (a *Adapter) Lookup(ctx context.Context, key string) (*driver.Machine, erro
 }
 ```
 
-`/cluster/resources` liefert alle VMs des Clusters in einem Aufruf, über alle Nodes. Bei sehr vielen Maschinen lohnt sich ein Cache, der einmal pro Durchlauf aller Ressourcen aktualisiert wird – dazu mehr in Teil 7.
+`/cluster/resources` liefert alle VMs des Clusters in einem Aufruf, über alle Nodes. Bei sehr vielen Maschinen lohnt sich ein Cache, der einmal pro Durchlauf aller Ressourcen aktualisiert wird – dazu mehr in Teil 8.
 
 ### Anlegen heißt klonen – den Rest erledigt der Drift-Check
 
@@ -279,7 +280,7 @@ func (a *Adapter) Update(ctx context.Context, id string, spec computev1alpha1.Vi
 }
 ```
 
-Ein ehrlicher Hinweis: Mehr Kerne oder RAM an einer **laufenden** VM greifen nur mit aktiviertem Hotplug sofort. Sonst merkt Proxmox die Änderung als „pending“ vor, und sie wird erst nach einem Neustart wirksam. Der Controller sollte dann nicht eigenmächtig neu starten – das ist genau die Art Korrektur, die aus Teil 1 als „melden statt machen“ bekannt ist. Geplante Neustarts sind Thema von Teil 7.
+Eine Einschränkung: Mehr Kerne oder RAM an einer **laufenden** VM greifen nur mit aktiviertem Hotplug sofort. Sonst merkt Proxmox die Änderung als „pending“ vor, und sie wird erst nach einem Neustart wirksam. Der Controller sollte dann nicht eigenmächtig neu starten – das ist genau die Art Korrektur, die aus Teil 1 als „melden statt machen“ bekannt ist. Geplante Neustarts sind Thema von Teil 8.
 
 ### Tasks abfragen
 
@@ -372,13 +373,13 @@ type VirtualMachineStatus struct {
 }
 ```
 
-Zusätzlich schreibt der Controller zu jedem Task ein **Kubernetes-Event**. Der Status zeigt nur den letzten Stand, die Events ergeben die Historie:
+Zusätzlich schreibt der Controller zu jedem Task ein **Kubernetes-Event**. Der Status zeigt nur den letzten Stand, die Events ergeben die Historie. `r.Recorder` ist der Recorder aus `mgr.GetEventRecorder("iaas-controller")`, der die Events-API `events.k8s.io/v1` nutzt; das ältere `GetEventRecorderFor` ist seit controller-runtime v0.25 deprecated. Das Feld `action` trägt die Operation, `note` die UPID:
 
 ```go
 func (r *VirtualMachineReconciler) startTask(ctx context.Context, vm *computev1alpha1.VirtualMachine,
 	op string, task driver.Task) (ctrl.Result, error) {
 	vm.Status.PendingTask = &computev1alpha1.TaskRecord{ID: task.ID, Operation: op}
-	r.Recorder.Eventf(vm, corev1.EventTypeNormal, "TaskStarted", "%s %s", op, task.ID)
+	r.Recorder.Eventf(vm, nil, corev1.EventTypeNormal, "TaskStarted", op, "UPID %s", task.ID)
 	// Scheitert dieses Update, läuft der Task trotzdem. Der nächste Durchlauf
 	// beginnt beim Lookup und findet, was der Task angelegt hat – idempotent.
 	if err := r.Status().Update(ctx, vm); err != nil {
@@ -392,21 +393,21 @@ func (r *VirtualMachineReconciler) finishTask(vm *computev1alpha1.VirtualMachine
 	t.FinishedAt = &metav1.Time{Time: time.Now()}
 	if taskErr != nil {
 		t.Result = "Failed"
-		r.Recorder.Eventf(vm, corev1.EventTypeWarning, "TaskFailed", "%s %s: %v", t.Operation, t.ID, taskErr)
+		r.Recorder.Eventf(vm, nil, corev1.EventTypeWarning, "TaskFailed", t.Operation, "UPID %s: %v", t.ID, taskErr)
 	} else {
 		t.Result = "Succeeded"
-		r.Recorder.Eventf(vm, corev1.EventTypeNormal, "TaskSucceeded", "%s %s", t.Operation, t.ID)
+		r.Recorder.Eventf(vm, nil, corev1.EventTypeNormal, "TaskSucceeded", t.Operation, "UPID %s", t.ID)
 	}
 	vm.Status.LastTask = t
 	vm.Status.PendingTask = nil
 }
 ```
 
-`kubectl describe vm web-1` zeigt damit die letzten Tasks samt UPID, `kubectl get vm web-1 -o yaml` den letzten Stand. Ein Haken: Kubernetes hebt Events standardmäßig nur etwa eine Stunde auf. Für einen Nachweis über Monate müssen sie ins zentrale Logging – das ist Thema von Teil 6.
+`kubectl describe vm vm-8c1f2d` zeigt damit die letzten Tasks samt UPID, `kubectl get vm vm-8c1f2d -o yaml` den letzten Stand. Ein Haken: Kubernetes hebt Events standardmäßig nur etwa eine Stunde auf. Für einen Nachweis über Monate müssen sie ins zentrale Logging – das ist Thema von Teil 7.
 
 Bleibt die **Rückrichtung**. Wer in Proxmox auf eine VM oder einen fehlgeschlagenen Task schaut, soll ohne Suchen die zugehörige Ressource finden. Dafür schreibt der Adapter beim Klonen Namespace, Name und UID in das Feld `description` der VM – der Clone-Aufruf nimmt es direkt an, und Proxmox zeigt es als Notiz in der Oberfläche. Dazu kommt das Task-Log von Proxmox: Weil jeder Zweck einen eigenen Token hat, steht dort, welcher Token einen Task ausgelöst hat.
 
-Damit ist die Kette geschlossen: API-Request → Custom Resource → Event mit UPID → Task in Proxmox → VM mit Verweis zurück auf die Custom Resource. In Teil 6 verbindet Tracing diese Glieder zu einem einzigen Trace.
+Damit ist die Kette geschlossen: API-Request → Custom Resource → Event mit UPID → Task in Proxmox → VM mit Verweis zurück auf die Custom Resource. In Teil 7 verbindet Tracing diese Glieder zu einem einzigen Trace.
 
 ## Credentials: Rechte, Ablage, Rotation
 
@@ -560,5 +561,6 @@ Der Controller kann jetzt echte Maschinen in Proxmox anlegen, anpassen und abbau
 - **Teil 3** ergänzt Netzwerke und Virtual Private Clouds als eigene Ressourcen – mit Abhängigkeiten, `ownerReferences` und Proxmox SDN.
 - **Teil 4** bringt Zero Trust in die Infrastruktur: Jede Komponente hat eine eigene Workload-Identität, spricht nur per mTLS und nur mit dem, was eine Policy erlaubt – auch innerhalb des Clusters und bis zum Hypervisor.
 - **Teil 5** widmet sich der Public API: Tenants, Permissions, Quotas und Metering.
-- **Teil 6** macht die Plattform beobachtbar: strukturierte Logs, Metriken des Controllers, Tracing vom API-Request bis zum Proxmox-Task und Alerts, die auf Symptome statt auf Ursachen zielen.
-- **Teil 7** geht in den Betrieb (Day 2): Upgrades, geplante Neustarts, Sharding und was passiert, wenn ein Hypervisor ausfällt.
+- **[Teil 6](/blog/cloud-auf-kubernetes-bauen-labels-annotations)** legt fest, welche Labels und Annotations es gibt, wer sie setzen darf und wie ein Admin mit `kubectl` herausfindet, welchem Tenant ein Objekt gehört – bis hinunter zur VM in Proxmox.
+- **Teil 7** macht die Plattform beobachtbar: strukturierte Logs, Metriken des Controllers, Tracing vom API-Request bis zum Proxmox-Task und Alerts, die auf Symptome statt auf Ursachen zielen.
+- **Teil 8** geht in den Betrieb (Day 2): Upgrades, geplante Neustarts, Sharding und was passiert, wenn ein Hypervisor ausfällt.

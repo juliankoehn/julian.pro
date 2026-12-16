@@ -1,0 +1,174 @@
+---
+/**
+ * Observability-Pipeline der IaaS-Plattform (Serie „Eine Cloud auf Kubernetes bauen“, Teil 6).
+ * Fünf Quellen liefern Logs, Metriken, Traces, Events und Audit-Logs an eine Collector-Schicht,
+ * die filtert, Secrets entfernt und an getrennte Backends verteilt.
+ */
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "Observability: Alle Signale laufen über eine Collector-Schicht",
+        desc: "Fünf Quellen liefern Signale: Die Public API schreibt Logs, Traces und ein eigenes Audit-Log auf Tenant-Ebene. Der Kubernetes-API-Server liefert das Audit-Log und die Events des Controllers. Der IaaS-Controller liefert Logs, Metriken und Traces. OpenBao liefert sein Audit-Log und Metriken. Proxmox VE schickt Metriken per OpenTelemetry und hält das Task-Log und das Journal. Alles läuft durch eine Collector-Schicht aus OpenTelemetry Collector, Log-Agent und Prometheus-Scrape. Sie filtert, entfernt Secrets, reichert mit Zelle und Projekt an und puffert. Von dort gehen die Signale in vier Backends: Metriken, Logs und Events, Traces sowie ein unveränderliches Audit-Archiv. Aus den Metriken entstehen Alerts auf SLOs. Logs, Traces und Audit-Archiv sind über Trace-ID, UID, UPID und Audit-ID miteinander verknüpft.",
+        sources: [
+            { name: "Public API", l1: "Logs · Traces", l2: "Audit (Tenant)" },
+            { name: "Kubernetes-API", l1: "Audit-Log", l2: "Events" },
+            { name: "IaaS-Controller", l1: "Logs · Metriken", l2: "Traces" },
+            { name: "OpenBao", l1: "Audit-Log", l2: "Metriken" },
+            { name: "Proxmox VE", l1: "Metriken (OTLP)", l2: "Task-Log · Journal" },
+        ],
+        coll: "Collector: OTel Collector · Log-Agent · Prometheus-Scrape",
+        collSub: "filtern · Secrets entfernen · anreichern (Zelle, Projekt) · puffern",
+        sinks: [
+            { name: "Metriken", sub: "Prometheus · TSDB" },
+            { name: "Logs & Events", sub: "Log-Store" },
+            { name: "Traces", sub: "Trace-Store" },
+            { name: "Audit-Archiv", sub: "WORM · Object Lock" },
+        ],
+        alert: "Alerting",
+        alertSub: "SLOs · Burn Rate",
+        corr: "Korrelation",
+        corrSub: "Trace-ID · UID · UPID · Audit-ID",
+    },
+    en: {
+        title: "Observability: every signal passes through one collector layer",
+        desc: "Five sources emit signals: the public API writes logs, traces and its own tenant-level audit log. The Kubernetes API server provides the audit log and the controller's events. The IaaS controller provides logs, metrics and traces. OpenBao provides its audit log and metrics. Proxmox VE sends metrics via OpenTelemetry and keeps the task log and the journal. Everything passes through a collector layer made of the OpenTelemetry Collector, a log agent and Prometheus scraping. It filters, removes secrets, enriches with cell and project and buffers. From there the signals go to four backends: metrics, logs and events, traces, and an immutable audit archive. Alerts on SLOs are derived from the metrics. Logs, traces and the audit archive are linked via trace ID, UID, UPID and audit ID.",
+        sources: [
+            { name: "Public API", l1: "Logs · traces", l2: "Audit (tenant)" },
+            { name: "Kubernetes API", l1: "Audit log", l2: "Events" },
+            { name: "IaaS controller", l1: "Logs · metrics", l2: "Traces" },
+            { name: "OpenBao", l1: "Audit log", l2: "Metrics" },
+            { name: "Proxmox VE", l1: "Metrics (OTLP)", l2: "Task log · journal" },
+        ],
+        coll: "Collector: OTel Collector · log agent · Prometheus scrape",
+        collSub: "filter · remove secrets · enrich (cell, project) · buffer",
+        sinks: [
+            { name: "Metrics", sub: "Prometheus · TSDB" },
+            { name: "Logs & events", sub: "Log store" },
+            { name: "Traces", sub: "Trace store" },
+            { name: "Audit archive", sub: "WORM · object lock" },
+        ],
+        alert: "Alerting",
+        alertSub: "SLOs · burn rate",
+        corr: "Correlation",
+        corrSub: "Trace ID · UID · UPID · audit ID",
+    },
+}[lang];
+
+const id = `obs-${lang}`;
+
+// Quellen: fünf Boxen à 160 px, 12 px Abstand, beginnend bei x = 21
+const srcX = [21, 193, 365, 537, 709];
+// Backends: vier Boxen à 200 px, 16 px Abstand, beginnend bei x = 21
+const sinkX = [21, 237, 453, 669];
+
+const arrow = (x1: number, y1: number, x2: number, y2: number, dashed = false) => ({ x1, y1, x2, y2, dashed });
+const arrows = [
+    ...srcX.map((x) => arrow(x + 80, 112, x + 80, 168)),
+    ...sinkX.map((x) => arrow(x + 100, 256, x + 100, 310)),
+    arrow(121, 398, 121, 446),
+    arrow(337, 398, 337, 446, true),
+    arrow(553, 398, 553, 446, true),
+    arrow(769, 398, 769, 446, true),
+];
+---
+
+<figure class="diagram" lang={lang}>
+    <div class="diagram-scroll" tabindex="0" role="region" aria-label={t.title}>
+        <svg viewBox="0 0 890 530" role="img" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+            <title id={`${id}-t`}>{t.title}</title>
+            <desc id={`${id}-d`}>{t.desc}</desc>
+            <defs>
+                <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+                </marker>
+            </defs>
+
+            <g font-family="inherit" fill="var(--ink)">
+                <!-- Quellen -->
+                {
+                    t.sources.map((s, i) => (
+                        <g>
+                            <rect x={srcX[i]} y="16" width="160" height="96" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                            <text x={srcX[i] + 80} y="46" text-anchor="middle" font-size="16" font-weight="800">{s.name}</text>
+                            <text x={srcX[i] + 80} y="72" text-anchor="middle" font-size="13" fill="var(--slate)">{s.l1}</text>
+                            <text x={srcX[i] + 80} y="93" text-anchor="middle" font-size="13" fill="var(--slate)">{s.l2}</text>
+                        </g>
+                    ))
+                }
+
+                <!-- Collector-Schicht: Fokus dieses Teils -->
+                <rect x="21" y="172" width="848" height="84" rx="6" fill="var(--signal)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="445" y="206" text-anchor="middle" font-size="19" font-weight="800">{t.coll}</text>
+                <text x="445" y="234" text-anchor="middle" font-size="14">{t.collSub}</text>
+
+                <!-- Backends -->
+                {
+                    t.sinks.map((s, i) => (
+                        <g>
+                            <rect x={sinkX[i]} y="314" width="200" height="84" rx="6" fill="var(--wash)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                            <text x={sinkX[i] + 100} y="348" text-anchor="middle" font-size="17" font-weight="800">{s.name}</text>
+                            <text x={sinkX[i] + 100} y="374" text-anchor="middle" font-size="14" fill="var(--slate)">{s.sub}</text>
+                        </g>
+                    ))
+                }
+
+                <!-- Alerting -->
+                <rect x="21" y="450" width="200" height="66" rx="6" fill="var(--ink)"></rect>
+                <text x="121" y="478" text-anchor="middle" font-size="17" font-weight="800" fill="var(--paper)">{t.alert}</text>
+                <text x="121" y="502" text-anchor="middle" font-size="14" fill="var(--paper)">{t.alertSub}</text>
+
+                <!-- Korrelation über Signale hinweg -->
+                <rect x="237" y="450" width="632" height="66" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2" stroke-dasharray="6 5"></rect>
+                <text x="553" y="478" text-anchor="middle" font-size="17" font-weight="800">{t.corr}</text>
+                <text x="553" y="502" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.corrSub}</text>
+
+                {
+                    arrows.map((a) => (
+                        <line
+                            x1={a.x1}
+                            y1={a.y1}
+                            x2={a.x2}
+                            y2={a.y2}
+                            stroke="var(--ink)"
+                            stroke-width={a.dashed ? 2 : 2.5}
+                            stroke-dasharray={a.dashed ? "6 5" : undefined}
+                            marker-end={`url(#${id}-a)`}
+                        ></line>
+                    ))
+                }
+            </g>
+        </svg>
+    </div>
+    <figcaption>{t.title}</figcaption>
+</figure>
+
+<style>
+    .diagram {
+        margin: 2.5rem 0;
+    }
+
+    .diagram-scroll {
+        overflow-x: auto;
+    }
+
+    .diagram svg {
+        display: block;
+        width: 100%;
+        min-width: 40rem;
+        height: auto;
+        max-width: 46rem;
+        margin-inline: auto;
+    }
+
+    .diagram figcaption {
+        margin-top: 0.75rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+</style>

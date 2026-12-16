@@ -1,0 +1,731 @@
+---
+language: en
+translationKey: cloud-on-kubernetes-8
+series:
+  id: cloud-on-kubernetes
+  part: 8
+title: "Building a cloud on Kubernetes, part 8: Day 2 operations"
+description: "How the cloud stays stable in operation: controller and CRD upgrades without downtime, Proxmox maintenance with live migration, planned restarts with consent, scaling through cells and a controller that does not repair the wrong thing during failures."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+  - operations
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes logo"
+date: 2026-08-25
+updated: 2026-12-16
+---
+
+import FailureDomains from "../../components/diagrams/failure-domains.astro";
+
+Over the first six parts a cloud has taken shape: a control plane with custom resources and an IaaS controller ([part 1](/blog/kubernetes-controller-golang)), a Proxmox adapter with tokens from OpenBao ([part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver)), networks and VPCs ([part 3](/blog/building-a-cloud-on-kubernetes-networks)), zero trust all the way to the hypervisor ([part 4](/blog/building-a-cloud-on-kubernetes-zero-trust)), a public API with tenants and metering ([part 5](/blog/building-a-cloud-on-kubernetes-public-api)) and observability from the request down to the Proxmox task ([part 7](/blog/building-a-cloud-on-kubernetes-observability)).
+
+All of that is day 1: build, roll out, go live. Day 2 is everything after – and it lasts for years. The controller gets new versions, the custom resources new fields, the Proxmox nodes kernel updates. Nodes fail, etcd gets lost, and at some point one cell is no longer enough.
+
+This last part shows how the architecture copes. The common thread is an uncomfortable one: a controller that enforces the desired state is a blessing in normal operation and a danger during an incident. Taking day 2 seriously mostly means teaching it one thing – to hold back when it does not know for sure what is going on.
+
+<FailureDomains lang="en" />
+
+## Upgrading the controller
+
+### Rolling update with leader election
+
+As set up in part 1, the controller runs with several replicas and leader election. Only the leader is active; the others wait for the lease. An upgrade is therefore an ordinary rolling update of the deployment – with two details that decide how long the pause lasts.
+
+controller-runtime v0.25 uses a default lease duration of 15 seconds, a renew deadline of 10 and a retry period of 2 seconds. If the leader dies hard, another replica takes over after roughly 15 seconds at most. If it shuts down cleanly, things go faster when it gives up the lease voluntarily:
+
+```go
+mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	Scheme:           scheme,
+	LeaderElection:   enableLeaderElection,
+	LeaderElectionID: "iaas-controller.example.cloud",
+	// Give up the lease immediately on shutdown. Only safe because the process
+	// ends right after the manager stops – no clean-up work afterwards.
+	LeaderElectionReleaseOnCancel: true,
+	Controller: config.Controller{
+		// Fill the caches while the replica is not yet leader (beta).
+		EnableWarmup: ptr.To(true),
+	},
+})
+```
+
+The Kubebuilder scaffold states the same condition as the comment. `EnableWarmup` is marked beta in controller-runtime and lets waiting replicas start their informers before the election. Add to that the priority queue that controller-runtime now uses by default: objects from the initial list get a lower priority than real changes. The new leader therefore works first on what customers have just ordered. The deployment needs `maxUnavailable: 0` and a PodDisruptionBudget with `minAvailable: 1`.
+
+### Old and new on the same objects
+
+Leader election ensures that two versions never work at the same time – not that the new one understands what the old one left behind: a UPID in `status.pendingTask`, finalizers, conditions. Four rules follow:
+
+- **Finalizer names never change.** Otherwise nobody removes the old one, and the objects can no longer be deleted.
+- **Status fields are only ever added.** A new version may add fields but must not reinterpret existing ones.
+- **Condition types are API.** The public API, dashboards and alerts read `Ready` and `Drifted`. Renaming them breaks those silently.
+- **Versions N and N–1 must get along.** A rollback is a rolling update too, and the old version then meets objects written by the new one.
+
+Important: leader election is not fencing. With clock skew or a long pause in the Go runtime, an old leader can briefly believe it is still in charge. That this stays harmless is not down to the lease but to what parts 1 and 2 built: idempotent steps, the stable key in the VM name, and Proxmox rejecting concurrent changes to a VM through a config lock.
+
+## Evolving the API
+
+### From v1alpha1 via v1beta1 to v1
+
+Since part 1 the custom resources have been at `v1alpha1`. That is right for a start, but not a permanent state. Kubernetes allows several versions of the same resource at once. One of them is the **storage version** – the form in which the object lives in etcd – and the API server converts the others on every access.
+
+Suppose `v1beta1` groups cores and RAM into a `resources` block and gains a new field `restartPolicy` (it comes back further down in planned restarts). Then `v1beta1` becomes the hub and storage version, and `v1alpha1` a spoke:
+
+```go
+// api/v1beta1/virtualmachine_types.go
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:storageversion
+type VirtualMachine struct { /* … */ }
+
+// api/v1alpha1/virtualmachine_types.go
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:deprecatedversion:warning="compute.example.cloud/v1alpha1 is deprecated, use v1beta1"
+type VirtualMachine struct { /* … */ }
+```
+
+Kubebuilder scaffolds the conversion with a single command:
+
+```bash
+kubebuilder create webhook --group compute --version v1beta1 --kind VirtualMachine \
+  --conversion --spoke v1alpha1
+```
+
+The hub only needs a marker method, `func (*VirtualMachine) Hub() {}`. The work lives in the spoke, which implements the `conversion.Convertible` interface from `sigs.k8s.io/controller-runtime/pkg/conversion`:
+
+```go
+const restartPolicyAnnotation = "compute.example.cloud/restart-policy"
+
+// ConvertFrom converts the hub (v1beta1) to v1alpha1.
+func (dst *VirtualMachine) ConvertFrom(srcRaw conversion.Hub) error {
+	src := srcRaw.(*computev1beta1.VirtualMachine)
+	dst.ObjectMeta = *src.ObjectMeta.DeepCopy()
+	dst.Spec.Cores = src.Spec.Resources.Cores
+	dst.Spec.MemoryMiB = src.Spec.Resources.MemoryMiB
+	dst.Spec.Image = src.Spec.Image
+	dst.Spec.NetworkRef = src.Spec.NetworkRef
+	dst.Spec.PowerState = src.Spec.PowerState
+	// Without this annotation restartPolicy would be lost as soon as an old client
+	// reads the object as v1alpha1 and writes it back.
+	if src.Spec.RestartPolicy != "" {
+		if dst.Annotations == nil {
+			dst.Annotations = map[string]string{}
+		}
+		dst.Annotations[restartPolicyAnnotation] = src.Spec.RestartPolicy
+	}
+	return convertStatusFrom(&src.Status, &dst.Status)
+}
+```
+
+`ConvertTo` does the same in the other direction, reads `restartPolicy` back from the annotation and removes it. The most important property of a conversion is a lossless **round trip**: v1beta1 → v1alpha1 → v1beta1 must yield the same object. That belongs in a test that generates random values for every field and converts there and back.
+
+The conversion webhook has two operational consequences. First, it runs in the controller process – but on **all** replicas, not just the leader. Webhooks do not depend on leader election. Second, every read of a version that is not stored now depends on it. If it is unreachable, those reads fail. At least two replicas, the PodDisruptionBudget from above and valid certificates (Kubebuilder prepares cert-manager for this) are therefore not optional but a prerequisite.
+
+### Storage version migration
+
+With the new storage version, the API server writes every **changed** object as `v1beta1`. Objects that have not changed in months still sit in etcd as `v1alpha1`. As long as that is the case, `v1alpha1` must not disappear from the CRD.
+
+Until recently this required the external kube-storage-version-migrator or a script that reads every object and writes it back unchanged. Since Kubernetes 1.37, storage version migration is stable as `storagemigration.k8s.io/v1` and enabled by default:
+
+```yaml
+apiVersion: storagemigration.k8s.io/v1
+kind: StorageVersionMigration
+metadata:
+  name: virtualmachines-v1beta1
+spec:
+  resource:
+    group: compute.example.cloud
+    resource: virtualmachines
+```
+
+```bash
+kubectl apply -f virtualmachines-v1beta1.yaml
+kubectl wait --for=condition=Succeeded storageversionmigration/virtualmachines-v1beta1
+kubectl get crd virtualmachines.compute.example.cloud -o jsonpath='{.status.storedVersions}'
+```
+
+After a successful migration, the CRD's `status.storedVersions` should contain only the new storage version. If `v1alpha1` is still listed, the CRD was changed during the migration and the migration has to run again. Only then is `v1alpha1` set to `served: false` – and only one release later removed from the CRD. The same migration also helps when the encryption-at-rest key is rotated: only rewriting the objects encrypts old ones with the new key.
+
+### The public API does not break
+
+For customers, none of this changes anything. That is why in part 1 a dedicated API sits in front of Kubernetes, and why [part 5](/blog/building-a-cloud-on-kubernetes-public-api) keeps its schema separate from the custom resources. The order of a version change is therefore always the same:
+
+1. Roll out the CRD with both versions; `v1alpha1` remains the storage version.
+2. Roll out the controller with the conversion webhook.
+3. Make `v1beta1` the storage version.
+4. Switch the public API to `v1beta1`. Its public schema stays as it is.
+5. Run the storage version migration, check `storedVersions`.
+6. Set `v1alpha1` to `served: false`, remove it one release later.
+
+Each step can be rolled back on its own. Merging steps loses exactly that property.
+
+## Upgrading Proxmox nodes
+
+### Maintenance mode and HA in Proxmox VE 9.3
+
+Proxmox nodes need kernel and security updates, which means reboots. Proxmox provides a maintenance mode in its HA stack for this:
+
+```bash
+ha-manager crm-command node-maintenance enable pve1-c
+# … apply updates, reboot …
+ha-manager crm-command node-maintenance disable pve1-c
+```
+
+In maintenance mode Proxmox migrates all **HA-managed** guests to other nodes and brings them back once the mode is disabled. The mode survives reboots. Since Proxmox VE 9.3 it can also be set in the web interface under Datacenter → HA; 9.2 brought a dynamic load balancer for HA guests.
+
+The decisive phrase is "HA-managed". All other guests stay on the node. And without maintenance mode the shutdown policy decides: the default `conditional` freezes HA guests on a reboot instead of migrating them.
+
+### Live migration via the API
+
+For everything else there is live migration through the REST API. It is just another task with a UPID – so it fits the pattern from part 2 without changes:
+
+```go
+// Migrate moves a running machine to another node via live migration.
+func (a *Adapter) Migrate(ctx context.Context, id, target string) (driver.Task, error) {
+	node, vmid, err := splitID(id)
+	if err != nil {
+		return driver.Task{}, err
+	}
+	form := url.Values{
+		"target": {target},
+		"online": {"1"}, // live; Proxmox ignores the parameter for stopped VMs
+	}
+	if a.LocalDisks {
+		form.Set("with-local-disks", "1") // take disks on local storage along
+	}
+	var upid string
+	path := fmt.Sprintf("/nodes/%s/qemu/%d/migrate", node, vmid)
+	err = a.call(ctx, http.MethodPost, path, form, &upid)
+	return driver.Task{ID: upid}, err
+}
+```
+
+The `IaaSController` role from part 2 cannot do this yet: migration requires `VM.Migrate`. That privilege belongs in a separate role for a separate token, used only by the maintenance part of the controller. `/nodes/{node}/migrateall` would move all guests of a node at once; individual migrations are better for a controller, because each has its own task, its own event and its own error. Since 9.3 Proxmox also checks before every migration whether the target node can parse the guest's configuration – useful while nodes run different versions during an upgrade.
+
+### What the controller does during maintenance
+
+The real problem is the drift check. During maintenance the actual state changes on purpose: machines change nodes, are locked or get stopped with `freeze`. A controller that sees this as drift fights the maintenance. So it must know when maintenance is happening, and two sources count:
+
+- **A dedicated `NodeMaintenance` resource** that operations creates before the maintenance – the desired state of the maintenance, with a reason and an audit log in Kubernetes.
+- **The maintenance mode in Proxmox**, in case someone sets it directly. `/cluster/ha/status/current` returns an entry of type `lrm` per node with the field `maintenance-requested`.
+
+```go
+// NodeMaintenanceSpec announces maintenance on a hypervisor node.
+type NodeMaintenanceSpec struct {
+	Cluster string `json:"cluster"` // e.g. "pve1"
+	Node    string `json:"node"`
+	Reason  string `json:"reason"`
+	// Move machines without HA off the node via live migration first.
+	// +kubebuilder:default=true
+	// +optional
+	Drain bool `json:"drain,omitempty"`
+}
+```
+
+```go
+// pveBool accepts true/false and 0/1 – Proxmox does not return booleans consistently.
+type pveBool bool
+
+func (b *pveBool) UnmarshalJSON(data []byte) error {
+	s := strings.Trim(string(data), `"`)
+	*b = pveBool(s == "1" || s == "true")
+	return nil
+}
+
+// NodesInMaintenance returns the nodes for which Proxmox knows the HA maintenance mode.
+func (a *Adapter) NodesInMaintenance(ctx context.Context) (map[string]bool, error) {
+	var entries []struct {
+		Type                 string  `json:"type"`
+		Node                 string  `json:"node"`
+		MaintenanceRequested pveBool `json:"maintenance-requested"`
+	}
+	if err := a.call(ctx, http.MethodGet, "/cluster/ha/status/current", nil, &entries); err != nil {
+		return nil, err
+	}
+	nodes := map[string]bool{}
+	for _, e := range entries {
+		if e.Type == "lrm" && bool(e.MaintenanceRequested) {
+			nodes[e.Node] = true
+		}
+	}
+	return nodes, nil
+}
+```
+
+In the reconcile loop the check comes right after `Lookup`, before any correction. For this, `driver.Machine` gains three fields: the `Node`, the config `Lock` from `/cluster/resources` (such as `migrate` or `backup`) and the `HAState`, which is only set for HA-managed machines.
+
+```go
+// Maintenance or a running operation in Proxmox: observe, do not correct.
+if machine.Lock != "" || r.Maintenance.Active(machine.Node) {
+	vm.Status.ProviderID = machine.ID // changes with every migration
+	r.setCondition(&vm, "Maintenance", metav1.ConditionTrue, "NodeMaintenance",
+		fmt.Sprintf("node %s in maintenance or guest locked (%q)", machine.Node, machine.Lock))
+	if err := r.Status().Update(ctx, &vm); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: time.Minute}, nil
+}
+r.clearCondition(&vm, "Maintenance")
+```
+
+`setCondition` and `clearCondition` are the generalised form of `setReady` from part 1: the same logic with `meta.SetStatusCondition`, just with a freely chosen type. That the `providerID` changes is not a problem: `Lookup` searches by the name `k8s-<uid>` across the whole cluster, not by node and VMID. That is exactly why the key has lived in the name since part 2.
+
+A small dedicated controller for `NodeMaintenance` handles the draining: it lists the machines on the node, skips HA resources (Proxmox moves those) and migrates the rest **one after another**, each with a task, an event and `pendingTask`. Once all are gone it sets `Drained=True`. A maintenance run thus becomes a short runbook:
+
+1. Create a `NodeMaintenance` for the node. The controller pauses corrections and migrates machines without HA.
+2. Wait for `Drained=True`.
+3. Enable the Proxmox maintenance mode; Proxmox migrates the HA guests.
+4. Apply updates, reboot, check the node.
+5. Disable maintenance mode, delete the `NodeMaintenance`. The drift check runs again.
+
+## Planned restarts
+
+Part 2 left a problem open: more cores or RAM on a running VM only take effect after a restart unless hotplug is enabled. Proxmox records the change as "pending". The controller from part 2 has a weakness here: `Lookup` reads `maxcpu` and `maxmem` from `/cluster/resources`, i.e. the running configuration. That differs from the spec, the drift check calls `Update` again and writes the same values once more – every five minutes, forever.
+
+The fix: if a machine differs in cores or RAM, the controller asks whether the spec is already pending in Proxmox. The endpoint `/nodes/{node}/qemu/{vmid}/pending` returns every config key with its current and, if present, pending value:
+
+```go
+// PendingChanges returns the config keys that only take effect after a restart.
+func (a *Adapter) PendingChanges(ctx context.Context, id string) ([]string, error) {
+	node, vmid, err := splitID(id)
+	if err != nil {
+		return nil, err
+	}
+	var items []struct {
+		Key     string          `json:"key"`
+		Pending json.RawMessage `json:"pending"` // absent if nothing is pending
+		Delete  int             `json:"delete"`
+	}
+	path := fmt.Sprintf("/nodes/%s/qemu/%d/pending", node, vmid)
+	if err := a.call(ctx, http.MethodGet, path, nil, &items); err != nil {
+		return nil, err
+	}
+	var keys []string
+	for _, it := range items {
+		if len(it.Pending) > 0 || it.Delete > 0 {
+			keys = append(keys, it.Key)
+		}
+	}
+	return keys, nil
+}
+```
+
+The call costs one request per machine, but only runs when the drift check has found a difference anyway. If the change is already pending, the controller writes nothing more and reports it instead:
+
+```go
+if slices.Contains(pending, "cores") || slices.Contains(pending, "memory") {
+	r.setCondition(&vm, "RestartRequired", metav1.ConditionTrue, "PendingConfig",
+		"cores or memory take effect after the next restart")
+	if r.restartAllowed(&vm, time.Now()) {
+		task, err := r.Driver.Reboot(ctx, machine.ID)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.startTask(ctx, &vm, "reboot", task)
+	}
+	if err := r.Status().Update(ctx, &vm); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+}
+```
+
+`Reboot` calls `POST /nodes/{node}/qemu/{vmid}/status/reboot` – according to the Proxmox API a shutdown followed by a start that applies pending changes. A reboot from inside the guest is not enough, because the QEMU process keeps running.
+
+When `restartAllowed` is true is not the controller's decision but the customer's. That is what the `restartPolicy` field from `v1beta1` is for:
+
+- **`Manual`** (default): the controller never restarts on its own. The public API shows `restartRequired: true`, and the customer triggers the restart through a dedicated action. That is explicit consent, with identity and timestamp in the audit log.
+- **`MaintenanceWindow`**: the customer defines a window, say Sundays 02:00 to 04:00 UTC. The controller only restarts inside that window, and only if `RestartRequired` is set.
+
+For the customer a restart is an outage. That they triggered it themselves or allowed it in advance therefore belongs, provably, in the status, the events and the central logging from [part 7](/blog/building-a-cloud-on-kubernetes-observability).
+
+## Scaling
+
+### One list per pass instead of per VM
+
+Part 2 announced that `Lookup` needs a cache once there are many machines. The reason: every reconcile calls `/cluster/resources` and gets **all** VMs of the cluster back to find a single one. With 5,000 machines and a drift check every five minutes, that is about 17 full lists per second – for information that barely changes in that time.
+
+A small cache with a short lifetime and `singleflight` turns this into one list per pass. Concurrent requests share the same call:
+
+```go
+type resourceCache struct {
+	a     *Adapter
+	ttl   time.Duration // e.g. 10 seconds
+	group singleflight.Group
+
+	mu     sync.Mutex
+	byName map[string]resource
+	nodes  map[string]string // node -> status ("online", "offline", …)
+	at     time.Time
+}
+
+func (c *resourceCache) get(ctx context.Context) (map[string]resource, map[string]string, error) {
+	c.mu.Lock()
+	if time.Since(c.at) < c.ttl {
+		defer c.mu.Unlock()
+		return c.byName, c.nodes, nil
+	}
+	c.mu.Unlock()
+
+	_, err, _ := c.group.Do("resources", func() (any, error) {
+		var all []resource // no type filter: VMs and nodes in one call
+		if err := c.a.call(ctx, http.MethodGet, "/cluster/resources", nil, &all); err != nil {
+			return nil, err
+		}
+		byName, nodes := map[string]resource{}, map[string]string{}
+		for _, r := range all {
+			switch {
+			case r.Type == "node":
+				nodes[r.Node] = r.Status
+			case r.Type == "qemu" && r.Template == 0:
+				byName[r.Name] = r
+			}
+		}
+		c.mu.Lock()
+		c.byName, c.nodes, c.at = byName, nodes, time.Now()
+		c.mu.Unlock()
+		return nil, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.byName, c.nodes, nil
+}
+
+func (c *resourceCache) invalidate() {
+	c.mu.Lock()
+	c.at = time.Time{}
+	c.mu.Unlock()
+}
+```
+
+The `resource` type from part 2 gains the fields `Type`, `Lock` and `HAState` for this. One rule about the cache is non-negotiable: **a stale cache must never lead to a `Create`.** Right after a clone the cache does not yet know the new machine; a `Lookup` from the cache would report `ErrNotFound`, and the controller would create a second one. That is why the adapter reads fresh, without the cache, before every `Create`, and invalidates the cache after each of its own writes. The cache is for the drift check, not for decisions that create things.
+
+### MaxConcurrentReconciles and rate limits
+
+`MaxConcurrentReconciles` defaults to 1 in controller-runtime; in part 1 we set it to 4. More workers only help as long as the bottleneck is in the controller. In this architecture it is almost always at Proxmox: its API services have a limited number of worker processes, and clones on the same storage slow each other down.
+
+A refinement of part 1 is due here. It said the default rate limiter caps at 10 items per second overall. That was true for the classic rate limiter from client-go. controller-runtime v0.25 uses the priority queue by default, and its default is only the per-object exponential backoff – without a global limit. So we have to set a limit towards Proxmox ourselves, and in the place where it belongs: the adapter.
+
+```go
+type Adapter struct {
+	// … fields from part 2 …
+	Limiter *rate.Limiter // e.g. rate.NewLimiter(20, 40): 20 requests/s, burst 40
+	Clones  chan struct{} // semaphore: at most n concurrent clones per cluster
+}
+
+func (a *Adapter) call(ctx context.Context, method, path string, form url.Values, out any) error {
+	if err := a.Limiter.Wait(ctx); err != nil {
+		return err
+	}
+	// … as in part 2 …
+}
+```
+
+The numbers are starting points, not recommendations. The right ones come from the metrics in part 7: latency and error rate of the Proxmox calls on one side, `workqueue_depth` and reconcile duration on the other. When Proxmox latency rises, another worker does not help.
+
+### Cells and sharding
+
+When one controller is no longer enough, there are two ways forward. The simpler one follows the failure domains: **one controller deployment per Proxmox cluster.** The public API sets a label such as `compute.example.cloud/cluster: pve1` at placement time, and each controller only watches its own objects:
+
+```go
+mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+	// … as above …
+	LeaderElectionID: "iaas-controller-" + hvCluster + ".example.cloud",
+	Cache: cache.Options{
+		ByObject: map[client.Object]cache.ByObject{
+			&computev1beta1.VirtualMachine{}: {
+				Label: labels.SelectorFromSet(labels.Set{"compute.example.cloud/cluster": hvCluster}),
+			},
+		},
+	},
+})
+```
+
+Each controller then has its own lease, its own cache, its own token and its own rate limit – and a fault in one Proxmox cluster does not slow down the others.
+
+If even that is not enough because a single Proxmox cluster carries a very large number of machines, generic sharding helps. The [kubernetes-controller-sharding](https://github.com/timebertt/kubernetes-controller-sharding) project mentioned in part 1 distributes objects across several active instances via a label. Instead of a leader election, each instance maintains its own lease, watches only its objects and acknowledges moves during rebalancing. It still guarantees that only one instance acts on an object at any time. The rate limit towards Proxmox is then shared by several processes, though, and has to be correspondingly smaller per instance.
+
+A **new cell** is the bigger step. It pays off when etcd approaches the limits from part 1, when a full drift pass takes longer than `RequeueAfter`, when a new site is added – or, usually first, when the failure of one cell would hit more customers than the business can tolerate. New projects then land there. Moving existing projects between cells is a migration with its own plan.
+
+## Failures
+
+### A hypervisor node fails
+
+When a node fails, `/cluster/resources` still lists its guests – their configuration lives in the Proxmox cluster file system – but without a reliable status. The web interface shows the node and its guests greyed out as "unknown". Forum reports also describe the same state occurring when only the status daemon of a node hangs while the VMs keep running normally.
+
+This is the most dangerous moment for a controller. The obvious logic – "machine is not running, so start it" or "machine is gone, so create it" – produces a split brain here: a second machine with the same identity, the same IP, possibly on the same shared storage. The rule is therefore: **Unknown is not a state you react to.** For this, `driver.Machine` replaces the `Running bool` field from part 1 with a `Status` field that has three values: `running`, `stopped` and `unknown`. The adapter sets `unknown` for anything that is not unambiguous – in particular for every machine on a node whose status in the cache is not `online`.
+
+```go
+if machine.Status == driver.StatusUnknown {
+	// We do not know whether the machine is running. So do nothing – just report.
+	r.setCondition(&vm, "Ready", metav1.ConditionUnknown, "NodeUnreachable",
+		fmt.Sprintf("node %s does not report status", machine.Node))
+	if err := r.Status().Update(ctx, &vm); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+}
+```
+
+This also refines part 1. Its drift-correction list said: machine deleted in the hypervisor – create it again. In operation that is too bold. Recreating a machine that has existed before means an empty disk from the image and a new identity inside the guest. That is a destructive correction disguised as a harmless one. The controller therefore only creates while `status.providerID` is empty. If a machine that once existed disappears, it sets `Drifted=True` with the reason `MachineMissing`, writes a warning event and leaves the decision to a human.
+
+```go
+machine, err := r.Driver.Lookup(ctx, key)
+if errors.Is(err, driver.ErrNotFound) && vm.Status.ProviderID != "" {
+	// The machine existed before. Recreating it would mean an empty disk and a new identity.
+	r.setCondition(&vm, "Drifted", metav1.ConditionTrue, "MachineMissing",
+		"machine "+vm.Status.ProviderID+" no longer exists in the hypervisor")
+	r.Recorder.Eventf(&vm, nil, corev1.EventTypeWarning, "MachineMissing", "Reconcile", "%s", vm.Status.ProviderID)
+	if err := r.Status().Update(ctx, &vm); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+}
+```
+
+### Proxmox HA: who steps in when
+
+If a machine is an HA resource, Proxmox takes care of it itself. A node that loses quorum reboots once its watchdog expires – according to the Proxmox documentation after 60 seconds. After that it counts as fenced, and the HA manager starts its guests on other nodes. The documentation gives about two minutes as typical for detection and failover.
+
+For the controller this means: it has nothing to do during that time. The change of node is just a new `providerID`, which `Lookup` finds by name. It only becomes a problem when both want to control the same machine. For HA resources the HA manager therefore decides on start and stop; in that case the controller changes the requested state of the HA resource (`/cluster/ha/resources/{sid}`) instead of starting or stopping the VM directly. In Proxmox that requires `Sys.Console` on `/`, though – a far-reaching privilege that does not belong in the token of the normal reconcile loop but in a separate, more closely monitored one. Whether a machine gets HA is a product decision – for example a dedicated field in the spec and a price of its own.
+
+### Safeguards against mass changes
+
+Individual wrong decisions are annoying. It becomes dangerous when the controller makes the same wrong decision a thousand times: because a Proxmox cluster lost quorum, because the cache came back empty, because a bug in a new version considers every machine drifted.
+
+A **circuit breaker** helps against this, for consequential actions the controller takes on its own – creating, deleting, restarting, stopping as a drift correction:
+
+```go
+var ErrBreakerOpen = errors.New("circuit breaker open: too many automatic changes")
+
+// Breaker counts automatic, consequential actions per cell and stops
+// when there are too many in a time window. It is reset by hand.
+type Breaker struct {
+	Limit  int           // e.g. 20
+	Window time.Duration // e.g. 10 minutes
+
+	mu     sync.Mutex
+	events []time.Time
+	open   bool
+}
+
+func (b *Breaker) Allow(now time.Time) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.open {
+		return ErrBreakerOpen
+	}
+	kept := b.events[:0]
+	for _, t := range b.events {
+		if now.Sub(t) < b.Window {
+			kept = append(kept, t)
+		}
+	}
+	b.events = kept
+	if len(b.events) >= b.Limit {
+		b.open = true // stays open until a human resets it
+		return ErrBreakerOpen
+	}
+	b.events = append(b.events, now)
+	return nil
+}
+```
+
+What matters is **who** triggered an action. If a customer creates 200 machines via Terraform, that is not a fault but business. The breaker therefore only counts corrections, i.e. actions where `vm.Status.ObservedGeneration == vm.Generation`: the spec has not changed, the controller acts on its own initiative. An open breaker sets a metric and raises an alert; customer orders keep flowing.
+
+A second safeguard is cheap: before every write the adapter checks whether the Proxmox cluster is quorate. `/cluster/ha/status/current` returns an entry of type `quorum` for this. Without quorum the controller writes nothing.
+
+### The controller fails
+
+This is the most harmless case, and that is no accident. The machines keep running, because they live in the hypervisor. The public API keeps accepting orders and answers `202 Accepted`. Nothing happens, that is all. When the controller comes back it finds running tasks via `status.pendingTask` and works through whatever has changed – the level-based principle from part 1. For customers, `observedGeneration` lower than `generation` means: accepted, not yet processed. An alert on the age of the oldest unprocessed object says more than one on "pod not ready".
+
+### etcd is gone
+
+If a cell loses its etcd, the desired state of that cell is gone. The machines keep running, but nobody knows any more which machine belongs to whom and what it should look like. Two paths lead back, and they behave differently.
+
+**etcd snapshots** back up the entire state of the cell. Since etcd v3.6 the work is split: `etcdctl` takes the snapshot over the network, `etcdutl` restores it offline.
+
+```bash
+etcdctl --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+  --cert=/etc/kubernetes/pki/etcd/server.crt \
+  --key=/etc/kubernetes/pki/etcd/server.key \
+  snapshot save /backup/cell-a-$(date +%F-%H%M).db
+
+etcdutl snapshot status /backup/cell-a-2026-12-16-0200.db
+etcdutl snapshot restore /backup/cell-a-2026-12-16-0200.db --data-dir /var/lib/etcd-restore
+```
+
+A snapshot contains everything, including the secrets. It is only harmless with encryption at rest – and then only restorable together with the key. So the key belongs in the disaster recovery plan, but not in the same backup.
+
+**[Velero](https://velero.io/)**, currently at version 1.19 and a CNCF sandbox project since March 2026, backs up Kubernetes objects through the API instead of etcd. That is more flexible – individual namespaces, other clusters – but has a consequence for us that you need to know: on restore, Velero strips `metadata.uid` among other fields and resets the status, and the API server always assigns a new UID on create anyway. Our stable key, however, is the UID. After a Velero restore every machine is still called `k8s-<old-uid>`, while the custom resource has a new one – `Lookup` finds nothing, and without precautions the controller creates everything twice.
+
+The precaution is a **recovery mode** that the controller knows via a flag. In this mode it creates nothing, deletes nothing and does not clean up orphans – otherwise the orphan clean-up from part 1 would delete, after its grace period, exactly the machines that matter. Instead it adopts: it looks for the machine whose `description` from part 2 points to the same namespace and name – and, since [part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations), to the same organisation and project. Then it rewrites its name and description to the new UID.
+
+```go
+if errors.Is(err, driver.ErrNotFound) && r.Recovery {
+	// After a restore: find the old machine via its description.
+	// Owner as in part 6: tenant from the labels only the public API may set.
+	owner := driver.Owner{
+		Key:          key,
+		Namespace:    vm.Namespace,
+		Name:         vm.Name,
+		Organization: vm.Labels[cloudmeta.LabelOrganization],
+		Project:      vm.Labels[cloudmeta.LabelProject],
+	}
+	candidates, err := r.Driver.FindByOwner(ctx, owner)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if len(candidates) != 1 {
+		// No candidate or several: do not guess.
+		r.setCondition(&vm, "Adopted", metav1.ConditionFalse, "NoUniqueCandidate",
+			fmt.Sprintf("%d candidates found", len(candidates)))
+		return ctrl.Result{}, r.Status().Update(ctx, &vm)
+	}
+	if err := r.Driver.Adopt(ctx, candidates[0].ID, owner); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.Recorder.Eventf(&vm, nil, corev1.EventTypeNormal, "Adopted", "Recover", "adopted %s", candidates[0].ID)
+	return ctrl.Result{RequeueAfter: time.Second}, nil
+}
+```
+
+`FindByOwner` reads the configuration of every managed VM – expensive, but only in recovery mode. `Adopt` sets a new name and description with a `PUT` on the config, including all lines from part 6. If organisation or project do not match the custom resource's labels, the machine is not a candidate: a restore must never assign one tenant's machine to another. Only when all objects are `Adopted` or have been decided on deliberately does the controller return to normal operation. The description, which in part 2 was mainly meant for humans, thus becomes the way back for the entire desired state.
+
+An etcd snapshot has its pitfalls too. It is the state of last night. Machines created since then are orphans after the restore; deleted ones are back; changed ones are at their old state. A controller that corrects immediately would undo a whole day of changes. That is why it also starts in recovery mode after an etcd restore, writes a report of all differences and leaves the decision to operations. The circuit breaker is the net underneath.
+
+The port has grown in this part. In summary it now looks like this:
+
+```go
+type Driver interface {
+	// from parts 1 and 2
+	Lookup(ctx context.Context, key string) (*Machine, error)
+	Create(ctx context.Context, owner Owner, spec computev1beta1.VirtualMachineSpec) (Task, error)
+	Update(ctx context.Context, id string, spec computev1beta1.VirtualMachineSpec) (Task, error)
+	Delete(ctx context.Context, id string) (Task, error)
+	TaskStatus(ctx context.Context, t Task) (done bool, err error)
+
+	// Day 2
+	Migrate(ctx context.Context, id, target string) (Task, error)
+	Reboot(ctx context.Context, id string) (Task, error)
+	PendingChanges(ctx context.Context, id string) ([]string, error)
+	NodesInMaintenance(ctx context.Context) (map[string]bool, error)
+	FindByOwner(ctx context.Context, owner Owner) ([]*Machine, error)
+	Adopt(ctx context.Context, id string, owner Owner) error
+}
+```
+
+None of these methods knows anything Proxmox-specific. An OpenStack adapter implements the same concepts with its own means.
+
+### VM data: Proxmox Backup Server
+
+etcd and Velero back up what should exist. What lives on the customers' disks, they do not back up. That is the job of [Proxmox Backup Server](https://www.proxmox.com/en/products/proxmox-backup-server/overview), currently at version 4.2: incremental, deduplicated backups, verify jobs that regularly check stored data, and S3 as a target since 4.0.
+
+Backup jobs can be defined per pool in Proxmox; the pool from part 2 covers all machines of the platform. Whether a customer gets backups and for how long is a product decision and belongs in the spec as a field. Since 9.3 Proxmox also refuses to restore a backup over a different guest unless explicitly allowed. For all three layers: a backup is only a backup once the restore has been tested.
+
+## Testing operations
+
+### Injecting failures with the fake adapter
+
+Part 2 named the fake adapter as one benefit of ports & adapters. This is where it pays off. A wrapper around any driver injects failures on purpose:
+
+```go
+// FaultyDriver wraps a driver and injects failures on purpose.
+type FaultyDriver struct {
+	driver.Driver
+
+	mu           sync.Mutex
+	unknownNodes map[string]bool  // node reports no status
+	failNext     map[string]error // operation -> error on the next call
+	lostTasks    bool             // TaskStatus no longer knows any UPID
+}
+
+func (f *FaultyDriver) Lookup(ctx context.Context, key string) (*driver.Machine, error) {
+	m, err := f.Driver.Lookup(ctx, key)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil && f.unknownNodes[m.Node] {
+		cp := *m
+		cp.Status = driver.StatusUnknown
+		return &cp, nil
+	}
+	return m, err
+}
+```
+
+`Create`, `Delete` and `TaskStatus` are wrapped in the same way: first check whether an error is queued for this operation, then pass on to the real driver.
+
+With envtest and the Ginkgo setup that Kubebuilder generates, this turns into tests for exactly the cases that hurt in operation:
+
+```go
+It("does not create a second machine when a node fails", func() {
+	faulty.SetNodeUnknown("pve1-c", true)
+
+	Consistently(fake.Count, 30*time.Second).Should(Equal(1))
+	Eventually(readyStatus(ctx, vmKey)).Should(Equal(metav1.ConditionUnknown))
+})
+```
+
+More cases for this suite: the controller dies between clone and status update. A task disappears. The cache returns an empty list. 50 machines disappear at once, and the circuit breaker must open. A Velero restore assigns new UIDs.
+
+### Game days
+
+The fake adapter tests the controller. Whether the whole system holds – Proxmox HA, alerts, runbooks, the people on call – only a game day shows: a scheduled date on which the team deliberately causes failures in a staging cell with a real Proxmox cluster. Every scenario starts with a hypothesis and ends with a measurement:
+
+- **Hard power-off of a node:** HA guests are back after about two minutes, others show `Ready=Unknown`, nothing is created twice.
+- **Kill the leader** during running clones: takeover in under 15 seconds, no duplicate machine.
+- **etcd from a snapshot** or a **Velero restore** into an empty cell: the difference report is correct, all machines are adopted, none newly created.
+- **Revoke the Proxmox token:** the alerts from part 7 fire, the rotation job from part 2 restores operation.
+
+Whatever goes wrong becomes a test in the fake adapter or a line in the runbook. A game day after which nothing changes was too easy.
+
+## Limits
+
+Not everything in this part is as mature as it sounds.
+
+- **Two automatons, one cluster.** Proxmox HA and the controller both pursue a desired state. The division of labour must stay clean, or they correct against each other.
+- **Recovery is the least tested path.** Adoption and the difference report run once in a real incident, under pressure. Without game days they are theory.
+- **Conversion is code.** Every conversion webhook is a path on which fields can be lost, and a service without which the API server can no longer read.
+- **Restraint has a cost.** A controller that only reports on `Unknown` and `MachineMissing` needs humans who react.
+- **The stable key has a limit.** The UID survives everything except re-creating the object. Putting the key into the spec as an ID of your own avoids that – and makes its uniqueness your own problem.
+
+## Compliance
+
+This part, too, maps onto common controls:
+
+| Measure | ISO/IEC 27001:2022, Annex A | BSI C5:2020 |
+| --- | --- | --- |
+| etcd snapshots per cell, Velero, Proxmox Backup Server with verify jobs | 8.13 Information backup | OPS-06 |
+| Regular restore tests on all three layers | 8.13 Information backup | OPS-08 |
+| Several controller replicas, Proxmox HA, cells as failure domains | 8.14 Redundancy of information processing facilities | – |
+| CRD versions with storage version migration, `NodeMaintenance`, restarts only with consent | 8.32 Change management | DEV-03 |
+| Recovery mode, circuit breaker, game days with documented results | 5.30 ICT readiness for business continuity | BCM-04 |
+
+As in part 2: C5:2026 has since been published, the numbers change, the measures do not. And a table does not replace a disaster recovery plan. It only shows where in the system the evidence is produced.
+
+## What holds the series together
+
+Eight parts, one idea: **the desired state lives in Kubernetes, the world is pulled towards it – and everything that happens along the way is secure and provable.**
+
+- **[Part 1](/blog/kubernetes-controller-golang)** laid down the pattern: public API, custom resources, an IaaS controller that reconciles level-based, finalizers, drift detection and cells as the unit of scale.
+- **[Part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver)** put the hypervisor behind a port: Proxmox as an adapter, asynchronous tasks, the stable key in the VM name and tokens that live in OpenBao and rotate.
+- **[Part 3](/blog/building-a-cloud-on-kubernetes-networks)** added networks and VPCs as resources of their own, with dependencies and Proxmox SDN.
+- **[Part 4](/blog/building-a-cloud-on-kubernetes-zero-trust)** brought zero trust to the infrastructure: workload identities, mTLS and policies all the way to the hypervisor.
+- **[Part 5](/blog/building-a-cloud-on-kubernetes-public-api)** built out the public API: tenants, permissions, quotas and metering – and a public schema that does not change with the custom resources.
+- **[Part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations)** defined which labels and annotations exist and how every object can be traced to its tenant.
+- **[Part 7](/blog/building-a-cloud-on-kubernetes-observability)** made the platform observable, from the API request down to the Proxmox task.
+- **[Part 8](/blog/building-a-cloud-on-kubernetes-day-2-operations)** showed how it stays in operation: upgrades without downtime, maintenance without fighting the drift check, scaling along the failure domains and failures in which the controller would rather report than repair.
+
+Three decisions carry the whole thing. First: **desired state in Kubernetes.** What should run is stated in exactly one place, versioned, authorised and audited; a controller that misses events still loses nothing. Second: **adapters to the hypervisors.** The domain core knows nothing about Proxmox, which is why Proxmox, OpenStack or libvirt can be swapped, replaced by a fake in tests and disrupted on purpose on game days. Third: **security and evidence built in.** Minimal privileges, rotating tokens, mTLS, audit logs, the chain from request to UPID – none of it was retrofitted for an audit; all of it is produced in normal operation.
+
+None of these ideas is new. What is new, at most, is putting them together consistently. Building your own cloud does not mean reinventing the hypervisor. It means building the layer above it so that it still knows what it is doing on day 2 – and on day 1,000.

@@ -85,6 +85,7 @@ const languageAlternates = translation
             },
             article: {
                 publishedTime: entry.data.date.toISOString(),
+                ...(entry.data.updated && { modifiedTime: entry.data.updated.toISOString() }),
             },
         },
         twitter: {

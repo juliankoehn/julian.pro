@@ -1,0 +1,205 @@
+---
+/**
+ * Request-Pfad durch die Public API (Serie „Eine Cloud auf Kubernetes bauen“, Teil 5).
+ * Middlewares in fester Reihenfolge, daneben IAM, Quota-Store und Projekt-Registry,
+ * darunter die Zellen und die Metering-Pipeline zum Billing.
+ */
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "Request-Pfad: von der Public API über Middlewares bis zur Zelle und zum Billing",
+        desc: "Kunden und Tools rufen die Public API auf, die mit OpenAPI 3.1 beschrieben ist. Jeder Request durchläuft fünf Stufen in fester Reihenfolge: Rate Limit, AuthN, AuthZ, Quota und schließlich den Handler mit dem Cell-Router. AuthN prüft das Token gegen den Identity-Service per OIDC. AuthZ fragt den Policy-Service, hier OpenFGA, ob die Beziehung zwischen Nutzer und Projekt die Aktion erlaubt. Die Quota-Stufe reserviert Kerne und RAM im Quota-Store, einer PostgreSQL-Datenbank. Der Handler schlägt in der Projekt-Registry nach, in welcher Zelle das Projekt liegt, und schreibt dort die Custom Resource in die Kubernetes-API. Jede Zelle hat eigene Kubernetes-API, etcd, IaaS-Controller und einen Meter. Der Meter leitet aus Status-Übergängen Usage-Events im CloudEvents-Format ab und schickt sie an den Billing-Service, etwa OpenMeter.",
+        clients: "Kunden & Tools",
+        clientsSub: "Portal · CLI · Terraform",
+        api: "Public API",
+        apiSub: "OpenAPI 3.1 · oapi-codegen",
+        steps: ["1 · Rate Limit", "2 · AuthN: Token prüfen", "3 · AuthZ: Check", "4 · Quota: reservieren", "5 · Handler · Cell-Router"],
+        idp: "Identity-Service",
+        idpSub: "OIDC · JWKS",
+        quota: "Quota-Store",
+        quotaSub: "Postgres · Reservierungen",
+        fga: "Policy-Service",
+        fgaSub: "OpenFGA · ReBAC",
+        reg: "Projekt-Registry",
+        regSub: "Projekt → Zelle",
+        cellA: "Zelle fra1",
+        cellB: "Zelle fra2",
+        cellKube: "Kubernetes-API · etcd",
+        cellCr: "VirtualMachine · ResourceQuota",
+        cellCtrl: "IaaS-Controller · Meter",
+        write: "CR schreiben",
+        usage: "Usage-Events",
+        billing: "Billing-Service",
+        billingSub: "CloudEvents · z. B. OpenMeter",
+    },
+    en: {
+        title: "Request path: from the public API through the middlewares to the cell and to billing",
+        desc: "Customers and tools call the public API, which is described with OpenAPI 3.1. Every request passes five stages in a fixed order: rate limit, AuthN, AuthZ, quota and finally the handler with the cell router. AuthN checks the token against the identity service via OIDC. AuthZ asks the policy service, here OpenFGA, whether the relationship between user and project allows the action. The quota stage reserves cores and memory in the quota store, a PostgreSQL database. The handler looks up in the project registry which cell the project lives in and writes the custom resource to that cell's Kubernetes API. Every cell has its own Kubernetes API, etcd, IaaS controller and a meter. The meter derives usage events in CloudEvents format from status transitions and sends them to the billing service, for example OpenMeter.",
+        clients: "Customers & tools",
+        clientsSub: "Portal · CLI · Terraform",
+        api: "Public API",
+        apiSub: "OpenAPI 3.1 · oapi-codegen",
+        steps: ["1 · Rate limit", "2 · AuthN: verify token", "3 · AuthZ: check", "4 · Quota: reserve", "5 · Handler · cell router"],
+        idp: "Identity service",
+        idpSub: "OIDC · JWKS",
+        quota: "Quota store",
+        quotaSub: "Postgres · reservations",
+        fga: "Policy service",
+        fgaSub: "OpenFGA · ReBAC",
+        reg: "Project registry",
+        regSub: "project → cell",
+        cellA: "Cell fra1",
+        cellB: "Cell fra2",
+        cellKube: "Kubernetes API · etcd",
+        cellCr: "VirtualMachine · ResourceQuota",
+        cellCtrl: "IaaS controller · meter",
+        write: "write CR",
+        usage: "usage events",
+        billing: "Billing service",
+        billingSub: "CloudEvents · e.g. OpenMeter",
+    },
+}[lang];
+
+const id = `papi-${lang}`;
+
+// Middleware-Stufen innerhalb der API-Box: x 280–620, Höhe 46, Abstand 10.
+const stepY = [184, 240, 296, 352, 408];
+
+const arrow = (x1: number, y1: number, x2: number, y2: number, dashed = false) => ({ x1, y1, x2, y2, dashed });
+const arrows = [
+    arrow(450, 80, 450, 112),
+    // AuthN → Identity-Service (links), Quota → Quota-Store (links)
+    arrow(278, 263, 222, 263),
+    arrow(278, 375, 222, 375),
+    // AuthZ → Policy-Service (rechts), Handler → Projekt-Registry (rechts)
+    arrow(622, 319, 668, 319),
+    arrow(622, 431, 668, 431),
+    // Handler → Zellen
+    arrow(420, 476, 262, 536),
+    arrow(480, 476, 638, 536, true),
+    // Zellen → Billing
+    arrow(240, 660, 356, 730),
+    arrow(660, 660, 544, 730),
+];
+---
+
+<figure class="diagram" lang={lang}>
+    <div class="diagram-scroll" tabindex="0" role="region" aria-label={t.title}>
+        <svg viewBox="0 0 890 820" role="img" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+            <title id={`${id}-t`}>{t.title}</title>
+            <desc id={`${id}-d`}>{t.desc}</desc>
+            <defs>
+                <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+                </marker>
+            </defs>
+
+            <g font-family="inherit" fill="var(--ink)">
+                <!-- Kunden -->
+                <rect x="250" y="16" width="400" height="64" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="450" y="45" text-anchor="middle" font-size="19" font-weight="800">{t.clients}</text>
+                <text x="450" y="68" text-anchor="middle" font-size="14" fill="var(--slate)">{t.clientsSub}</text>
+
+                <!-- Public API mit Middleware-Kette -->
+                <rect x="250" y="116" width="400" height="360" rx="6" fill="var(--wash)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="450" y="146" text-anchor="middle" font-size="20" font-weight="800">{t.api}</text>
+                <text x="450" y="168" text-anchor="middle" font-size="14" fill="var(--slate)">{t.apiSub}</text>
+                {
+                    stepY.map((y, i) => (
+                        <g>
+                            <rect x="280" y={y} width="340" height="46" rx="5" fill="var(--signal)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                            <text x="450" y={y + 29} text-anchor="middle" font-size="16" font-weight="800">{t.steps[i]}</text>
+                        </g>
+                    ))
+                }
+
+                <!-- Links: Identity-Service (Höhe AuthN), Quota-Store (Höhe Quota) -->
+                <rect x="16" y="235" width="200" height="56" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="116" y="259" text-anchor="middle" font-size="16" font-weight="800">{t.idp}</text>
+                <text x="116" y="280" text-anchor="middle" font-size="13" fill="var(--slate)">{t.idpSub}</text>
+
+                <rect x="16" y="347" width="200" height="56" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="116" y="371" text-anchor="middle" font-size="16" font-weight="800">{t.quota}</text>
+                <text x="116" y="392" text-anchor="middle" font-size="13" fill="var(--slate)">{t.quotaSub}</text>
+
+                <!-- Rechts: Policy-Service (Höhe AuthZ), Projekt-Registry (Höhe Handler) -->
+                <rect x="674" y="291" width="200" height="56" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="774" y="315" text-anchor="middle" font-size="16" font-weight="800">{t.fga}</text>
+                <text x="774" y="336" text-anchor="middle" font-size="13" fill="var(--slate)">{t.fgaSub}</text>
+
+                <rect x="674" y="403" width="200" height="56" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="774" y="427" text-anchor="middle" font-size="16" font-weight="800">{t.reg}</text>
+                <text x="774" y="448" text-anchor="middle" font-size="13" fill="var(--slate)">{t.regSub}</text>
+
+                <!-- Zellen -->
+                <rect x="60" y="540" width="360" height="120" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="240" y="570" text-anchor="middle" font-size="18" font-weight="800">{t.cellA}</text>
+                <text x="240" y="594" text-anchor="middle" font-size="14">{t.cellKube}</text>
+                <text x="240" y="617" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.cellCr}</text>
+                <text x="240" y="642" text-anchor="middle" font-size="14" fill="var(--slate)">{t.cellCtrl}</text>
+
+                <rect x="470" y="540" width="360" height="120" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2" stroke-dasharray="6 5"></rect>
+                <text x="650" y="570" text-anchor="middle" font-size="18" font-weight="800">{t.cellB}</text>
+                <text x="650" y="594" text-anchor="middle" font-size="14">{t.cellKube}</text>
+                <text x="650" y="617" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.cellCr}</text>
+                <text x="650" y="642" text-anchor="middle" font-size="14" fill="var(--slate)">{t.cellCtrl}</text>
+
+                <!-- Billing -->
+                <rect x="250" y="734" width="400" height="70" rx="6" fill="var(--ink)"></rect>
+                <text x="450" y="764" text-anchor="middle" font-size="19" font-weight="800" fill="var(--paper)">{t.billing}</text>
+                <text x="450" y="788" text-anchor="middle" font-size="14" fill="var(--paper)">{t.billingSub}</text>
+
+                {
+                    arrows.map((a) => (
+                        <line
+                            x1={a.x1}
+                            y1={a.y1}
+                            x2={a.x2}
+                            y2={a.y2}
+                            stroke="var(--ink)"
+                            stroke-width={a.dashed ? 2 : 2.5}
+                            stroke-dasharray={a.dashed ? "6 5" : undefined}
+                            marker-end={`url(#${id}-a)`}
+                        ></line>
+                    ))
+                }
+
+                <!-- Beschriftungen -->
+                <text x="450" y="516" text-anchor="middle" font-size="14" font-weight="700">{t.write}</text>
+                <text x="450" y="702" text-anchor="middle" font-size="14" font-weight="700">{t.usage}</text>
+            </g>
+        </svg>
+    </div>
+    <figcaption>{t.title}</figcaption>
+</figure>
+
+<style>
+    .diagram {
+        margin: 2.5rem 0;
+    }
+
+    .diagram-scroll {
+        overflow-x: auto;
+    }
+
+    .diagram svg {
+        display: block;
+        width: 100%;
+        min-width: 40rem;
+        height: auto;
+        max-width: 46rem;
+        margin-inline: auto;
+    }
+
+    .diagram figcaption {
+        margin-top: 0.75rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+</style>

@@ -53,6 +53,11 @@ const Heading = headingLevel;
                                 )
                             )}
                             <span>{post.topics.slice(0, 3).join(" · ")}</span>
+                            {post.updated && (
+                                <span>
+                                    überarbeitet <time datetime={post.updated.toISOString()}>{formatDate(post.updated)}</time>
+                                </span>
+                            )}
                         </span>
                     </span>
                     <span class="post-time board-meta inline-flex items-center gap-1.5 whitespace-nowrap font-bold">

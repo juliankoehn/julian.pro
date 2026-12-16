@@ -1,0 +1,526 @@
+---
+language: de
+translationKey: cloud-on-kubernetes-4
+series:
+  id: cloud-on-kubernetes
+  part: 4
+title: "Eine Cloud auf Kubernetes bauen, Teil 4: Zero Trust für die Infrastruktur"
+description: "Zero Trust im Provisionierungspfad: kurzlebige, audience-gebundene Workload-Identitäten, mTLS bis vor das Proxmox-API, Default Deny im Cluster-Netz, RBAC nach Least Privilege, Admission Policies und signierte Images."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - security
+  - zero-trust
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes-Logo"
+date: 2026-02-24
+updated: 2026-12-16
+---
+
+import ZeroTrustArchitecture from "../../components/diagrams/zero-trust-architecture.astro";
+
+In [Teil 1](/blog/cloud-auf-kubernetes-bauen-control-plane) haben wir die Control Plane gebaut, in [Teil 2](/blog/cloud-auf-kubernetes-bauen-hypervisor-driver) den Proxmox-Adapter samt Credentials in OpenBao, in [Teil 3](/blog/cloud-auf-kubernetes-bauen-netzwerke) die Netze der Kunden. Die Plattform kann jetzt Maschinen und Netzwerke anlegen, anpassen und abbauen.
+
+Eine Frage haben wir dabei offen gelassen: Wem vertraut die Plattform selbst? Der Controller spricht mit der Kubernetes-API, mit OpenBao und mit Proxmox. Der Rotation-Job legt Tokens an und löscht sie. Bisher schützt diese Wege vor allem eines: Sie laufen im Cluster-Netz und im Rechenzentrum. Wer dort einen Pod übernimmt, steht im selben Netz – und kann es zumindest versuchen.
+
+Dieser Teil schließt diese Lücke. Es geht um Zero Trust für den **Provisionierungspfad**, also um Maschinen, die mit Maschinen sprechen. Zero Trust für Kunden und Admins – Login, Tokens, Permissions – ist Thema von Teil 5. Hier geht es um Workload-Identitäten, mTLS, Network Policies, RBAC und Admission Control, und darum, wie diese Bausteine zusammen eine Kette ergeben, in der jede Verbindung eine geprüfte Identität trägt.
+
+## Was Zero Trust hier bedeutet
+
+Die Referenz ist [NIST SP 800-207](https://csrc.nist.gov/pubs/sp/800/207/final) aus dem August 2020. Der Kern lässt sich in wenigen Sätzen sagen: Es gibt kein implizites Vertrauen aufgrund des Netzwerkstandorts oder des Besitzes eines Systems. Authentication und Authorization finden statt, bevor eine Verbindung zu einer Ressource entsteht – für jede Ressource einzeln, nicht für ein ganzes Netzsegment. Entscheidungen beruhen auf Policies, die mehr kennen als eine IP-Adresse. Und der Zustand wird laufend geprüft, nicht einmal beim Start.
+
+Für Cloud-native Anwendungen hat NIST im September 2023 [SP 800-207A](https://csrc.nist.gov/pubs/sp/800/207/a/final) nachgelegt. Die wichtigste Verschiebung darin: Policies hängen an Identitäten von Services, nicht an IP-Adressen und Subnetzen. Als Beispiel für eine solche Identitätsinfrastruktur nennt das Dokument SPIFFE – dazu gleich mehr.
+
+Übertragen auf unsere Plattform heißt „kein implizites Vertrauen im Cluster-Netz“ konkret:
+
+| Komponente | Identität | Darf sprechen mit | Darf nicht |
+| --- | --- | --- | --- |
+| Public API | ServiceAccount `public-api` | Kubernetes-API, IAM, Billing | OpenBao, Proxmox |
+| IaaS-Controller | ServiceAccount `iaas-controller`, X.509-SVID | Kubernetes-API, OpenBao (lesen), Gateway zu Proxmox | VMs anlegen oder löschen in Kubernetes, Tokens verwalten |
+| OpenBao | eigenes Serverzertifikat | Kubernetes-API (TokenReview) | alles andere |
+| Proxmox-API | Proxmox-CA aus Teil 2 | nimmt nur Verbindungen vom Gateway an | direkt aus dem Cluster erreichbar sein |
+| Rotation-Job | ServiceAccount `iaas-rotator`, X.509-SVID | OpenBao (schreiben), Gateway, nur Pfade unter `/access` | VMs verwalten |
+
+Jede Zeile wird auf mindestens zwei Ebenen durchgesetzt: im Netz (wer erreicht wen?) und über Identität (wer ist das, und darf er das?). Eine Ebene allein reicht nicht. Network Policies kennen nur Adressen, mTLS verhindert keinen Port-Scan.
+
+<ZeroTrustArchitecture lang="de" />
+
+## Workload-Identität
+
+Zero Trust beginnt mit der Frage, wer da eigentlich fragt. Für Menschen gibt es Passwörter, Passkeys und OIDC. Für Workloads braucht es etwas, das ohne gespeichertes Geheimnis auskommt, kurzlebig ist und sich nachweisen lässt. Kubernetes bringt dafür ServiceAccount-Tokens mit, das SPIFFE-Ökosystem X.509- und JWT-SVIDs.
+
+### ServiceAccount-Tokens: projiziert, audience-gebunden, kurzlebig
+
+Seit Jahren bekommt jeder Pod ein **projiziertes** ServiceAccount-Token: ein JWT, das an Pod und ServiceAccount gebunden ist und vom kubelet erneuert wird. Wird der Pod gelöscht, ist das Token ungültig. Drei Eigenschaften sind für Zero Trust entscheidend:
+
+- **Audience.** Das Feld `aud` sagt, für wen das Token bestimmt ist. Ohne Angabe ist das der API-Server. Ein Empfänger muss Tokens ablehnen, die nicht für ihn ausgestellt sind.
+- **Lebensdauer.** `expirationSeconds` ist standardmäßig eine Stunde und mindestens zehn Minuten. Das kubelet erneuert das Token, sobald es älter als 80 Prozent seiner Lebensdauer oder älter als 24 Stunden ist. Anwendungen müssen die Datei also neu lesen und dürfen das Token nicht beim Start cachen.
+- **Bindung.** Das Token gehört zu genau einem Pod. In Audit-Events taucht seit [KEP-4193](https://www.kubernetes.dev/resources/keps/4193/) die ID des Tokens als `authentication.kubernetes.io/credential-id` auf – ein Zugriff lässt sich so einem konkreten Token zuordnen.
+
+In Teil 2 hat sich der Controller mit dem Standard-Token unter `/var/run/secrets/kubernetes.io/serviceaccount/token` bei OpenBao angemeldet. Das funktioniert, hat aber zwei Schwächen. Erstens ist dieses Token für den API-Server bestimmt. Wer es OpenBao gibt, gibt OpenBao ein Token, mit dem man sich auch bei Kubernetes ausweisen kann – und umgekehrt. Zweitens verlängert der API-Server automatisch eingebundene Tokens standardmäßig auf bis zu ein Jahr (`--service-account-extend-token-expiration`), damit alte Clients nicht brechen, die das Token nie neu lesen.
+
+Besser ist ein zweites, eigenes Token nur für OpenBao:
+
+```yaml
+spec:
+  serviceAccountName: iaas-controller
+  containers:
+    - name: manager
+      volumeMounts:
+        - name: openbao-token
+          mountPath: /var/run/secrets/openbao
+          readOnly: true
+  volumes:
+    - name: openbao-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: openbao     # nur für OpenBao gültig
+              expirationSeconds: 600 # das Minimum: zehn Minuten
+              path: token
+```
+
+Auf der Seite von OpenBao bekommt die Rolle aus Teil 2 zwei Parameter dazu. `audience` sorgt dafür, dass OpenBao bei der TokenReview genau diese Audience verlangt. `alias_name_source=serviceaccount_name` macht aus der Identität im Audit-Log `iaas-system/iaas-controller` statt einer UID.
+
+```bash
+bao write auth/kubernetes/role/iaas-controller \
+    bound_service_account_names=iaas-controller \
+    bound_service_account_namespaces=iaas-system \
+    audience=openbao \
+    alias_name_source=serviceaccount_name \
+    token_policies=iaas-controller \
+    token_ttl=5m \
+    token_max_ttl=5m
+```
+
+Im Code ändert sich nur der Pfad. Die `BaoSource` aus Teil 2 liest das Token bei jedem Login neu – das passt zur Rotation durch das kubelet:
+
+```go
+type BaoSource struct {
+	// … Felder aus Teil 2 …
+	TokenPath string // "/var/run/secrets/openbao/token"
+}
+
+// in Get: bei jedem Login frisch lesen, nie cachen
+jwt, err := os.ReadFile(s.TokenPath)
+```
+
+Wer `--service-account-extend-token-expiration` im API-Server abschalten will, sollte vorher prüfen, ob noch Clients veraltete Tokens nutzen. Kubernetes macht solche Zugriffe in Metriken und im Audit-Log sichtbar.
+
+### SPIFFE und SPIRE
+
+ServiceAccount-Tokens sind eine Identität **innerhalb** eines Clusters. Spätestens auf dem Weg zum Hypervisor verlässt der Controller diesen Cluster, und der Empfänger kennt weder TokenReview noch die Signaturschlüssel des API-Servers. Hier setzt [SPIFFE](https://spiffe.io/) an, ein CNCF-Standard für Workload-Identitäten:
+
+- Eine **SPIFFE-ID** ist eine URI wie `spiffe://cell-a.example.cloud/ns/iaas-system/sa/iaas-controller`. Der erste Teil ist die **Trust Domain**, bei uns eine pro Zelle.
+- Ein **SVID** (SPIFFE Verifiable Identity Document) belegt diese ID: als X.509-Zertifikat mit der ID im URI-SAN oder als JWT.
+- Die **Workload API** ist ein lokaler Unix-Socket, über den eine Anwendung ihr SVID und die Trust Bundles abholt – ohne sich vorher authentisieren zu müssen.
+
+[SPIRE](https://github.com/spiffe/spire) ist die Referenzimplementierung, aktuell in Version 1.16.1. Ein SPIRE-Server stellt SVIDs aus, ein Agent auf jedem Node gibt sie an Workloads weiter. Entscheidend ist die **Attestation**: Der Agent weist sich gegenüber dem Server mit einem projizierten ServiceAccount-Token aus (Node-Attestor `k8s_psat`), das der Server per TokenReview prüft. Fragt ein Prozess am Socket nach seinem SVID, ermittelt der Agent über den Kernel, welcher Pod das ist – Namespace, ServiceAccount, Labels – und gibt nur das passende SVID heraus. Kein Geheimnis liegt im Pod, und kein Pod kann sich als ein anderer ausgeben.
+
+X.509-SVIDs leben standardmäßig eine Stunde, JWT-SVIDs fünf Minuten; der Agent erneuert sie vor Ablauf. Welche Pods welche ID bekommen, beschreibt der [spire-controller-manager](https://github.com/spiffe/spire-controller-manager) als Custom Resource:
+
+```yaml
+apiVersion: spire.spiffe.io/v1alpha1
+kind: ClusterSPIFFEID
+metadata:
+  name: iaas-system
+spec:
+  spiffeIDTemplate: "spiffe://{{ .TrustDomain }}/ns/{{ .PodMeta.Namespace }}/sa/{{ .PodSpec.ServiceAccountName }}"
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: iaas-system
+```
+
+Den Socket bekommt der Pod über den SPIFFE-CSI-Treiber als Volume, ohne `hostPath` – das ist auch mit Pod Security „restricted“ erlaubt:
+
+```yaml
+      env:
+        - name: SPIFFE_ENDPOINT_SOCKET
+          value: unix:///spiffe-workload-api/spire-agent.sock
+      volumeMounts:
+        - name: spiffe-workload-api
+          mountPath: /spiffe-workload-api
+          readOnly: true
+  volumes:
+    - name: spiffe-workload-api
+      csi:
+        driver: csi.spiffe.io
+        readOnly: true
+```
+
+Wann was? Für Kubernetes-API und OpenBao im selben Cluster reichen ServiceAccount-Tokens. SPIFFE lohnt sich dort, wo eine Identität den Cluster verlässt: zum Gateway vor Proxmox, zwischen Zellen, später zu Agents in Kunden-VMs.
+
+### Wie OpenBao Workloads erkennt
+
+OpenBao bietet drei Wege, eine Workload zu erkennen. Sie unterscheiden sich vor allem darin, ob ein Token vorzeitig widerrufen werden kann:
+
+- **Kubernetes-Auth** (aus Teil 2): OpenBao fragt per TokenReview beim API-Server nach. Wird der Pod gelöscht, scheitert der nächste Login sofort. Mit `audience` an der Rolle prüft OpenBao jetzt auch, für wen das Token bestimmt ist. Für Workloads im selben Cluster die erste Wahl.
+- **JWT/OIDC-Auth**: OpenBao prüft nur die Signatur des JWT, über OIDC Discovery oder hinterlegte Public Keys. Es gibt keine Rückfrage beim Cluster – ein Token bleibt bis zu seinem Ablauf gültig, auch wenn der Pod längst weg ist. Dafür funktioniert es über Clustergrenzen hinweg und mit JWT-SVIDs aus SPIRE, dessen OIDC Discovery Provider die Schlüssel veröffentlicht. Hier sind kurze TTLs Pflicht.
+- **Cert-Auth**: Der Client meldet sich per mTLS mit einem Zertifikat an. Mit `allowed_uri_sans` lässt sich eine Rolle an eine SPIFFE-ID binden, ein X.509-SVID wird so zum Login.
+
+Eine eigene SPIFFE-Auth-Methode, wie sie Vault Enterprise inzwischen hat, kennt OpenBao bisher nicht. Für unseren Controller bleibt es deshalb bei Kubernetes-Auth mit Audience. Die anderen beiden Wege werden interessant, sobald OpenBao Workloads aus mehreren Zellen bedient.
+
+## mTLS zwischen den Komponenten
+
+Eine Identität nützt wenig, wenn die Verbindung sie nicht trägt. mTLS löst zwei Probleme auf einmal: Beide Seiten weisen sich mit einem Zertifikat aus, und alles dazwischen ist verschlüsselt. Die Frage ist, wer das erledigt – eine Infrastruktur-Schicht oder die Anwendung selbst.
+
+### Im Cluster: ein Service Mesh
+
+Für den Verkehr innerhalb des Clusters gibt es drei ernsthafte Optionen:
+
+- **[Istio](https://istio.io/) im Ambient Mode.** Statt eines Sidecars pro Pod läuft ein **ztunnel** pro Node. Er baut mTLS-Tunnel zwischen Pods auf (HBONE, Port 15008) und leitet die Identität aus dem ServiceAccount ab, im SPIFFE-Format. Ambient ist seit Istio 1.24 GA, aktuell ist 1.32.1. Der ztunnel setzt L4-AuthorizationPolicies durch – Principals, Namespaces, Ports, IP-Blöcke. Für L7-Regeln wie Pfade oder Methoden braucht es zusätzlich einen Waypoint-Proxy.
+- **[Linkerd](https://linkerd.io/).** Sidecars, automatisches mTLS zwischen allen Pods im Mesh, schlank und bewährt. Seit 2.19 standardmäßig mit Post-Quantum-Schlüsselaustausch, aktuell ist 2.20. Ein Haken: Das Open-Source-Projekt liefert keine Stable-Releases mehr, sondern Edge-Releases; stabile Artefakte kommen von Anbietern wie Buoyant.
+- **Cilium.** Die SPIRE-basierte „Mutual Authentication“ war nie über Beta hinaus und ist in Cilium 1.20 als deprecated markiert. Der Nachfolger ist eine Integration von ztunnel, aktuell ebenfalls Beta. Wichtig für die Planung: Weil der Verkehr verschlüsselt ist, bevor er den Pod verlässt, greifen L4-Policies von Cilium dann nur noch auf den HBONE-Port.
+
+Für die Plattform fällt die Wahl auf Istio Ambient: kein Sidecar im Controller-Pod, keine Neustarts beim Mesh-Upgrade, und die L4-Policies reichen für die Regeln aus der Tabelle oben. Die OpenBao-Policy sieht so aus:
+
+```yaml
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: openbao-clients
+  namespace: openbao
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: openbao
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - cluster.local/ns/iaas-system/sa/iaas-controller
+              - cluster.local/ns/iaas-system/sa/iaas-rotator
+      to:
+        - operation:
+            ports: ["8200"]
+```
+
+Weil die Regel nur Principals erlaubt, fällt Klartext von Pods außerhalb des Mesh automatisch heraus – ohne Zertifikat gibt es keinen Principal. Die Raft-Verbindungen zwischen den OpenBao-Pods brauchen eine eigene Regel.
+
+OpenBao spricht trotzdem weiterhin selbst TLS. Das Mesh ersetzt keine Ende-zu-Ende-Verschlüsselung bis in den Prozess, es ergänzt sie um eine geprüfte Identität auf Netzebene.
+
+### Zum Hypervisor: mTLS in Go mit go-spiffe
+
+Proxmox liegt außerhalb des Mesh. Und Proxmox kann keine Client-Zertifikate prüfen: Das API kennt Tickets und API-Tokens, aber keine Authentisierung per TLS-Client-Zertifikat. Die Konfiguration von `pveproxy` bietet stattdessen eine IP-basierte Zugriffsliste.
+
+Daraus folgt die Architektur: Das Proxmox-API hängt in einem eigenen **Management-Netz**. Davor steht ein **mTLS-Gateway**, etwa Envoy, das als einziger Weg dorthin führt. Es prüft die SPIFFE-ID des Aufrufers, reicht die Anfrage an `pveproxy` weiter und prüft dabei das Zertifikat von Proxmox gegen die Cluster-CA aus Teil 2. `pveproxy` selbst nimmt nur noch Verbindungen vom Gateway an:
+
+```bash
+# /etc/default/pveproxy auf jedem Proxmox-Node
+LISTEN_IP="10.20.0.21"                         # nur auf dem Management-Interface
+ALLOW_FROM="10.20.0.10,10.20.0.11,10.20.0.21-10.20.0.29"  # Gateways und die Cluster-Nodes
+DENY_FROM="all"
+POLICY="allow"
+```
+
+Die Nodes des Proxmox-Clusters stehen mit auf der Liste, weil Proxmox Aufrufe für einen anderen Node an dessen `pveproxy` weiterleitet. Für Admins kommt ein Jump-Host dazu, der selbst nur mit MFA erreichbar ist.
+
+Im Controller wird aus dem `http.Client` des Adapters ein mTLS-Client. [go-spiffe](https://github.com/spiffe/go-spiffe) (aktuell v2.11) holt das SVID über die Workload API, erneuert es im Hintergrund und prüft auf der Gegenseite nicht den Hostnamen, sondern die SPIFFE-ID:
+
+```go
+import (
+	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"github.com/spiffe/go-spiffe/v2/spiffetls/tlsconfig"
+	"github.com/spiffe/go-spiffe/v2/workloadapi"
+)
+
+// SVID und Trust Bundle kommen vom SPIRE-Agent; die Adresse steht in SPIFFE_ENDPOINT_SOCKET.
+// NewX509Source wartet, bis das erste SVID da ist, und hält es danach aktuell.
+source, err := workloadapi.NewX509Source(ctx)
+if err != nil {
+	setupLog.Error(err, "unable to obtain X.509-SVID")
+	os.Exit(1)
+}
+defer source.Close()
+
+gatewayID := spiffeid.RequireFromString("spiffe://cell-a.example.cloud/mgmt/pve-gateway")
+httpClient := &http.Client{
+	Timeout: 30 * time.Second,
+	Transport: &http.Transport{
+		// Eigene SVID vorzeigen, auf der Gegenseite genau eine Identität akzeptieren.
+		TLSClientConfig: tlsconfig.MTLSClientConfig(source, source, tlsconfig.AuthorizeID(gatewayID)),
+		// Verbindungen nicht ewig offen halten: Jeder neue Handshake prüft die Identität erneut.
+		IdleConnTimeout: 90 * time.Second,
+	},
+}
+
+adapter := &proxmox.Adapter{
+	BaseURL: "https://pve-gw.mgmt.example.cloud:8443/api2/json",
+	HTTP:    httpClient,
+	// … Node, Template, Pool und Creds wie in Teil 2 …
+}
+```
+
+Damit verschiebt sich die TLS-Prüfung aus Teil 2: Der Controller prüft nicht mehr die Proxmox-CA, sondern die SPIFFE-ID des Gateways. Die Proxmox-CA liegt jetzt beim Gateway.
+
+Auf der Seite des Gateways sind zwei Dinge entscheidend: Ein Client-Zertifikat ist Pflicht, und es wird nur eine Liste bekannter SPIFFE-IDs akzeptiert. SVID und Trust Bundle bekommt Envoy per SDS direkt vom SPIRE-Agent auf dem Gateway-Host:
+
+```yaml
+transport_socket:
+  name: envoy.transport_sockets.tls
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+    require_client_certificate: true
+    common_tls_context:
+      tls_certificate_sds_secret_configs:
+        - name: "spiffe://cell-a.example.cloud/mgmt/pve-gateway"
+          # sds_config: gRPC-Cluster zum Socket des SPIRE-Agents
+      combined_validation_context:
+        default_validation_context:
+          match_typed_subject_alt_names:
+            - san_type: URI
+              matcher: { exact: "spiffe://cell-a.example.cloud/ns/iaas-system/sa/iaas-controller" }
+            - san_type: URI
+              matcher: { exact: "spiffe://cell-a.example.cloud/ns/iaas-system/sa/iaas-rotator" }
+        validation_context_sds_secret_config:
+          name: "spiffe://cell-a.example.cloud"
+          # sds_config: wie oben
+```
+
+Weil das Gateway die Identität kennt, kann es auch Pfade einschränken. Mit dem RBAC-Filter von Envoy darf der Controller alles unter `/api2/json/nodes` und `/api2/json/cluster`, aber nichts unter `/api2/json/access`. Der Rotation-Job darf genau umgekehrt nur dort hinein. Das ist redundant, weil die Proxmox-Rollen aus Teil 2 dasselbe regeln – und genau das ist die Idee: Ein Fehler in einer ACL öffnet noch keinen Weg.
+
+Der Proxmox-Token bleibt. mTLS beweist, **welche Workload** fragt. Der Token beweist, **welche Rechte** sie in Proxmox hat. Das Gateway reicht den `Authorization`-Header unverändert durch und schreibt ihn nicht ins Log.
+
+## Network Policies: Default Deny
+
+Identität ist die feine Ebene, das Netz die grobe. Beide werden gebraucht: Eine Network Policy verhindert, dass ein kompromittierter Pod das Gateway überhaupt erreicht – auch wenn er kein gültiges Zertifikat hat und nur nach Schwachstellen im TLS-Stack sucht.
+
+Jeder Namespace der Plattform beginnt mit einem Default Deny in beide Richtungen:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: iaas-system
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+```
+
+Danach wird freigegeben, was die Tabelle oben erlaubt. Für den Controller ist das eine kurze **Egress-Allowlist**: DNS, der API-Server, OpenBao und das Gateway. Mit einer reinen Kubernetes-NetworkPolicy ist ausgerechnet der API-Server unbequem – er ist kein Pod, man muss seine Adressen als `ipBlock` eintragen. Cilium kennt dafür die Entität `kube-apiserver`:
+
+```yaml
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: iaas-controller-egress
+  namespace: iaas-system
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: iaas-controller
+  egress:
+    # DNS
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: UDP }
+            - { port: "53", protocol: TCP }
+    # Kubernetes-API
+    - toEntities: [kube-apiserver]
+    # OpenBao – 15008 ist der HBONE-Port von Istio Ambient
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: openbao
+            app.kubernetes.io/name: openbao
+      toPorts:
+        - ports:
+            - { port: "8200", protocol: TCP }
+            - { port: "15008", protocol: TCP }
+    # mTLS-Gateway im Management-Netz
+    - toCIDR: ["10.20.0.10/32", "10.20.0.11/32"]
+      toPorts:
+        - ports:
+            - { port: "8443", protocol: TCP }
+```
+
+Zwei Stolpersteine mit Istio Ambient: Zwischen Pods im Mesh läuft der Verkehr über Port 15008, Policies auf den Anwendungsport allein blockieren ihn. Und Health Probes des kubelet kommen mit Ambient von den Link-Local-Adressen `169.254.7.127` beziehungsweise `fd16:9254:7127:1337:ffff:ffff:ffff:ffff`; eine Ingress-Policy muss sie per `ipBlock` erlauben. Istio umgeht Network Policies nie, es braucht nur passende Regeln.
+
+Auf der anderen Seite gehört zu jeder Egress-Regel die passende Ingress-Regel: OpenBao nimmt nur aus `iaas-system` an, das Gateway nur aus dem Pod-Netz der Zelle, Proxmox nur vom Gateway. Und das Management-Netz ist mehr als ein Subnetz – ein eigenes VLAN mit Firewall an der Grenze, das aus dem Kunden-Netz aus Teil 3 nicht geroutet wird.
+
+## Least Privilege in Kubernetes
+
+Netz und Identität regeln, wer wen erreicht. Innerhalb der Kubernetes-API entscheidet RBAC, was ein ServiceAccount darf – und Admission Control, ob eine Änderung zulässig ist.
+
+### RBAC mit Kubebuilder-Markern
+
+Das Kubebuilder-Scaffold aus Teil 1 gibt dem Controller großzügige Rechte: `get;list;watch;create;update;patch;delete` auf seine Ressourcen. Der Controller legt aber keine `VirtualMachine` an und löscht keine – das tun die Public API und die Garbage Collection. Er liest, pflegt den Finalizer und schreibt den Status:
+
+```go
+// Lesen und den Finalizer pflegen – aber weder anlegen noch löschen.
+// +kubebuilder:rbac:groups=compute.example.cloud,resources=virtualmachines,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=compute.example.cloud,resources=virtualmachines/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=compute.example.cloud,resources=virtualmachines/finalizers,verbs=update
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+```
+
+Dasselbe Muster gilt für `Network` und `VPC`. `make manifests` erzeugt daraus die ClusterRole. Bemerkenswert ist, was fehlt: keine Rechte auf `secrets`, weil der Proxmox-Token aus OpenBao kommt und nie zu einem Kubernetes-Secret wird. Die Rechte für Leader Election liegen getrennt in einer Role im eigenen Namespace.
+
+Ein Detail zu Events: Kubebuilder 4.16 erzeugt einen Recorder für die neue Events-API (`events.k8s.io`). Teil 2 nutzt ihn bereits. Wer noch den älteren, inzwischen deprecated Recorder aus `GetEventRecorderFor` verwendet, braucht dieselben Rechte auf `events` in der Core-Gruppe.
+
+Eine Lücke bleibt: `update` auf die Ressource erlaubt auch Änderungen an der Spec. RBAC kann nicht zwischen Feldern unterscheiden. Dafür gibt es Admission Policies.
+
+### ValidatingAdmissionPolicy
+
+Seit Kubernetes 1.30 ist die **ValidatingAdmissionPolicy** GA. Regeln werden in CEL geschrieben und direkt im API-Server ausgewertet – ohne Webhook, der ausfallen kann. Zwei Regeln für unsere Plattform: Nur die Public API legt Maschinen an, und nur sie ändert die Spec. Der Controller darf die Ressource weiterhin aktualisieren, solange die Spec gleich bleibt:
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: vm-spec-from-public-api
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["compute.example.cloud"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["virtualmachines"]
+  variables:
+    - name: isPublicAPI
+      expression: "request.userInfo.username == 'system:serviceaccount:iaas-api:public-api'"
+  validations:
+    - expression: "request.operation != 'CREATE' || variables.isPublicAPI"
+      message: "VirtualMachines are created by the public API only"
+    - expression: "request.operation != 'UPDATE' || variables.isPublicAPI || object.spec == oldObject.spec"
+      message: "only the public API may change the spec"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: vm-spec-from-public-api
+spec:
+  policyName: vm-spec-from-public-api
+  validationActions: [Deny, Audit]
+```
+
+Die Regel betrifft nur die Ressource selbst, nicht das Status-Subresource – der Controller schreibt seinen Status also ungehindert. `Audit` schreibt jede Ablehnung zusätzlich ins Audit-Log.
+
+Warum zusätzlich zu RBAC? RBAC ist additiv. Eine einzige zu breite ClusterRole, die irgendwann jemand bindet, und ein weiterer Account darf Maschinen anlegen. Die Policy gilt unabhängig von Rollen, auch für Admins mit `kubectl`. Wer sie umgehen will, muss sie löschen – und das steht im Audit-Log.
+
+### Pod Security „restricted“
+
+Alle Namespaces der Plattform laufen mit dem Pod Security Standard **restricted**: kein Root, keine Privilege Escalation, alle Capabilities gedroppt, Seccomp-Profil `RuntimeDefault`. Das Deployment-Scaffold von Kubebuilder setzt die nötigen Felder bereits.
+
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: iaas-system
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    istio.io/dataplane-mode: ambient
+```
+
+Das ist keine Zero-Trust-Maßnahme im engeren Sinn. Aber sie begrenzt, was ein Angreifer mit einem übernommenen Pod anfangen kann – etwa, ob er an den Socket des SPIRE-Agents eines anderen Pods kommt oder den Node übernimmt.
+
+### Signierte Images
+
+Die beste Workload-Identität hilft nichts, wenn im Pod `iaas-controller` fremder Code läuft. Zero Trust gilt deshalb auch für die Supply Chain: Der Cluster startet nur Images, deren Signatur er geprüft hat.
+
+Signiert wird in der CI mit [cosign](https://github.com/sigstore/cosign) (aktuell v3.1) im **Keyless-Verfahren**: Die CI weist sich per OIDC aus, Fulcio stellt ein kurzlebiges Zertifikat aus, die Signatur landet im Transparenz-Log Rekor. Es gibt keinen Signaturschlüssel, der verloren gehen kann.
+
+Geprüft wird bei der Admission. Zwei Projekte bieten sich an: der [policy-controller](https://github.com/sigstore/policy-controller) von Sigstore (aktuell v0.15.1) mit seiner `ClusterImagePolicy`, oder [Kyverno](https://kyverno.io/) (aktuell 1.20) mit der `ImageValidatingPolicy`. Kyverno lohnt sich, wenn man es ohnehin für weitere Policies nutzt:
+
+```yaml
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: iaas-signed-images
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  matchImageReferences:
+    - glob: "registry.example.cloud/iaas/*"
+  attestors:
+    - name: ci
+      cosign:
+        keyless:
+          identities:
+            - subject: "https://github.com/example-cloud/iaas-controller/.github/workflows/release.yaml@refs/tags/*"
+              issuer: "https://token.actions.githubusercontent.com"
+        ctlog:
+          url: "https://rekor.sigstore.dev"
+  validations:
+    - expression: >-
+        images.containers.map(image, verifyImageSignatures(image, [attestors.ci])).all(e, e > 0)
+      message: "image is not signed by the release pipeline"
+```
+
+Die Regel prüft nicht nur, ob ein Image signiert ist, sondern **von wem**: von genau diesem Release-Workflow, ausgelöst durch einen Tag. Ein Entwickler-Laptop kann keine passende Signatur erzeugen.
+
+## Kontinuierlich prüfen statt einmal vertrauen
+
+Zero Trust ist kein Zustand, der beim Start hergestellt wird. Jeder Nachweis läuft ab, und jeder Zugriff wird neu geprüft. Für die Plattform ergibt sich folgendes Bild:
+
+| Nachweis | Gültig für | Lebensdauer |
+| --- | --- | --- |
+| ServiceAccount-Token mit `aud: openbao` | OpenBao | 10 Minuten, das kubelet erneuert nach 8 |
+| OpenBao-Token | einen Pfad in KV v2 | 5 Minuten |
+| X.509-SVID aus SPIRE | Gateway | 1 Stunde (Default), der Agent erneuert vorher |
+| Istio-Workload-Zertifikat | Pods im Mesh | standardmäßig 24 Stunden |
+| Proxmox-Token | Proxmox-API, Pool der Plattform | 14 Tage, Rotation aus Teil 2 |
+
+Drei Prinzipien stecken dahinter:
+
+- **Kurze Lebensdauer.** Ein gestohlener Nachweis ist nach Minuten oder Stunden wertlos, nicht nach Monaten.
+- **Eine Audience pro Token.** Jedes Token gilt für genau einen Empfänger. Ein OpenBao-Token öffnet keine Tür bei Kubernetes, ein SVID für das Gateway keine bei OpenBao.
+- **Prüfung bei jedem Zugriff.** Der Controller meldet sich spätestens nach einer Minute neu bei OpenBao an, und OpenBao fragt dabei per TokenReview, ob es den Pod noch gibt. Beim mTLS gilt die Prüfung pro Verbindung, nicht pro Request – deshalb der `IdleConnTimeout` im Go-Code. Der Proxmox-Token geht dagegen mit jedem einzelnen Request mit.
+
+Damit wird auch die Audit-Kette aus Teil 2 länger – und belastbarer, weil an jedem Glied eine kryptografisch geprüfte Identität steht:
+
+1. **Kubernetes-Audit-Log:** Die Public API (`system:serviceaccount:iaas-api:public-api`) hat die `VirtualMachine` angelegt. Die Zugriffe des Controllers tragen die `credential-id` seines Tokens.
+2. **OpenBao-Audit:** `iaas-system/iaas-controller` hat sich angemeldet und den Proxmox-Token gelesen.
+3. **Access-Log des Gateways:** Die SPIFFE-ID des Controllers hat `POST /api2/json/nodes/pve1/qemu/9000/clone` aufgerufen, mit Status und Dauer – ohne `Authorization`-Header.
+4. **Task-Log von Proxmox:** Der Token `iaas-controller@pve!ctrl-20261216` hat den Task mit dieser UPID ausgelöst.
+
+In Teil 7 verbindet Tracing diese vier Einträge zu einem Trace.
+
+## Grenzen
+
+Zero Trust macht eine Plattform sicherer, aber nicht einfacher. Einige Punkte sollte man vorher kennen:
+
+- **Mehr kritische Systeme.** SPIRE wird zur Abhängigkeit für den Weg zum Hypervisor. Fällt der SPIRE-Server aus, laufen die X.509-SVIDs nach einer Stunde ab, und der Controller erreicht Proxmox nicht mehr. SPIRE braucht deshalb Hochverfügbarkeit, Monitoring und einen Alert, lange bevor SVIDs auslaufen. Dasselbe gilt für Admission-Webhooks wie Kyverno: Mit `failurePolicy: Fail` startet bei einem Ausfall kein neuer Pod mehr. `kube-system` und der Namespace von Kyverno selbst gehören deshalb ausgenommen.
+- **Overhead.** Ein Mesh kostet CPU, Speicher und etwas Latenz. Ambient ist hier deutlich günstiger als Sidecars, aber nicht kostenlos. Für den Provisionierungspfad mit wenigen Requests pro Sekunde ist das unkritisch, für den Datenpfad der Kunden-VMs wäre es eine andere Rechnung – dort ist das Mesh aber auch nicht im Spiel.
+- **Zwei Identitätssysteme.** Istio stellt eigene Zertifikate aus, SPIRE ebenfalls. Das sind zwei CAs und zwei Trust Domains. Istio dokumentiert eine Integration mit SPIRE als Identitätsquelle, allerdings für Sidecars und Gateways, nicht für den Ambient Mode. Wer nur eine CA will, muss heute auf Ambient verzichten oder eine der beiden Seiten selbst bauen.
+- **Secret Zero.** Irgendwo beginnt jedes Vertrauen. Hier sind es der Signaturschlüssel des API-Servers für ServiceAccount-Tokens, die Node-Attestation von SPIRE, die Unseal-Keys von OpenBao und die Proxmox-CA, die man in Teil 2 einmal auf sicherem Weg geholt hat. Besonders heikel ist der Gateway-Host: Er läuft nicht in Kubernetes, sein SPIRE-Agent braucht eine andere Attestation. Ein Join-Token ist genau das Geheimnis, das man loswerden wollte; besser sind TPM-basierte Attestation oder ein Zertifikat, das bei der Provisionierung des Hosts entsteht. Zero Trust beseitigt Vertrauen nicht, es reduziert es auf wenige, gut geschützte Anker.
+- **Policies brauchen Pflege.** Jede neue Abhängigkeit des Controllers – ein zweiter Proxmox-Cluster, ein Metrik-Endpunkt – braucht eine neue Regel in Network Policy, AuthorizationPolicy und Gateway. Das gehört in denselben Review wie der Code. Wer Policies neben dem Code in Git hält und per GitOps ausrollt, merkt fehlende Regeln in der Staging-Zelle statt in der Produktion.
+
+## Compliance von Anfang an
+
+Wie in Teil 2 lassen sich die Maßnahmen auf gängige Kontrollen abbilden. Die Grundlage für das Modell selbst ist NIST SP 800-207; für die Nachweise im Audit zählen ISO/IEC 27001 und C5:
+
+| Maßnahme | ISO/IEC 27001:2022, Anhang A | BSI C5:2020 |
+| --- | --- | --- |
+| Workload-Identität pro Komponente, audience-gebundene, kurzlebige Tokens, SVIDs | 8.5 Sichere Authentifizierung | IDM-09 |
+| RBAC nach Least Privilege, ValidatingAdmissionPolicy | 5.15 Zugangssteuerung, 8.3 Informationszugangsbeschränkung | IDM-01 |
+| mTLS zwischen allen Komponenten, auch intern | 8.24 Verwendung von Kryptographie | CRY-02 |
+| Default Deny, Egress-Allowlist, AuthorizationPolicies | 8.20 Netzwerksicherheit, 8.22 Trennung von Netzwerken | COS-02, COS-03 |
+| Eigenes Management-Netz, Gateway, `pveproxy` nur vom Gateway | 8.22 Trennung von Netzwerken | COS-05 |
+| Pod Security „restricted“ | 8.9 Konfigurationsmanagement | – |
+| Signierte Images, Prüfung bei der Admission | 5.21 Informationssicherheit in der IKT-Lieferkette | DEV-09 |
+
+Zwei Anmerkungen zu C5:2020. CRY-02 verlangt im Basiskriterium starke Verschlüsselung und Authentisierung für Kundendaten über öffentliche Netze; das Zusatzkriterium dehnt das auf **alle** Daten aus. mTLS im Cluster erfüllt genau dieses Zusatzkriterium. Und COS-05 verlangt eigene, getrennte Netze für die Administration der Infrastruktur – das Management-Netz vor Proxmox ist die direkte Umsetzung. Im Nachfolger C5:2026 ändern sich die Nummern, nicht die Maßnahmen.
+
+## Wie es weitergeht
+
+Die Plattform vertraut jetzt keinem Netz mehr, sondern nur noch geprüften Identitäten – vom Pod bis vor das Proxmox-API. Was noch fehlt, ist die Tür nach außen: die Public API, über die Kunden ihre Maschinen bestellen.
+
+- **Teil 5** widmet sich der Public API: Tenants, Permissions, Quotas und Metering – und damit Zero Trust für Menschen und ihre Tokens.
+- **[Teil 6](/blog/cloud-auf-kubernetes-bauen-labels-annotations)** legt fest, welche Labels und Annotations es gibt, wer sie setzen darf und wie ein Admin mit `kubectl` herausfindet, welchem Tenant ein Objekt gehört – bis hinunter zur VM in Proxmox.
+- **Teil 7** macht die Plattform beobachtbar: strukturierte Logs, Metriken des Controllers, Tracing vom API-Request bis zum Proxmox-Task und Alerts, die auf Symptome statt auf Ursachen zielen.
+- **Teil 8** geht in den Betrieb (Day 2): Upgrades, geplante Neustarts, Sharding und was passiert, wenn ein Hypervisor ausfällt.

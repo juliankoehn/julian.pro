@@ -15,7 +15,8 @@ author: "Julian Köhn"
 image:
   url: "../../assets/images/kubernetes.jpg"
   alt: "Kubernetes logo"
-date: 2026-12-16
+date: 2025-11-11
+updated: 2026-12-16
 ---
 
 import IaasArchitecture from "../../components/diagrams/iaas-architecture.astro";
@@ -34,7 +35,7 @@ This first part describes the architecture and builds the core: an IaaS controll
 
 From top to bottom there are four layers:
 
-1. **Public API.** Customers, a portal, a CLI or Terraform talk to a dedicated API service. Its interface is described with OpenAPI: what a virtual machine looks like, what a network looks like, how a virtual private cloud is defined. The service runs inside the Kubernetes cluster. Authentication, authorization, quotas and metering are middlewares every request passes through. The decisions themselves are made by separate services next to it: an identity service (AuthN) checks who is asking, for example via OIDC and tokens. A policy service (AuthZ) decides whether they are allowed to, using roles and policies. Together they form the IAM. To start with, this can be a single service; with a serious IAM concept it pays to split them, because identities and permissions evolve independently. The metering middleware sends usage events to a billing service.
+1. **Public API.** Customers, a portal, a CLI or Terraform talk to a dedicated API service. Its interface is described with OpenAPI: what a virtual machine looks like, what a network looks like, how a virtual private cloud is defined. The service runs inside the Kubernetes cluster. Authentication, authorization, quotas and metering are middlewares every request passes through. The decisions themselves are made by separate services next to it: an identity service (AuthN) checks who is asking, for example via OIDC and tokens. A policy service (AuthZ) decides whether they are allowed to, using roles and policies. Together they form the IAM. To start with, this can be a single service; with a serious IAM concept it pays to split them, because identities and permissions evolve independently. The metering middleware counts API calls; the actual usage – which machine ran how long with how many cores – is derived from status transitions by a dedicated meter controller and sent as usage events to a billing service ([part 5](/blog/building-a-cloud-on-kubernetes-public-api)).
 2. **Custom resources.** The API translates every order into a custom resource – a `VirtualMachine`, a `Network`, a `VPC` – and writes it to the Kubernetes API. The desired state lives in its `spec` field.
 3. **IaaS controller.** The controller watches these resources. It compares the desired with the actual state and applies the difference. It writes the actual state back to the `status` field.
 4. **Hypervisor.** Behind a driver interface sit the actual systems: Proxmox, OpenStack, libvirt. The controller does not know which one it is talking to.
@@ -65,7 +66,7 @@ Reconciliation works in both directions. On **build-up** the controller creates 
 
 **Teardown** is harder. When a customer deletes a `VirtualMachine`, the custom resource must not disappear until the machine is really gone from the hypervisor. That is what finalizers are for: an entry in `metadata.finalizers` that stops Kubernetes from deleting the object for good. Kubernetes only sets a `deletionTimestamp`; the controller sees it, cleans up in the hypervisor – machine, disks, IP addresses – and only then removes its finalizer. Without finalizers you get orphaned VMs that cost money and that nobody sees any more.
 
-Dependencies between resources are handled by `ownerReferences`: when a `VPC` is deleted, Kubernetes garbage collection removes its `Network` objects and their machines – and each of them passes through its own finalizer. Teardown happens in the right order without anyone writing a deletion script.
+Dependencies between resources are handled by `ownerReferences`: when a `VPC` is deleted with foreground deletion, Kubernetes garbage collection first removes its `Network` objects and their machines – and each of them passes through its own finalizer. Teardown happens in the right order without anyone writing a deletion script. Whether a deletion may cascade or is refused while machines are still attached is a deliberate choice – [part 3](/blog/building-a-cloud-on-kubernetes-networks) shows both ways.
 
 ### Drift is detected and corrected
 
@@ -77,14 +78,14 @@ What the correction looks like depends on the deviation:
 
 - **Machine stopped but should be running:** start it.
 - **Cores or memory changed by hand:** reset to the spec.
-- **Machine deleted in the hypervisor:** create it again – the stable key shows that it is missing.
+- **Machine deleted in the hypervisor:** if it was never fully created, the controller creates it again – the stable key shows that it is missing. If it had already run, its data is gone with it. Then the controller reports the drift instead of quietly putting an empty machine in its place ([part 8](/blog/building-a-cloud-on-kubernetes-day-2-operations)).
 - **Machine with our key but no custom resource:** an orphan. It is torn down after a grace period.
 
 Not every correction should run automatically. Anything that can destroy data, such as shrinking a disk or rebuilding a machine, is better only reported: through a condition like `Drifted=True` with a reason, plus an alert. A human then decides.
 
 ### Retrying without repeating yourself
 
-The hypervisor is unreachable right now? The controller puts the item back into its work queue and tries again later, with growing intervals: client-go's default queue waits 5 milliseconds after the first failure and doubles up to 1,000 seconds, capped at 10 items per second overall. Any given resource is only ever processed by one worker at a time. Nobody has to write their own retry logic.
+The hypervisor is unreachable right now? The controller puts the item back into its work queue and tries again later, with growing intervals: the default rate limiter waits 5 milliseconds after the first failure and doubles up to 1,000 seconds. There is no global cap on calls to the hypervisor – that belongs in the adapter ([part 8](/blog/building-a-cloud-on-kubernetes-day-2-operations)). Any given resource is only ever processed by one worker at a time. Nobody has to write their own retry logic.
 
 ### Status everyone can read
 
@@ -375,7 +376,7 @@ components:
         network: { type: string }
 ```
 
-For every call the API checks who is asking and whether they are allowed to, whether the project's quota suffices – and then creates the custom resource in the project's namespace. A `GET` reads the resource's status and translates it into the public shape. The API derives metering from status transitions: from when did a machine run, and with how many cores? That data lands in a separate store, not in etcd.
+For every call the API checks who is asking and whether they are allowed to, whether the project's quota suffices – and then creates the custom resource in the project's namespace. A `GET` reads the resource's status and translates it into the public shape. Metering is derived from status transitions: from when did a machine run, and with how many cores? That data lands in a separate store, not in etcd.
 
 That the public interface and the custom resource are two different schemas is intentional. The internal resource can grow from `v1alpha1` to `v1` without anything changing for customers.
 
@@ -387,5 +388,6 @@ This part built the control plane. The next parts fill it in:
 - **Part 3** adds networks and virtual private clouds as resources of their own – with dependencies, `ownerReferences` and Proxmox SDN.
 - **Part 4** brings zero trust to the infrastructure: every component has its own workload identity, talks only over mTLS and only to what a policy allows – inside the cluster too, all the way to the hypervisor.
 - **Part 5** is about the public API: tenants, permissions, quotas and metering.
-- **Part 6** makes the platform observable: structured logs, controller metrics, tracing from the API request down to the Proxmox task, and alerts that target symptoms rather than causes.
-- **Part 7** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.
+- **[Part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations)** defines which labels and annotations exist, who may set them, and how an admin finds out with `kubectl` which tenant an object belongs to – all the way down to the VM in Proxmox.
+- **Part 7** makes the platform observable: structured logs, controller metrics, tracing from the API request down to the Proxmox task, and alerts that target symptoms rather than causes.
+- **Part 8** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.

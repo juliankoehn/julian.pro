@@ -1,0 +1,179 @@
+---
+/**
+ * Weg der Tenant-Metadaten (Serie „Eine Cloud auf Kubernetes bauen“, Teil 6).
+ * Die Public API setzt die Labels, eine ValidatingAdmissionPolicy schützt sie,
+ * Namespace und Custom Resources tragen sie, der Controller kopiert sie in die
+ * Beschreibung der Proxmox-VM, und Teil 7 reichert Signale damit an.
+ */
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "Tenant-Metadaten: von der Public API über Namespace und Custom Resources bis zur Proxmox-VM",
+        desc: "Die Public API setzt beim Anlegen die Tenant-Labels und verwirft Kunden-Keys unter reservierten Präfixen. Eine ValidatingAdmissionPolicy im API-Server der Zelle lässt Tenant-Labels nur vom ServiceAccount der Public API setzen und macht sie danach unveränderlich. In der Zelle tragen sowohl der Namespace des Projekts als auch jede Custom Resource – VPC, Network und VirtualMachine – die Labels tenant.example.cloud/organization und tenant.example.cloud/project; die VirtualMachine trägt zusätzlich compute.example.cloud/cluster. Admins fragen sie mit kubectl über Label-Selektoren und Label-Spalten ab. Der IaaS-Controller liest die Labels und schreibt Organisation und Projekt als IDs in die Beschreibung der Proxmox-VM, die k8s-<uid> heißt und nur das Tag k8s-managed trägt. Außerhalb der Zelle nutzt die Observability-Pipeline aus Teil 7 die Namespace-Labels, um Logs, Traces und Events mit Organisation und Projekt anzureichern.",
+        api: "Public API",
+        apiSub: "setzt Tenant-Labels · verwirft Kunden-Keys",
+        vap: "ValidatingAdmissionPolicy",
+        vapSub: "nur public-api setzt · danach unveränderlich",
+        cell: "Zelle fra1 · Kubernetes-API",
+        ns: "Namespace p-7f3k2m",
+        cr: "VPC · Network · VirtualMachine",
+        admin: "Admin: kubectl -l · -L",
+        adminSub: "Wem gehört was?",
+        ctrl: "IaaS-Controller",
+        ctrlSub: "liest Labels · schreibt description",
+        obs: "Teil 7: Anreicherung",
+        obsSub1: "Logs · Traces · Events",
+        obsSub2: "Namespace → Organisation, Projekt",
+        vm: "Proxmox-VM k8s-<uid>",
+    },
+    en: {
+        title: "Tenant metadata: from the public API through namespace and custom resources down to the Proxmox VM",
+        desc: "On creation, the public API sets the tenant labels and rejects customer keys under reserved prefixes. A ValidatingAdmissionPolicy in the cell's API server lets only the public API's service account set tenant labels and makes them immutable afterwards. Inside the cell, both the project's namespace and every custom resource – VPC, Network and VirtualMachine – carry the labels tenant.example.cloud/organization and tenant.example.cloud/project; the VirtualMachine additionally carries compute.example.cloud/cluster. Admins query them with kubectl using label selectors and label columns. The IaaS controller reads the labels and writes organisation and project as IDs into the description of the Proxmox VM, which is named k8s-<uid> and carries only the tag k8s-managed. Outside the cell, the observability pipeline from part 7 uses the namespace labels to enrich logs, traces and events with organisation and project.",
+        api: "Public API",
+        apiSub: "sets tenant labels · rejects customer keys",
+        vap: "ValidatingAdmissionPolicy",
+        vapSub: "only public-api sets · then immutable",
+        cell: "Cell fra1 · Kubernetes API",
+        ns: "Namespace p-7f3k2m",
+        cr: "VPC · Network · VirtualMachine",
+        admin: "Admin: kubectl -l · -L",
+        adminSub: "Who owns what?",
+        ctrl: "IaaS controller",
+        ctrlSub: "reads labels · writes description",
+        obs: "Part 7: enrichment",
+        obsSub1: "logs · traces · events",
+        obsSub2: "namespace → organisation, project",
+        vm: "Proxmox VM k8s-<uid>",
+    },
+}[lang];
+
+const id = `meta-${lang}`;
+const mono = "ui-monospace, SFMono-Regular, Menlo, monospace";
+
+const arrow = (x1: number, y1: number, x2: number, y2: number) => ({ x1, y1, x2, y2 });
+const arrows = [
+    // API → Admission
+    arrow(450, 92, 450, 124),
+    // Admission → Namespace (links) und Custom Resources (rechts)
+    arrow(400, 184, 236, 263),
+    arrow(500, 184, 664, 263),
+    // Admin fragt den Namespace ab
+    arrow(230, 392, 230, 373),
+    // Custom Resources → Controller
+    arrow(660, 368, 660, 387),
+    // Controller → Proxmox-VM
+    arrow(660, 448, 660, 505),
+    // Zelle → Anreicherung (Teil 7)
+    arrow(230, 470, 230, 505),
+];
+---
+
+<figure class="diagram" lang={lang}>
+    <div class="diagram-scroll" tabindex="0" role="region" aria-label={t.title}>
+        <svg viewBox="0 0 890 616" role="img" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+            <title id={`${id}-t`}>{t.title}</title>
+            <desc id={`${id}-d`}>{t.desc}</desc>
+            <defs>
+                <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+                </marker>
+            </defs>
+
+            <g font-family="inherit" fill="var(--ink)">
+                <!-- Public API -->
+                <rect x="250" y="16" width="400" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="450" y="47" text-anchor="middle" font-size="19" font-weight="800">{t.api}</text>
+                <text x="450" y="72" text-anchor="middle" font-size="14" fill="var(--slate)">{t.apiSub}</text>
+
+                <!-- Admission -->
+                <rect x="250" y="128" width="400" height="56" rx="5" fill="var(--signal)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="450" y="152" text-anchor="middle" font-size="16" font-weight="800">{t.vap}</text>
+                <text x="450" y="173" text-anchor="middle" font-size="13">{t.vapSub}</text>
+
+                <!-- Zelle -->
+                <rect x="16" y="220" width="858" height="250" rx="6" fill="var(--wash)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="450" y="249" text-anchor="middle" font-size="18" font-weight="800">{t.cell}</text>
+
+                <!-- Namespace mit Labels -->
+                <rect x="40" y="268" width="380" height="100" rx="5" fill="var(--signal)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="230" y="296" text-anchor="middle" font-size="16" font-weight="800">{t.ns}</text>
+                <text x="230" y="322" text-anchor="middle" font-size="13" font-weight="700" font-family={mono}>tenant.example.cloud/organization</text>
+                <text x="230" y="345" text-anchor="middle" font-size="13" font-weight="700" font-family={mono}>tenant.example.cloud/project</text>
+
+                <!-- Custom Resources mit Labels -->
+                <rect x="470" y="268" width="380" height="100" rx="5" fill="var(--signal)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="660" y="296" text-anchor="middle" font-size="16" font-weight="800">{t.cr}</text>
+                <text x="660" y="322" text-anchor="middle" font-size="13" font-weight="700" font-family={mono}>tenant.example.cloud/*</text>
+                <text x="660" y="345" text-anchor="middle" font-size="13" font-weight="700" font-family={mono}>+ compute.example.cloud/cluster</text>
+
+                <!-- Admin -->
+                <rect x="40" y="392" width="380" height="56" rx="5" fill="var(--paper)" stroke="var(--ink)" stroke-width="2"></rect>
+                <text x="230" y="416" text-anchor="middle" font-size="15" font-weight="800">{t.admin}</text>
+                <text x="230" y="437" text-anchor="middle" font-size="13" fill="var(--slate)">{t.adminSub}</text>
+
+                <!-- Controller -->
+                <rect x="470" y="392" width="380" height="56" rx="5" fill="var(--paper)" stroke="var(--ink)" stroke-width="2"></rect>
+                <text x="660" y="416" text-anchor="middle" font-size="15" font-weight="800">{t.ctrl}</text>
+                <text x="660" y="437" text-anchor="middle" font-size="13" fill="var(--slate)">{t.ctrlSub}</text>
+
+                <!-- Teil 7 -->
+                <rect x="40" y="510" width="380" height="90" rx="6" fill="var(--ink)"></rect>
+                <text x="230" y="537" text-anchor="middle" font-size="17" font-weight="800" fill="var(--paper)">{t.obs}</text>
+                <text x="230" y="561" text-anchor="middle" font-size="13" fill="var(--paper)">{t.obsSub1}</text>
+                <text x="230" y="583" text-anchor="middle" font-size="13" fill="var(--paper)">{t.obsSub2}</text>
+
+                <!-- Proxmox-VM -->
+                <rect x="470" y="510" width="380" height="90" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="660" y="537" text-anchor="middle" font-size="17" font-weight="800">{t.vm}</text>
+                <text x="660" y="561" text-anchor="middle" font-size="13" font-weight="700" font-family={mono}>tags: k8s-managed</text>
+                <text x="660" y="583" text-anchor="middle" font-size="13" font-weight="700" font-family={mono}>description: organization, project</text>
+
+                {
+                    arrows.map((a) => (
+                        <line
+                            x1={a.x1}
+                            y1={a.y1}
+                            x2={a.x2}
+                            y2={a.y2}
+                            stroke="var(--ink)"
+                            stroke-width="2.5"
+                            marker-end={`url(#${id}-a)`}
+                        ></line>
+                    ))
+                }
+            </g>
+        </svg>
+    </div>
+    <figcaption>{t.title}</figcaption>
+</figure>
+
+<style>
+    .diagram {
+        margin: 2.5rem 0;
+    }
+
+    .diagram-scroll {
+        overflow-x: auto;
+    }
+
+    .diagram svg {
+        display: block;
+        width: 100%;
+        min-width: 40rem;
+        height: auto;
+        max-width: 46rem;
+        margin-inline: auto;
+    }
+
+    .diagram figcaption {
+        margin-top: 0.75rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+</style>

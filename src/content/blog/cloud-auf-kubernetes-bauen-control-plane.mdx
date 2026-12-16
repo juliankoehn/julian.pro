@@ -15,7 +15,8 @@ author: "Julian Köhn"
 image:
   url: "../../assets/images/kubernetes.jpg"
   alt: "Kubernetes-Logo"
-date: 2026-12-16
+date: 2025-11-11
+updated: 2026-12-16
 ---
 
 import IaasArchitecture from "../../components/diagrams/iaas-architecture.astro";
@@ -34,7 +35,7 @@ Dieser erste Teil beschreibt die Architektur und baut den Kern: einen IaaS-Contr
 
 Von oben nach unten sind es vier Schichten:
 
-1. **Public API.** Kunden, ein Portal, eine CLI oder Terraform sprechen mit einem eigenen API-Service. Sein Interface ist mit OpenAPI beschrieben: wie eine virtuelle Maschine aussieht, wie ein Netzwerk, wie eine Virtual Private Cloud. Der Service läuft im Kubernetes-Cluster. Authentication, Authorization, Quotas und Metering sind Middlewares, die jeden Request durchläuft. Die Entscheidungen selbst treffen eigene Services daneben: Ein Identity-Service (AuthN) prüft, wer fragt – etwa per OIDC und Tokens. Ein Policy-Service (AuthZ) entscheidet, ob er das darf – über Rollen und Policies. Beide zusammen bilden das IAM. Für den Anfang kann das ein einziger Service sein; mit einem ernsthaften IAM-Konzept lohnt es sich, sie zu trennen, weil sich Identitäten und Berechtigungen unabhängig voneinander entwickeln. Die Metering-Middleware schickt Usage-Events an einen Billing-Service.
+1. **Public API.** Kunden, ein Portal, eine CLI oder Terraform sprechen mit einem eigenen API-Service. Sein Interface ist mit OpenAPI beschrieben: wie eine virtuelle Maschine aussieht, wie ein Netzwerk, wie eine Virtual Private Cloud. Der Service läuft im Kubernetes-Cluster. Authentication, Authorization, Quotas und Metering sind Middlewares, die jeden Request durchläuft. Die Entscheidungen selbst treffen eigene Services daneben: Ein Identity-Service (AuthN) prüft, wer fragt – etwa per OIDC und Tokens. Ein Policy-Service (AuthZ) entscheidet, ob er das darf – über Rollen und Policies. Beide zusammen bilden das IAM. Für den Anfang kann das ein einziger Service sein; mit einem ernsthaften IAM-Konzept lohnt es sich, sie zu trennen, weil sich Identitäten und Berechtigungen unabhängig voneinander entwickeln. Die Metering-Middleware zählt API-Aufrufe; den eigentlichen Verbrauch – welche Maschine lief wie lange mit wie vielen Kernen – ermittelt ein eigener Meter-Controller aus den Status-Änderungen und schickt ihn als Usage-Events an einen Billing-Service ([Teil 5](/blog/cloud-auf-kubernetes-bauen-public-api)).
 2. **Custom Resources.** Die API übersetzt jeden Request in eine Custom Resource – eine `VirtualMachine`, ein `Network`, eine `VPC` – und schreibt sie in die Kubernetes-API. Dort liegt der Desired State im Feld `spec`.
 3. **IaaS-Controller.** Der Controller beobachtet diese Ressourcen. Er vergleicht Desired State und Actual State und setzt die Differenz um. Den Actual State schreibt er in das Feld `status` zurück.
 4. **Hypervisor.** Hinter einem Driver-Interface stecken die eigentlichen Systeme: Proxmox, OpenStack, libvirt. Der Controller weiß nicht, mit welchem er spricht.
@@ -65,7 +66,7 @@ Reconciliation gilt in beide Richtungen. Beim **Aufbau** legt der Controller an,
 
 Der **Abbau** ist schwieriger. Löscht ein Kunde eine `VirtualMachine`, darf die Custom Resource erst verschwinden, wenn die Maschine im Hypervisor wirklich weg ist. Dafür gibt es Finalizer: einen Eintrag in `metadata.finalizers`, der Kubernetes am endgültigen Löschen hindert. Kubernetes setzt nur einen `deletionTimestamp`, der Controller sieht das, räumt im Hypervisor auf – Maschine, Disks, IP-Adressen – und entfernt erst danach seinen Finalizer. Ohne Finalizer entstehen verwaiste VMs, die Geld kosten und die niemand mehr sieht.
 
-Abhängigkeiten zwischen Ressourcen regeln `ownerReferences`: Wird eine `VPC` gelöscht, entfernt die Garbage Collection von Kubernetes ihre `Network`-Objekte und deren Maschinen – und jede davon läuft dabei durch ihren eigenen Finalizer. Der Abbau geschieht also in der richtigen Reihenfolge, ohne dass jemand ein Löschskript schreibt.
+Abhängigkeiten zwischen Ressourcen regeln `ownerReferences`: Wird eine `VPC` mit Foreground Deletion gelöscht, entfernt die Garbage Collection von Kubernetes zuerst ihre `Network`-Objekte und deren Maschinen – und jede davon läuft dabei durch ihren eigenen Finalizer. Der Abbau geschieht also in der richtigen Reihenfolge, ohne dass jemand ein Löschskript schreibt. Ob ein Löschen kaskadieren darf oder abgelehnt wird, solange noch Maschinen hängen, ist eine bewusste Entscheidung – [Teil 3](/blog/cloud-auf-kubernetes-bauen-netzwerke) zeigt beide Wege.
 
 ### Drift wird erkannt und korrigiert
 
@@ -77,14 +78,14 @@ Wie die Korrektur aussieht, hängt von der Abweichung ab:
 
 - **Maschine gestoppt, soll aber laufen:** starten.
 - **Kerne oder RAM von Hand geändert:** auf die Spec zurücksetzen.
-- **Maschine im Hypervisor gelöscht:** neu anlegen – der stabile Key zeigt, dass sie fehlt.
+- **Maschine im Hypervisor gelöscht:** Wurde sie nie fertig angelegt, legt der Controller sie neu an – der stabile Key zeigt, dass sie fehlt. Lief sie schon einmal, verschwinden mit ihr auch Daten. Dann meldet der Controller den Drift, statt still eine leere Maschine hinzustellen ([Teil 8](/blog/cloud-auf-kubernetes-bauen-day-2-operations)).
 - **Maschine mit unserem Key, aber ohne Custom Resource:** ein Orphan. Er wird nach einer Grace Period abgebaut.
 
 Nicht jede Korrektur sollte automatisch laufen. Was Daten zerstören kann, etwa eine Disk verkleinern oder eine Maschine neu aufsetzen, meldet der Controller besser nur: über eine Condition wie `Drifted=True` mit Grund und einen Alert. Ein Mensch entscheidet dann.
 
 ### Retries ohne eigene Retry-Logik
 
-Der Hypervisor ist gerade nicht erreichbar? Der Controller legt den Request zurück in seine Work Queue und versucht es später mit Exponential Backoff: Der Default Rate Limiter in client-go wartet beim ersten Fehler 5 Millisekunden und verdoppelt bis zu 1000 Sekunden, gedeckelt bei insgesamt 10 Items pro Sekunde. Eine bestimmte Ressource bearbeitet immer nur ein Worker zur selben Zeit. Niemand muss eigene Retry-Logik schreiben.
+Der Hypervisor ist gerade nicht erreichbar? Der Controller legt den Request zurück in seine Work Queue und versucht es später mit Exponential Backoff: Der Default Rate Limiter wartet beim ersten Fehler 5 Millisekunden und verdoppelt bis zu 1000 Sekunden. Eine globale Obergrenze für Aufrufe an den Hypervisor gibt es dabei nicht – die gehört in den Adapter ([Teil 8](/blog/cloud-auf-kubernetes-bauen-day-2-operations)). Eine bestimmte Ressource bearbeitet immer nur ein Worker zur selben Zeit. Niemand muss eigene Retry-Logik schreiben.
 
 ### Status, den jeder lesen kann
 
@@ -375,7 +376,7 @@ components:
         network: { type: string }
 ```
 
-Für jeden Aufruf prüft die API, wer fragt und ob er das darf, ob die Quota des Projekts reicht – und legt dann im Namespace des Projekts die Custom Resource an. Ein `GET` liest den Status der Ressource und übersetzt ihn in die öffentliche Form. Das Metering leitet die API aus den Status-Änderungen ab: Ab wann lief eine Maschine mit wie vielen Kernen? Diese Daten landen in einem eigenen Store, nicht in etcd.
+Für jeden Aufruf prüft die API, wer fragt und ob er das darf, ob die Quota des Projekts reicht – und legt dann im Namespace des Projekts die Custom Resource an. Ein `GET` liest den Status der Ressource und übersetzt ihn in die öffentliche Form. Das Metering entsteht aus den Status-Änderungen: Ab wann lief eine Maschine mit wie vielen Kernen? Diese Daten landen in einem eigenen Store, nicht in etcd.
 
 Dass das Public Interface und die Custom Resource zwei verschiedene Schemata sind, ist Absicht. So kann die interne Ressource von `v1alpha1` zu `v1` wachsen, ohne dass sich für Kunden etwas ändert.
 
@@ -387,5 +388,6 @@ Dieser Teil hat die Control Plane aufgebaut. Die nächsten Teile füllen sie:
 - **Teil 3** ergänzt Netzwerke und Virtual Private Clouds als eigene Ressourcen – mit Abhängigkeiten, `ownerReferences` und Proxmox SDN.
 - **Teil 4** bringt Zero Trust in die Infrastruktur: Jede Komponente hat eine eigene Workload-Identität, spricht nur per mTLS und nur mit dem, was eine Policy erlaubt – auch innerhalb des Clusters und bis zum Hypervisor.
 - **Teil 5** widmet sich der Public API: Tenants, Permissions, Quotas und Metering.
-- **Teil 6** macht die Plattform beobachtbar: strukturierte Logs, Metriken des Controllers, Tracing vom API-Request bis zum Proxmox-Task und Alerts, die auf Symptome statt auf Ursachen zielen.
-- **Teil 7** geht in den Betrieb (Day 2): Upgrades, geplante Neustarts, Sharding und was passiert, wenn ein Hypervisor ausfällt.
+- **[Teil 6](/blog/cloud-auf-kubernetes-bauen-labels-annotations)** legt fest, welche Labels und Annotations es gibt, wer sie setzen darf und wie ein Admin mit `kubectl` herausfindet, welchem Tenant ein Objekt gehört – bis hinunter zur VM in Proxmox.
+- **Teil 7** macht die Plattform beobachtbar: strukturierte Logs, Metriken des Controllers, Tracing vom API-Request bis zum Proxmox-Task und Alerts, die auf Symptome statt auf Ursachen zielen.
+- **Teil 8** geht in den Betrieb (Day 2): Upgrades, geplante Neustarts, Sharding und was passiert, wenn ein Hypervisor ausfällt.

@@ -1,0 +1,827 @@
+---
+language: en
+translationKey: cloud-on-kubernetes-5
+series:
+  id: cloud-on-kubernetes
+  part: 5
+title: "Building a cloud on Kubernetes, part 5: The public API"
+description: "A public API in front of the cells: contract-first with OpenAPI 3.1 and oapi-codegen, organisations and projects, OIDC and OpenFGA as middlewares, quotas with reservations and metering from status transitions as CloudEvents."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+  - security
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes logo"
+date: 2026-03-31
+updated: 2026-12-16
+---
+
+import PublicApiRequestPath from "../../components/diagrams/public-api-request-path.astro";
+
+In [part 1](/blog/kubernetes-controller-golang) the public API was the top layer in the picture: a dedicated service with an OpenAPI spec, middlewares for authentication, authorization, quotas and metering, and custom resources in Kubernetes behind it. Since then we have built everything below it – the controller, the [Proxmox adapter](/blog/building-a-cloud-on-kubernetes-hypervisor-driver), [networks and VPCs](/blog/building-a-cloud-on-kubernetes-networks) and, in [part 4](/blog/building-a-cloud-on-kubernetes-zero-trust), an infrastructure in which every component has its own workload identity and only talks to what a policy allows.
+
+The public API is what customers see of all this. It decides who may order anything at all, how much, in which project and in which cell – and it delivers the numbers that become an invoice at the end of the month. Mistakes here are not an operational hiccup; they are a security incident or a wrong invoice.
+
+This part builds the API in Go: contract-first with OpenAPI 3.1, a resource model of organisations and projects, asynchronous semantics with `202 Accepted`, idempotency keys and ETags, plus middlewares for AuthN, AuthZ and quotas. At the end there is a meter that derives usage events from status transitions.
+
+## The resource model: organisation, project, namespace
+
+A tenant, for us, is an **organisation**: a customer with a contract, a billing address and users. Below it sit **projects**. A project is the unit almost everything hangs on:
+
+- **Isolation.** Every project gets exactly one Kubernetes namespace, for example `p-7f3k2m`. All of the project's custom resources live there, and only there.
+- **Quotas.** Limits apply per project, optionally also per organisation.
+- **Permissions.** Roles are granted on an organisation or a project, not on individual machines.
+- **Billing.** Every usage event carries organisation and project.
+
+The namespace name is an internal ID, not a customer name. Kubernetes allows at most 63 characters in DNS label form for namespaces, customer names contain umlauts and spaces, and above all renaming a project should not move anything in the cells. The API attaches organisation and project as labels to the namespace and to every custom resource: `tenant.example.cloud/organization` and `tenant.example.cloud/project`. The meter reads them later without having to ask a database.
+
+Organisations, projects and memberships do not live in etcd but in the API's own database, the **project registry**. It spans all cells, changes rarely and has to be transactional – three reasons that spoke against custom resources in part 1.
+
+### A project lives in exactly one cell
+
+We know the cells from part 1: one control plane with its own API server, its own etcd and its own controller per region or availability zone. When a project is created, the API picks a cell – by the region the customer wants and by free capacity – and creates the namespace there. The assignment is stored in the project registry and does not change afterwards.
+
+Every request that concerns a project therefore goes to exactly one cell. The **cell router** is correspondingly simple: a map from cell name to a controller-runtime client, each authenticated against its cell's API server with its own workload identity from part 4.
+
+```go
+type Project struct {
+	ID           string // e.g. "7f3k2m"
+	Organization string
+	Namespace    string // "p-7f3k2m"
+	Cell         string // "fra1"
+}
+```
+
+A project bound to exactly one cell is a deliberate restriction. A VPC spanning two cells, or moving a project to another cell, is not provided for. If you need that, build it as an operation of its own – with its own state, not as a side effect of routing.
+
+## Contract-first with OpenAPI 3.1
+
+The API is derived from its specification, not the other way round. The OpenAPI file is the contract with customers, portal, CLI and Terraform provider; server code, client SDKs and documentation are generated from it. Changes to the contract are therefore visible and reviewable before a line of Go is written.
+
+We use **OpenAPI 3.1**. Version 3.1 aligned the schema with JSON Schema 2020-12: `nullable` is gone, replaced by `type: [string, "null"]`, plus `const` and `examples`. OpenAPI 3.2 has existed since September 2025, now as 3.2.1. For a new API 3.2 would be an option; tooling support for 3.1 is much broader, though, and nothing in this part needs 3.2.
+
+An excerpt – extended compared with part 1 by an idempotency key, a Location header and an error format:
+
+```yaml
+openapi: 3.1.1
+info:
+  title: Example Cloud Compute API
+  version: 1.0.0
+paths:
+  /v1/projects/{project}/virtual-machines:
+    post:
+      operationId: createVirtualMachine
+      parameters:
+        - $ref: "#/components/parameters/Project"
+        - name: Idempotency-Key
+          in: header
+          schema: { type: string, maxLength: 255 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VirtualMachineCreate" }
+      responses:
+        "202":
+          description: Request accepted
+          headers:
+            Location:
+              required: true
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Operation" }
+        default:
+          description: Error
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+components:
+  parameters:
+    Project:
+      name: project
+      in: path
+      required: true
+      schema: { type: string, pattern: "^[a-z0-9]{6,32}$" }
+  schemas:
+    VirtualMachineCreate:
+      type: object
+      additionalProperties: false
+      required: [cores, memoryMiB, image]
+      properties:
+        displayName: { type: string, maxLength: 128 }
+        cores: { type: integer, format: int32, minimum: 1, maximum: 64 }
+        memoryMiB: { type: integer, format: int32, minimum: 512 }
+        image: { type: string, examples: ["debian-13"] }
+        network: { type: [string, "null"] }
+        powerState: { type: string, enum: [running, stopped], default: running }
+    Operation:
+      type: object
+      required: [id, self, target, done]
+      properties:
+        id: { type: string }
+        self: { type: string }
+        target: { type: string }
+        done: { type: boolean }
+```
+
+### Why the public schema is not the CRD schema
+
+In part 1 we noted that the public interface and the custom resource are two different schemas. Here it shows how different:
+
+- **Different names and values.** Publicly the state is `running` or `stopped`, in the spec `Running` or `Stopped`. Publicly there is a `displayName` with arbitrary characters; the custom resource's name is an ID assigned by the API.
+- **Different fields.** Namespace, UID, finalizers, conditions, `pendingTask` – customers see none of it. Conversely, the public resource has a `state` field that does not exist as such in the custom resource; the API derives it from the conditions.
+- **A different schema dialect.** CRDs validate with a *structural* schema, a subset of OpenAPI v3.0 with Kubernetes extensions such as `x-kubernetes-list-type`. A 3.1 schema with `type: [string, "null"]` cannot simply be copied in.
+- **A different life cycle.** The custom resource may grow from `v1alpha1` to `v1`, with a conversion webhook and storage migration. The public `/v1` is unaffected.
+
+The translation is therefore code of its own, not a generic mapper. It is boring, and that is a good thing:
+
+```go
+const annotationDisplayName = "api.example.cloud/display-name"
+
+func toCR(p Project, id string, in api.VirtualMachineCreate) *computev1alpha1.VirtualMachine {
+	vm := &computev1alpha1.VirtualMachine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      id,
+			Namespace: p.Namespace,
+			Labels: map[string]string{
+				"tenant.example.cloud/organization": p.Organization,
+				"tenant.example.cloud/project":      p.ID,
+			},
+			Annotations: map[string]string{},
+		},
+		Spec: computev1alpha1.VirtualMachineSpec{
+			Cores:      in.Cores,
+			MemoryMiB:  in.MemoryMiB,
+			Image:      in.Image,
+			PowerState: "Running",
+		},
+	}
+	if in.DisplayName != nil {
+		vm.Annotations[annotationDisplayName] = *in.DisplayName
+	}
+	if in.Network != nil {
+		vm.Spec.NetworkRef = *in.Network // networks live in the same namespace
+	}
+	if in.PowerState != nil && string(*in.PowerState) == "stopped" {
+		vm.Spec.PowerState = "Stopped"
+	}
+	return vm
+}
+```
+
+The way back mostly translates the status. There is a trap here: the controller from part 1 writes the hypervisor's error messages into the `message` of the Ready condition. They must not leak out – they contain node names, VMIDs and sometimes paths. So the API only maps the `reason` to public states:
+
+```go
+func publicState(vm *computev1alpha1.VirtualMachine) string {
+	ready := meta.FindStatusCondition(vm.Status.Conditions, "Ready")
+	switch {
+	case !vm.DeletionTimestamp.IsZero():
+		return "deleting"
+	case ready == nil || ready.ObservedGeneration < vm.Generation:
+		return "provisioning" // the controller has not applied this spec yet
+	case ready.Status == metav1.ConditionTrue && vm.Spec.PowerState == "Stopped":
+		return "stopped"
+	case ready.Status == metav1.ConditionTrue:
+		return "running"
+	case ready.Reason == "TaskFailed":
+		return "failed"
+	default:
+		return "provisioning" // transient error, the controller keeps trying
+	}
+}
+```
+
+### Server code with oapi-codegen
+
+For Go, [oapi-codegen](https://github.com/oapi-codegen/oapi-codegen) is the most widely used generator. The current version 2.9.0 generates servers for `net/http` and all common routers, and it has supported OpenAPI 3.1 since v2.8.0 – the project itself calls the support "initial", including `type: [T, "null"]` and webhooks. Multi-type unions such as `type: [string, number]` become `any`. Go 1.26 is now required, matching the controller from part 1. An alternative is [ogen](https://github.com/ogen-go/ogen), which relies more on its own code paths than on templates.
+
+```yaml
+# oapi-codegen.yaml
+package: api
+generate:
+  std-http-server: true
+  strict-server: true
+  models: true
+output: api.gen.go
+```
+
+```go
+//go:generate go tool oapi-codegen -config oapi-codegen.yaml ../../openapi.yaml
+```
+
+The **strict server** is the right choice for a public API: every operation gets a typed request object and returns a typed response object. A handler cannot return a status code that is not in the spec. Add a detail that matters for the middlewares: strict middlewares receive the `operationID` and the already parsed request object. And because the server runs on the standard library's `ServeMux`, path parameters are available via `r.PathValue`.
+
+```go
+func NewHandler(s *Server, verifier *oidc.IDTokenVerifier, fga *fgaclient.OpenFgaClient,
+	quota *QuotaStore) http.Handler {
+	// Strict middlewares: the last one in the list runs first.
+	strict := api.NewStrictHandlerWithOptions(s,
+		[]api.StrictMiddlewareFunc{Quota(quota), Authorize(fga)},
+		api.StrictHTTPServerOptions{
+			RequestErrorHandlerFunc:  writeProblem,
+			ResponseErrorHandlerFunc: writeProblem,
+		})
+	h := api.HandlerWithOptions(strict, api.StdHTTPServerOptions{BaseRouter: http.NewServeMux()})
+	return RateLimit(Authenticate(verifier)(h))
+}
+```
+
+The order of the chain is not a detail: rate limit before AuthN, so invalid tokens do not create load; AuthN before AuthZ; AuthZ before quota, so an unauthorised caller does not even learn whether the quota would suffice.
+
+## Asynchronous, but reliable
+
+Part 1 explained why the API accepts requests instead of promising results. For clients – automation like Terraform above all – to handle that cleanly, the API needs four building blocks.
+
+### 202 Accepted and an operation
+
+A `POST` answers with `202 Accepted`, a `Location` header and an operation object. The operation needs no storage of its own if it is derived from the custom resource: its ID is the name plus the spec `generation` that the request produced. It is done as soon as the Ready condition reports an `observedGeneration` at least that high.
+
+```go
+func operationFor(p Project, vm *computev1alpha1.VirtualMachine) api.Operation {
+	ready := meta.FindStatusCondition(vm.Status.Conditions, "Ready")
+	opID := fmt.Sprintf("%s.%d", vm.Name, vm.Generation)
+	return api.Operation{
+		Id:     opID,
+		Self:   fmt.Sprintf("/v1/projects/%s/operations/%s", p.ID, opID),
+		Target: fmt.Sprintf("/v1/projects/%s/virtual-machines/%s", p.ID, vm.Name),
+		Done: ready != nil && ready.ObservedGeneration >= vm.Generation &&
+			ready.Status == metav1.ConditionTrue,
+	}
+}
+```
+
+A `GET` on the operation splits the ID again, reads the custom resource and recomputes the state. A `Retry-After` header gives clients a sensible polling interval, say five seconds. For deletions the operation is done as soon as the custom resource no longer exists – that is, after the finalizer from part 1 has been removed.
+
+One caveat: this derived operation only knows the current state. If a second request changes the spec before the first has been applied, the first operation reports "done" once the newer spec has been applied. For most clients that is exactly what they want. If you need a complete history, store operations in the API's database as well.
+
+### Idempotency keys
+
+A `POST` is not idempotent. If the connection drops after the API has created the machine but before the client has read the response, a retry creates a second machine. The customer pays for both.
+
+The IETF is working on the `Idempotency-Key` header for this. The draft reached version 09 in November 2026 and is not yet an RFC; the large payment providers have used the pattern for years, though. The draft recommends:
+
+- The value is a string as a structured header, i.e. in double quotes, ideally a random UUID.
+- If the same key arrives with a different payload, the server answers with `422 Unprocessable Content`.
+- If the first request is still running, it answers with `409 Conflict`.
+- If the key is missing on an operation that requires it, with `400 Bad Request`.
+
+We do not need a table of our own to store the keys. We derive the ID of the new resource deterministically from project and key. A retry therefore produces the same ID, and Kubernetes answers the second `Create` with `AlreadyExists`. A fingerprint of the payload in an annotation decides whether it really was the same request:
+
+```go
+const annotationFingerprint = "api.example.cloud/request-fingerprint"
+
+// resourceID is deterministic when an Idempotency-Key is present.
+func resourceID(project string, key *string) string {
+	if key == nil {
+		return "vm-" + strings.ToLower(rand.Text()[:16]) // crypto/rand, base32
+	}
+	k := strings.Trim(*key, `"`) // structured header string
+	sum := sha256.Sum256([]byte(project + "\x00" + k))
+	return "vm-" + hex.EncodeToString(sum[:8])
+}
+
+func fingerprint(body *api.VirtualMachineCreate) string {
+	b, _ := json.Marshal(body) // fixed field order of the Go struct
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+```
+
+The key is thus valid for as long as the resource exists. Once it is deleted, the same key may create a new machine again – the draft leaves the lifetime up to the server. We also get the `409` for parallel requests for free: Kubernetes can only accept one of two simultaneous `Create` calls with the same ID; the second gets `AlreadyExists` and the same response.
+
+### Optimistic concurrency with ETag
+
+Two admins change the same machine at the same time, one to eight cores, one to four. Without protection, whoever writes last wins, and nobody notices. HTTP solves this with `ETag` and `If-Match` (RFC 9110): the client sends along which version it read; if that no longer matches, the server answers with `412 Precondition Failed`.
+
+Kubernetes has the same principle internally: `metadata.resourceVersion`. An `Update` with a stale `resourceVersion` fails with `409 Conflict`. The obvious idea would be to return the `resourceVersion` directly as the ETag. That has two catches:
+
+- The `resourceVersion` also changes when the controller writes the status – and it does so every few minutes. Clients would get `412` all the time, although nobody touched the spec.
+- It is only valid within one cell and, according to the Kubernetes documentation, an opaque value that clients should not compare.
+
+So we use the `generation` as the ETag, which only increases on changes to the spec. The `resourceVersion` stays internal and makes sure nobody gets in between reading and writing:
+
+```go
+func (s *Server) updateSpec(ctx context.Context, c client.Client, key client.ObjectKey,
+	ifMatch string, mutate func(*computev1alpha1.VirtualMachine)) (*computev1alpha1.VirtualMachine, error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		var vm computev1alpha1.VirtualMachine
+		if err := c.Get(ctx, key, &vm); err != nil {
+			return nil, err
+		}
+		if ifMatch != "" && ifMatch != etag(&vm) {
+			return nil, problemPreconditionFailed()
+		}
+		mutate(&vm)
+		// Update uses the resourceVersion we read: if someone wrote in between,
+		// Kubernetes answers 409 – then we check the generation again.
+		err := c.Update(ctx, &vm)
+		if !apierrors.IsConflict(err) {
+			return &vm, err
+		}
+	}
+	return nil, problemConflict()
+}
+
+func etag(vm *computev1alpha1.VirtualMachine) string {
+	return fmt.Sprintf(`"g%d"`, vm.Generation)
+}
+```
+
+Strictly speaking, this ETag only describes the desired-state part of the resource, not the whole representation including status. For the question "has anyone changed the spec since I read it?" it is exactly the right validator. If you want it RFC-clean, expose the spec as a resource of its own as well.
+
+### Pagination
+
+Lists are paginated, always. Kubernetes brings `limit` and `continue` for this, and because a project lives in exactly one cell, a list maps directly onto one `List` call in that cell. The `continue` token does not go to the client unchanged, though: the API wraps it in a cursor of its own, signed, together with project and cell. That way a client cannot page on with the token of another cell or another project.
+
+One catch: `continue` tokens expire once etcd has compacted the underlying revision, typically after a few minutes. Kubernetes then answers with `410 Gone`. The API passes this on as a problem type of its own, so clients know they have to restart the list. Lists across all projects of an organisation, on the other hand, do not fan out across all cells but come from the project registry.
+
+### Errors as problem details
+
+All errors share one format: problem details according to RFC 9457, the successor of RFC 7807, with the media type `application/problem+json`. Besides `type`, `title`, `status`, `detail` and `instance`, the RFC allows extension members. For a quota error it looks like this:
+
+```json
+{
+  "type": "https://docs.example.cloud/problems/quota-exceeded",
+  "title": "Quota exceeded",
+  "status": 403,
+  "detail": "Project 7f3k2m would use 72 of 64 cores.",
+  "instance": "/v1/projects/7f3k2m/virtual-machines",
+  "quota": "cores",
+  "limit": 64,
+  "requested": 8,
+  "used": 64
+}
+```
+
+The `type` is a stable URI that clients can react to programmatically; the page behind it explains the error for humans. Internal errors map to a generic type, with a request ID for support, but without stack traces, node names or responses from the Kubernetes API.
+
+## The middleware chain
+
+<PublicApiRequestPath lang="en" />
+
+Every request passes through the same chain. The decisions are made by the services next to it; the middlewares only ask, act on the answer and write errors in the common format. Because internal services need the same middlewares, they later move into a shared package so the implementations do not drift apart – more on that in [part 7](/blog/building-a-cloud-on-kubernetes-observability).
+
+### AuthN: verifying tokens
+
+You do not build the identity service from part 1 yourself. [Keycloak](https://www.keycloak.org/) (currently 26.8), [Zitadel](https://zitadel.com/) (currently 4.22) and [Dex](https://dexidp.io/) (currently 2.46) are common open-source options with different focuses: Keycloak as a comprehensive IdP, Zitadel with built-in multi-tenancy, Dex as a lean federator in front of existing identity providers. All that matters to the API is that the service speaks OIDC and issues access tokens as signed JWTs.
+
+The API verifies every token itself, against the issuer's public keys from its JWKS endpoint. [go-oidc](https://github.com/coreos/go-oidc) (currently v3.22) is enough for that: it loads the discovery document, caches the keys and checks signature, issuer, audience and expiry.
+
+```go
+type Principal struct {
+	Subject      string
+	Organization string
+}
+
+type principalKey struct{}
+
+func PrincipalFrom(ctx context.Context) Principal {
+	p, _ := ctx.Value(principalKey{}).(Principal)
+	return p
+}
+
+func Authenticate(v *oidc.IDTokenVerifier) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !ok {
+				writeProblem(w, r, problemUnauthorized("missing bearer token"))
+				return
+			}
+			// Checks signature (JWKS), issuer, audience and expiry.
+			tok, err := v.Verify(r.Context(), raw)
+			if err != nil {
+				writeProblem(w, r, problemUnauthorized("invalid token"))
+				return
+			}
+			var claims struct {
+				Organization string `json:"org_id"`
+			}
+			if err := tok.Claims(&claims); err != nil {
+				writeProblem(w, r, problemUnauthorized("invalid claims"))
+				return
+			}
+			ctx := context.WithValue(r.Context(), principalKey{},
+				Principal{Subject: tok.Subject, Organization: claims.Organization})
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+```
+
+Three points that are easy to miss:
+
+- **Audience.** go-oidc is written for ID tokens and checks whether `aud` contains the configured `ClientID`. When setting it up with `oidc.NewProvider` and `provider.Verifier`, the `ClientID` is therefore the API's audience, for example `compute-api`, not that of a frontend. For access tokens the IdP has to put the API in the audience; with some IdPs that is a separate setting. Without this check the API accepts tokens that were issued for an entirely different application.
+- **Machine identities.** Terraform and CI pipelines do not log in interactively. They get service accounts in the IdP and fetch tokens via client credentials – with the same check in the API.
+- **The customer's token ends at the API.** It never goes to a cell's Kubernetes API. There, the API acts with its own workload identity from part 4. This invites the classic confused deputy problem: the API may write in every project namespace and has to make sure itself that it only does so on behalf of authorised callers. That is exactly the job of the next middleware.
+
+### AuthZ: relationship-based with OpenFGA
+
+There are two schools of thought for the policy service:
+
+- **Policy as code.** Rules are written in a language of their own and evaluated against a request's attributes. [OPA](https://www.openpolicyagent.org/) with Rego (currently v1.23, CNCF graduated) and [Cedar](https://www.cedarpolicy.com/) (currently 4.15, CNCF sandbox since October 2025) are the well-known representatives. Strong when decisions depend on attributes: machine size, time of day, where the request comes from.
+- **Relationship-based access control (ReBAC).** Permissions follow from relationships between objects, modelled on Google's Zanzibar. [OpenFGA](https://openfga.dev/) (currently v1.23, CNCF incubating since October 2025) and SpiceDB are the well-known representatives.
+
+For a cloud API, ReBAC fits better. The questions are almost always: is Anna a member of the organisation that owns this project? Is Bob an editor in this project? Those are relationships, and they change constantly – with every new employee, every new project. In ReBAC they are data (tuples), not code changes. The model itself stays small:
+
+```
+model
+  schema 1.1
+
+type user
+
+type organization
+  relations
+    define admin: [user]
+    define member: [user] or admin
+
+type project
+  relations
+    define organization: [organization]
+    define owner: [user] or admin from organization
+    define editor: [user] or owner
+    define viewer: [user] or editor or member from organization
+    define can_read: viewer
+    define can_write: editor
+    define can_delete: owner
+```
+
+The API writes the tuples when something changes: when a project is created `project:7f3k2m#organization@organization:q4x9ta`, when a user is invited `organization:q4x9ta#member@user:<sub>`. Here, too, internal IDs are used, not names: a customer can rename itself, and its permissions should not notice. An organisation admin is thus owner of each of its projects without that being stored anywhere individually.
+
+The middleware maps every operation to a relation and asks via `Check`. Operations that are not in the table are rejected – a forgotten line should lead to a `403`, not to open access:
+
+```go
+var permissions = map[string]string{
+	"ListVirtualMachines":  "can_read",
+	"GetVirtualMachine":    "can_read",
+	"GetOperation":         "can_read",
+	"CreateVirtualMachine": "can_write",
+	"UpdateVirtualMachine": "can_write",
+	"DeleteVirtualMachine": "can_delete",
+}
+
+func Authorize(fga *fgaclient.OpenFgaClient) api.StrictMiddlewareFunc {
+	return func(next api.StrictHandlerFunc, op string) api.StrictHandlerFunc {
+		relation, ok := permissions[op]
+		if !ok {
+			return func(ctx context.Context, w http.ResponseWriter, r *http.Request, req any) (any, error) {
+				return nil, problemForbidden()
+			}
+		}
+		return func(ctx context.Context, w http.ResponseWriter, r *http.Request, req any) (any, error) {
+			resp, err := fga.Check(ctx).Body(fgaclient.ClientCheckRequest{
+				User:     "user:" + PrincipalFrom(ctx).Subject,
+				Relation: relation,
+				Object:   "project:" + r.PathValue("project"),
+			}).Execute()
+			if err != nil {
+				return nil, err // fail closed: no answer, no access
+			}
+			if !resp.GetAllowed() {
+				// 404 instead of 403: whoever may not read does not learn whether the project exists.
+				return nil, problemNotFound()
+			}
+			return next(ctx, w, r, req)
+		}
+	}
+}
+```
+
+The check covers the project, not the individual machine. That is enough as long as rights are not granted more finely than at project level – and it saves one check per object in lists. If you need rights on individual resources, add a type `virtual_machine` with `define project: [project]` and derive the rights from that.
+
+Two caveats. First, every check costs a network round trip; OpenFGA caches partial results, and the API should run in the same data centre as OpenFGA. Second, the decision is only as current as the tuples. If someone is removed from an organisation, they are out once the tuple is deleted – but their token stays valid until it expires. Short token lifetimes of a few minutes are therefore part of the concept, not a matter of convenience.
+
+And a note for the audit: the C5 criterion PSS-09 asks, as an additional criterion, for attribute-based controls, for example by authentication method or location. A pure relationship model does not cover that. If you need it, add conditions in OpenFGA or put a policy engine such as Cedar next to it.
+
+### Quotas: reserve, create, commit
+
+Kubernetes has a built-in quota system with `ResourceQuota`. For pods it can limit sums, such as `requests.cpu`. For custom resources it can do only one thing: **count objects**, with `count/<resource>.<group>`. A limit of "at most 64 cores in the project" cannot be expressed this way – Kubernetes does not know that `spec.cores` are cores. A ValidatingAdmissionPolicy does not help either: its CEL expressions see the single object, not the sum of all others.
+
+So the quota belongs in the API, in a **quota store** of its own. That is a small PostgreSQL database with limits per project and reservations. The flow has three steps:
+
+1. **Reserve.** In a transaction, lock the project's quota row, add up used and reserved cores, check, insert the reservation as `pending` with an expiry time.
+2. **Create.** Write the custom resource in the cell.
+3. **Commit or release.** If that worked, the reservation becomes `committed`; otherwise it is deleted.
+
+```go
+func (s *QuotaStore) Reserve(ctx context.Context, r Reservation) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Locks the quota row: reservations for the same project run one after the other.
+	var maxCores, maxMemMiB int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT max_cores, max_memory_mib FROM project_quotas WHERE project_id = $1 FOR UPDATE`,
+		r.Project).Scan(&maxCores, &maxMemMiB); err != nil {
+		return err
+	}
+
+	// Idempotent: a retry with the same resource ID does not reserve twice.
+	var exists bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM quota_reservations WHERE id = $1)`, r.ID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return tx.Commit()
+	}
+
+	var usedCores, usedMemMiB int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(cores), 0), COALESCE(SUM(memory_mib), 0)
+		FROM quota_reservations
+		WHERE project_id = $1 AND (state = 'committed' OR expires_at > now())`,
+		r.Project).Scan(&usedCores, &usedMemMiB); err != nil {
+		return err
+	}
+	if usedCores+r.Cores > maxCores || usedMemMiB+r.MemoryMiB > maxMemMiB {
+		return problemQuotaExceeded(r, usedCores, maxCores)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO quota_reservations (id, project_id, cores, memory_mib, state, expires_at)
+		VALUES ($1, $2, $3, $4, 'pending', now() + interval '10 minutes')`,
+		r.ID, r.Project, r.Cores, r.MemoryMiB); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+```
+
+The `SELECT … FOR UPDATE` is the core. Without the lock, two parallel requests would see the same free quota, both would reserve and together exceed the limit – the classic check-then-act problem. With the lock, the second waits until the first is done and sees its reservation.
+
+As a middleware, the quota wraps the handler. It also creates the ID of the new resource, because reservation and custom resource need the same key:
+
+```go
+func Quota(q *QuotaStore) api.StrictMiddlewareFunc {
+	return func(next api.StrictHandlerFunc, op string) api.StrictHandlerFunc {
+		if op != "CreateVirtualMachine" {
+			return next
+		}
+		return func(ctx context.Context, w http.ResponseWriter, r *http.Request, req any) (any, error) {
+			in := req.(api.CreateVirtualMachineRequestObject)
+			id := resourceID(in.Project, in.Params.IdempotencyKey)
+			res := Reservation{ID: id, Project: in.Project,
+				Cores: int64(in.Body.Cores), MemoryMiB: int64(in.Body.MemoryMiB)}
+			if err := q.Reserve(ctx, res); err != nil {
+				return nil, err
+			}
+
+			resp, err := next(withResourceID(ctx, id), w, r, req)
+
+			// Finish even if the client request was cancelled.
+			ctx = context.WithoutCancel(ctx)
+			if _, ok := resp.(api.CreateVirtualMachine202JSONResponse); ok && err == nil {
+				if cerr := q.Commit(ctx, id); cerr != nil {
+					slog.WarnContext(ctx, "quota commit failed, sweeper will retry", "id", id, "err", cerr)
+				}
+				return resp, nil
+			}
+			_ = q.Release(ctx, id) // only deletes reservations in state pending
+			return resp, err
+		}
+	}
+}
+```
+
+One caveat: there is no shared transaction between the database and Kubernetes. If the API crashes after the custom resource was created but before the reservation was committed, the reservation expires after ten minutes although the machine exists. A **sweeper** therefore reconciles regularly: expired reservations that have a custom resource are committed; committed reservations whose custom resource has disappeared are released. Quota is thus released only when the machine is really gone, not at the `DELETE` request. In that short window a project can exceed its limit. That is the price of not building a distributed transaction – and it is acceptable as long as the sweeper runs and alerts when it finds discrepancies.
+
+When a customer resizes a machine, the API reserves the difference. Downsizing releases quota only once the status reports the new size.
+
+And the built-in `ResourceQuota`? It stays in the namespace as a **backstop**, with generous upper limits on the number of objects. It protects etcd in case the API has a bug or someone with admin rights writes directly into the namespace:
+
+```yaml
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: object-counts
+  namespace: p-7f3k2m
+spec:
+  hard:
+    count/virtualmachines.compute.example.cloud: "500"
+    count/networks.compute.example.cloud: "50"
+    count/vpcs.compute.example.cloud: "10"
+```
+
+If a request exceeds this limit, the API server answers with `403 Forbidden`. In normal operation that should never happen. If it does, it is worth an alert.
+
+### The handler: writing the custom resource
+
+After AuthN, AuthZ and quota, little is left for the handler: look up the project, pick the cell, create the custom resource, return the operation.
+
+```go
+func (s *Server) CreateVirtualMachine(ctx context.Context,
+	req api.CreateVirtualMachineRequestObject) (api.CreateVirtualMachineResponseObject, error) {
+	p, err := s.Projects.Get(ctx, req.Project)
+	if err != nil {
+		return nil, err
+	}
+	c, err := s.Cells.Client(p.Cell)
+	if err != nil {
+		return nil, err
+	}
+
+	vm := toCR(p, resourceIDFrom(ctx), *req.Body)
+	vm.Annotations[annotationFingerprint] = fingerprint(req.Body)
+
+	err = c.Create(ctx, vm)
+	switch {
+	case apierrors.IsAlreadyExists(err):
+		// Retry with the same Idempotency-Key: same payload, same response.
+		var existing computev1alpha1.VirtualMachine
+		if err := c.Get(ctx, client.ObjectKeyFromObject(vm), &existing); err != nil {
+			return nil, err
+		}
+		if existing.Annotations[annotationFingerprint] != vm.Annotations[annotationFingerprint] {
+			return nil, problemIdempotencyKeyReused() // 422
+		}
+		vm = &existing
+	case err != nil:
+		return nil, err
+	}
+
+	op := operationFor(p, vm)
+	return api.CreateVirtualMachine202JSONResponse{
+		Body:    op,
+		Headers: api.CreateVirtualMachine202ResponseHeaders{Location: op.Self},
+	}, nil
+}
+```
+
+`c.Create` fills the object with the API server's response, including `uid` and `generation`. The operation therefore has the right ID without the API reading a second time. Validation happens twice: once against the public schema by the generated code, once against the CRD schema by the API server. That is no accident but defence in depth – the second check applies even when someone writes past the API.
+
+## Metering: usage from status transitions
+
+Part 1 contained the sentence: the API derives metering from status transitions, and the data lands in a separate store, not in etcd. Now that becomes code – with one correction to the picture from part 1. There, metering hung in the API as a middleware. But a middleware only sees requests, and a request says nothing about how long a machine actually ran. The metering middleware therefore counts API calls at most; the actual usage originates in the cell.
+
+### Segments in the status
+
+What gets billed is what ran: machine X ran with four cores and 8 GiB of memory from 09:12 to 14:47. This information originates in the controller, because only the controller sees the actual state. It records it in the status, in a short list of **usage segments** – following the same pattern as `pendingTask` and `lastTask` from part 2:
+
+```go
+// UsageSegment records since when the machine ran, and at what size.
+type UsageSegment struct {
+	Cores     int32       `json:"cores"`
+	MemoryMiB int32       `json:"memoryMiB"`
+	Start     metav1.Time `json:"start"`
+	// Empty while the segment is still running.
+	// +optional
+	End *metav1.Time `json:"end,omitempty"`
+}
+
+type VirtualMachineStatus struct {
+	// … fields from parts 1 and 2 …
+
+	// The most recent segments, newest first.
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	Usage []UsageSegment `json:"usage,omitempty"`
+}
+```
+
+In the reconcile loop the controller compares the actual state with the open segment after every `Lookup`. If nothing changes, the status stays unchanged – so there is no additional write to etcd. Only on a transition (started, stopped, resized) is a segment closed and, if applicable, a new one opened:
+
+```go
+func recordUsage(vm *computev1alpha1.VirtualMachine, m *driver.Machine, now metav1.Time) {
+	var open *computev1alpha1.UsageSegment
+	if len(vm.Status.Usage) > 0 && vm.Status.Usage[0].End == nil {
+		open = &vm.Status.Usage[0]
+	}
+	running := m != nil && m.Running
+	if open != nil && running && open.Cores == m.Cores && open.MemoryMiB == m.MemoryMiB {
+		return // no transition
+	}
+	if open != nil {
+		open.End = &now
+	}
+	if running {
+		seg := computev1alpha1.UsageSegment{Cores: m.Cores, MemoryMiB: m.MemoryMiB, Start: now}
+		vm.Status.Usage = append([]computev1alpha1.UsageSegment{seg}, vm.Status.Usage...)
+	}
+	if len(vm.Status.Usage) > 8 {
+		vm.Status.Usage = vm.Status.Usage[:8]
+	}
+}
+```
+
+What is measured is the values the driver finds in the hypervisor, not the spec. If a customer orders eight cores but the machine still runs with four for lack of hotplug (part 2), four are billed.
+
+The list is capped at eight entries. That is enough for the meter not to lose a segment even when a machine starts and stops several times in quick succession. A growing usage history in etcd would be exactly what part 1 warned against.
+
+### Usage events as CloudEvents
+
+The rest is handled by a controller of its own in every cell, the **meter**. It watches the `VirtualMachine` resources, splits their segments into hourly pieces and sends a usage event to the billing service for every completed piece.
+
+As the format we use [CloudEvents](https://cloudevents.io/) 1.0.2, a CNCF graduated project since January 2024. The specification requires `id`, `source`, `specversion` and `type` and states that `source` plus `id` uniquely identify an event; consumers may treat events with the same pair as duplicates. That is exactly what we need: a piece's ID follows from the machine's UID and the start time. If the meter sends the same piece twice – after a restart, a timeout, a retry – it still counts only once.
+
+```go
+type usagePiece struct {
+	Start, End       time.Time
+	Cores, MemoryMiB int32
+}
+
+// pieces splits a segment into hourly pieces that are complete as of now.
+func pieces(s computev1alpha1.UsageSegment, now time.Time) []usagePiece {
+	end := now.Truncate(time.Hour) // open segments only up to the last full hour
+	if s.End != nil {
+		end = s.End.Time
+	}
+	var out []usagePiece
+	for t := s.Start.Time; t.Before(end); {
+		next := t.Truncate(time.Hour).Add(time.Hour)
+		if next.After(end) {
+			next = end
+		}
+		out = append(out, usagePiece{Start: t, End: next, Cores: s.Cores, MemoryMiB: s.MemoryMiB})
+		t = next
+	}
+	return out
+}
+
+func (m *Meter) emit(ctx context.Context, vm *computev1alpha1.VirtualMachine, p usagePiece) error {
+	e := cloudevents.NewEvent()
+	e.SetID(fmt.Sprintf("%s/%d", vm.UID, p.Start.Unix())) // deterministic: retries are duplicates
+	e.SetSource("/cells/" + m.Cell + "/meter")
+	e.SetType("cloud.example.compute.vm.usage.v1")
+	e.SetSubject(vm.Labels["tenant.example.cloud/project"] + "/" + vm.Name)
+	e.SetTime(p.End)
+	if err := e.SetData(cloudevents.ApplicationJSON, map[string]any{
+		"organization": vm.Labels["tenant.example.cloud/organization"],
+		"project":      vm.Labels["tenant.example.cloud/project"],
+		"resource":     vm.Name,
+		"cores":        p.Cores,
+		"memoryMiB":    p.MemoryMiB,
+		"seconds":      int64(p.End.Sub(p.Start) / time.Second),
+	}); err != nil {
+		return err
+	}
+	ctx = cloudevents.ContextWithTarget(ctx, m.BillingURL)
+	if res := m.Client.Send(ctx, e); cloudevents.IsUndelivered(res) {
+		return res // back into the work queue
+	}
+	return nil
+}
+```
+
+The meter's reconcile loop calls `pieces` for every segment, sends all pieces and schedules itself with `RequeueAfter` for the next full hour. So that it does not resend thousands of pieces every time for machines that have been running for months, it records per UID in its own database how far it has already sent. That marker is only an optimisation; if it is lost, the meter sends more duplicates, but no wrong numbers.
+
+That leaves deletion. If the custom resource disappears before the meter has seen the last segment, the last hour's usage is lost. So the meter sets a finalizer of its own, `metering.example.cloud/flush`, and removes it only once all pieces of the closed segments have been delivered. The same tool as in part 1, for a different purpose.
+
+The billing service itself has two halves. **Metering** collects facts – core-seconds per project and hour – and deduplicates. **Rating** turns them into money: prices, discounts, contracts. The split makes it possible to change prices or recompute invoices without touching the facts.
+
+### What already exists
+
+Nobody has to build the billing part from scratch. [OpenMeter](https://openmeter.io/) accepts usage events directly as CloudEvents, aggregates them with Kafka and ClickHouse and deduplicates via `source` and `id`. The project is Apache 2.0 licensed and has belonged to Kong since September 2025; its releases still carry the `1.0.0-beta` prefix. If you use it, send the meter's events to its ingest endpoint or to a Kafka topic in front of it.
+
+In practice a durable log such as Kafka or NATS JetStream belongs between meter and billing. Then the billing service may be down for an hour without events being lost or piling up in the meter.
+
+## Rate limiting and versioning
+
+**Rate limits** are something different from quotas. A quota limits how much a project may own; a rate limit, how often it may ask. A script that polls the status in a loop uses no quota, but it loads the API, OpenFGA and the cells' API servers.
+
+So the API limits with a token bucket: before AuthN roughly per client IP, so invalid tokens are turned away cheaply, after AuthN per organisation. With a single replica, `golang.org/x/time/rate` in the process is enough; with several replicas you need a shared counter or a gateway with global rate limiting in front. The API answers violations with `429 Too Many Requests` and a `Retry-After` header. For the `RateLimit` and `RateLimit-Policy` headers, which tell clients the current state up front, there is an IETF draft; it reached version 12 in November 2026 but is not yet an RFC.
+
+On the other side, every cell protects itself: with API Priority and Fairness, the public API's service account gets a FlowSchema of its own in the API server and thus a guaranteed but limited share. An overloaded public API cannot starve the controller in the same cell.
+
+**Versioning** follows a simple rule: the major version is in the path, `/v1`. Within `v1` only additive changes are allowed – new optional fields, new operations, new enum values only where the spec has prepared clients for them. Everything else is `/v2`, and both versions run in parallel for a while, mapped onto the same custom resources. The API announces the end of a version in machine-readable form: with the `Deprecation` header according to RFC 9745 and `Sunset` according to RFC 8594.
+
+The CRD versions evolve completely independently of this. That is exactly what the translation layer is for.
+
+## What this design does not solve
+
+A few things are deliberately kept simple in this part:
+
+- **Dual writes.** A new project means an entry in the project registry, tuples in OpenFGA, a namespace with a `ResourceQuota` in the cell and limits in the quota store. None of these writes is transactionally tied to the others. In production this belongs in an outbox pattern or – more in keeping with this series – in a reconciler of its own that derives everything else from the registry entry and corrects discrepancies.
+- **Measurement accuracy.** A segment starts and ends when the controller *sees* the transition. With the five-minute drift check from part 1, a stop triggered directly in Proxmox can be recorded up to five minutes late. If the controller fails, a segment stays open and keeps running. If you need to bill more precisely, take the uptime from the hypervisor into account and plan for correction entries in billing.
+- **A cross-cell view.** Everything that aggregates across projects – "all machines in my organisation" – needs an index outside the cells. The cells feed it via events, and it is always slightly behind.
+- **Webhooks and watch.** Polling with `Retry-After` is simple and robust, but not efficient. Event notifications to customers are a topic of their own.
+
+## Compliance
+
+Here, too, the architecture maps onto common controls:
+
+| Measure | ISO/IEC 27001:2022, Annex A | BSI C5:2020 |
+| --- | --- | --- |
+| OIDC login, checking signature, issuer, audience and expiry on every request | 8.5 Secure authentication | PSS-05 |
+| Roles on organisation and project, rights granted and revoked as tuples | 5.15 Access control, 5.18 Access rights | PSS-08 |
+| Check on every request, fail closed, unknown operations rejected | 8.3 Information access restriction | PSS-09 |
+| One namespace per project, Kubernetes API not exposed, customer token ends at the API | 8.3 | OPS-24 |
+| Quotas with reservations, `ResourceQuota` as a backstop, rate limits | 8.6 Capacity management | OPS-03 |
+
+As in part 2: the BSI has published C5:2026 as the successor; the numbers change, the measures do not. And the additional criterion of PSS-09, attribute-based controls, is not yet met by this design – see above.
+
+## What comes next
+
+The platform now has a front door: customers log in, get only what they are allowed to and what their quota covers, and their usage is recorded as events. Objects in every cell now carry tenant information – high time to agree on a binding scheme for it before we look inside the platform.
+
+- **[Part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations)** defines which labels and annotations exist, who may set them, and how an admin finds out with `kubectl` which tenant an object belongs to – all the way down to the VM in Proxmox.
+- **[Part 7](/blog/building-a-cloud-on-kubernetes-observability)** makes the platform observable: structured logs, controller metrics, tracing from the API request through the middlewares down to the Proxmox task, and alerts that target symptoms rather than causes – a sweeper that finds quota discrepancies, for example, or a meter that has stopped delivering.
+- **Part 8** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.
