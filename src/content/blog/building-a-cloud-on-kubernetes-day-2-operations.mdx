@@ -1,10 +1,10 @@
 ---
 language: en
-translationKey: cloud-on-kubernetes-10
+translationKey: cloud-on-kubernetes-12
 series:
   id: cloud-on-kubernetes
-  part: 10
-title: "Building a cloud on Kubernetes, part 10: Day 2 operations"
+  part: 12
+title: "Building a cloud on Kubernetes, part 12: Day 2 operations"
 description: "How the cloud stays stable in operation: controller and CRD upgrades without downtime, Proxmox maintenance with live migration, planned restarts with consent, scaling through cells and a controller that does not repair the wrong thing during failures."
 topics:
   - kubernetes
@@ -16,7 +16,7 @@ author: "Julian Köhn"
 image:
   url: "../../assets/images/kubernetes.jpg"
   alt: "Kubernetes logo"
-date: 2026-09-29
+date: 2026-11-10
 updated: 2026-12-16
 ---
 
@@ -713,9 +713,30 @@ This part, too, maps onto common controls:
 
 As in part 2: C5:2026 has since been published, the numbers change, the measures do not. And a table does not replace a disaster recovery plan. It only shows where in the system the evidence is produced.
 
+## What a real provider still needs
+
+This series describes the architecture of a small cloud: the control plane, the IaaS layer and the entry into PaaS. It is not a finished cloud provider. Whoever wants to build one from it should know what is still missing.
+
+**Technical**
+
+- **Customer tooling.** A portal, a CLI and above all a Terraform or OpenTofu provider. Without one, hardly anyone uses a cloud seriously in practice.
+- **Identity and organisation.** Sign-up, management of organisations, users and roles, SSO for business customers and service accounts for their automation. Part 5 assumes an identity service but does not describe it.
+- **Billing down to the invoice.** The series produces usage events. Price model, rating, invoicing, payment processing and dunning are systems of their own.
+- **Several regions.** The cells are prepared for it; a global API, replication between regions and failover across regions are not yet.
+- **More services.** Managed Kubernetes, backup as a service for customers and the PaaS services that are meant to grow out of the scaffold from [part 11](/blog/building-a-cloud-on-kubernetes-object-storage).
+
+**Beyond technology**
+
+- **Data centre and hardware.** Space, power, cooling, procurement, spare parts, upstream connectivity and capacity planning over years.
+- **Operations organisation.** On-call, runbooks, a status page, incident communication and support with contractual SLAs.
+- **Abuse and fraud.** Spam, crypto mining, attacks from customer VMs and payments with stolen credit cards hit every public provider on day one. It takes checks at sign-up, limits for new customers and a process for abuse reports.
+- **Contracts and attestations.** Terms of service, a data processing agreement, a service description – and a real C5 attestation or ISO 27001 certification. The compliance tables in this series show which controls the architecture covers. They do not replace an audit.
+
+And finally: the code in this series shows how the pieces fit together. It is not a runnable product. Turning the blueprint into a proof of concept takes a team, hardware and time – and turning it into a provider that customers trust with their data takes considerably more.
+
 ## What holds the series together
 
-Ten parts, one idea: **the desired state lives in Kubernetes, the world is pulled towards it – and everything that happens along the way is secure and provable.**
+Twelve parts, one idea: **the desired state lives in Kubernetes, the world is pulled towards it – and everything that happens along the way is secure and provable.**
 
 - **[Part 1](/blog/kubernetes-controller-golang)** laid down the pattern: public API, custom resources, an IaaS controller that reconciles level-based, finalizers, drift detection and cells as the unit of scale.
 - **[Part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver)** put the hypervisor behind a port: Proxmox as an adapter, asynchronous tasks, the stable key in the VM name and tokens that live in OpenBao and rotate.
@@ -725,8 +746,10 @@ Ten parts, one idea: **the desired state lives in Kubernetes, the world is pulle
 - **[Part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations)** defined which labels and annotations exist and how every object can be traced to its tenant.
 - **[Part 7](/blog/building-a-cloud-on-kubernetes-observability)** made the platform observable, from the API request down to the Proxmox task.
 - **[Part 8](/blog/building-a-cloud-on-kubernetes-block-storage)** added volumes, images and snapshots on storage that belongs to no hypervisor.
-- **[Part 9](/blog/building-a-cloud-on-kubernetes-object-storage)** offered object storage with an S3 API to tenants.
-- **[Part 10](/blog/building-a-cloud-on-kubernetes-day-2-operations)** showed how it stays in operation: upgrades without downtime, maintenance without fighting the drift check, scaling along the failure domains and failures in which the controller would rather report than repair.
+- **[Part 9](/blog/building-a-cloud-on-kubernetes-machine-access)** handled access to the machine: SSH keys, cloud-init and a console that never exposes Proxmox.
+- **[Part 10](/blog/building-a-cloud-on-kubernetes-connectivity)** connected the VPCs to the internet: public IPs, NAT at the edge, load balancers and DNS with PowerDNS and Knot.
+- **[Part 11](/blog/building-a-cloud-on-kubernetes-object-storage)** started the PaaS layer with object storage – and showed a scaffold from which further services such as PostgreSQL grow.
+- **[Part 12](/blog/building-a-cloud-on-kubernetes-day-2-operations)** showed how it stays in operation: upgrades without downtime, maintenance without fighting the drift check, scaling along the failure domains and failures in which the controller would rather report than repair.
 
 Three decisions carry the whole thing. First: **desired state in Kubernetes.** What should run is stated in exactly one place, versioned, authorised and audited; a controller that misses events still loses nothing. Second: **adapters to the hypervisors.** The domain core knows nothing about Proxmox, which is why Proxmox, OpenStack or libvirt can be swapped, replaced by a fake in tests and disrupted on purpose on game days. Third: **security and evidence built in.** Minimal privileges, rotating tokens, mTLS, audit logs, the chain from request to UPID – none of it was retrofitted for an audit; all of it is produced in normal operation.
 

@@ -1,0 +1,186 @@
+---
+/**
+ * Verbindung nach außen (Serie „Eine Cloud auf Kubernetes bauen“, Teil 10).
+ * Edge-Gateways an den Border-Leafs übersetzen öffentliche Adressen und betreiben die
+ * NAT-Gateways; DNS läuft als eigener Anycast-Dienst. In jeder VPC hängen Maschinen,
+ * Load-Balancer-Instanzen und ein eigener Resolver.
+ */
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "Verbindung nach außen: Edge, Load Balancer und DNS",
+        desc: "Oben steht das Internet mit den Upstream-Providern. Die Plattform announct ihre öffentlichen Präfixe per BGP, abgesichert mit RPKI-ROAs; bei Angriffen nutzt sie Blackholing nach RFC 7999. Darunter liegen zwei Dienste, die Fokus dieses Teils sind. Links die Edge-Gateways an den Border-Leafs: Sie übersetzen öffentliche IPv4-Adressen zustandslos 1:1 auf private Adressen, betreiben die NAT-Gateways der VPCs, routen IPv6 und setzen Rate Limits durch. Rechts der DNS-Dienst, per Anycast erreichbar: PowerDNS als Hidden Primary, Knot DNS als öffentliche Secondaries, dnsdist davor. Beide sind über EVPN Typ-5-Routen beziehungsweise Route-Leaking mit der Fabric verbunden. Die Fabric ist im Proof of Concept Proxmox SDN, später eine eigene EVPN-Fabric; jede VPC ist dort eine eigene VRF mit Anycast-Gateway, alle Kennungen kommen aus dem IPAM. Ganz unten eine VPC mit drei Bausteinen: eine Maschine mit PublicIP und Security Group, deren private Adresse 10.20.1.7 an der Edge auf 203.0.113.7 übersetzt wird; ein Load Balancer aus zwei HAProxy-Instanzen mit VRRP, dessen TLS-Schlüssel aus OpenBao kommen; und der Resolver der VPC, ein Unbound mit den privaten Zonen der VPC.",
+        inet: "Internet · Upstream-Provider",
+        inetSub: "BGP · RPKI-ROAs · Blackholing (RFC 7999)",
+        edge: "Edge-Gateways an den Border-Leafs",
+        edgeSub: "1:1-NAT · NAT-Gateway · IPv6 · Rate Limits",
+        dns: "DNS (Anycast)",
+        dnsSub: "PowerDNS → Knot · dnsdist",
+        fab: "EVPN-Fabric oder Proxmox SDN (PoC)",
+        fabSub: "VRF pro VPC · Anycast-Gateway · Kennungen aus dem IPAM",
+        vpc: "VPC (VRF)",
+        vm: "Maschine",
+        vmSub: "PublicIP · Security Group",
+        vmNat: "10.20.1.7 ⇄ 203.0.113.7",
+        lb: "Load Balancer",
+        lbSub: "2 Instanzen · HAProxy · VRRP",
+        lbKey: "TLS-Schlüssel aus OpenBao",
+        res: "Resolver der VPC",
+        resSub: "Unbound · private Zonen",
+        resZone: "internal. · auth-zone",
+        bgp: "BGP",
+        anycast: "Anycast",
+        evpn: "EVPN Typ 5",
+        leak: "Route-Leak",
+    },
+    en: {
+        title: "Connectivity: edge, load balancers and DNS",
+        desc: "At the top is the internet with the upstream providers. The platform announces its public prefixes via BGP, secured with RPKI ROAs; under attack it uses blackholing according to RFC 7999. Below are two services that are the focus of this part. On the left, the edge gateways at the border leafs: they translate public IPv4 addresses statelessly 1:1 to private addresses, run the NAT gateways of the VPCs, route IPv6 and enforce rate limits. On the right, the DNS service, reachable via anycast: PowerDNS as hidden primary, Knot DNS as public secondaries, dnsdist in front. Both are connected to the fabric via EVPN type 5 routes and route leaking respectively. In the proof of concept the fabric is Proxmox SDN, later an EVPN fabric of your own; every VPC is a VRF of its own there with an anycast gateway, and all identifiers come from the IPAM. At the bottom is a VPC with three building blocks: a machine with a PublicIP and a security group, whose private address 10.20.1.7 is translated to 203.0.113.7 at the edge; a load balancer made of two HAProxy instances with VRRP, whose TLS keys come from OpenBao; and the VPC's resolver, an Unbound with the VPC's private zones.",
+        inet: "Internet · upstream providers",
+        inetSub: "BGP · RPKI ROAs · blackholing (RFC 7999)",
+        edge: "Edge gateways at the border leafs",
+        edgeSub: "1:1 NAT · NAT gateway · IPv6 · rate limits",
+        dns: "DNS (anycast)",
+        dnsSub: "PowerDNS → Knot · dnsdist",
+        fab: "EVPN fabric or Proxmox SDN (PoC)",
+        fabSub: "VRF per VPC · anycast gateway · identifiers from the IPAM",
+        vpc: "VPC (VRF)",
+        vm: "Machine",
+        vmSub: "PublicIP · security group",
+        vmNat: "10.20.1.7 ⇄ 203.0.113.7",
+        lb: "Load balancer",
+        lbSub: "2 instances · HAProxy · VRRP",
+        lbKey: "TLS keys from OpenBao",
+        res: "VPC resolver",
+        resSub: "Unbound · private zones",
+        resZone: "internal. · auth-zone",
+        bgp: "BGP",
+        anycast: "Anycast",
+        evpn: "EVPN type 5",
+        leak: "Route leak",
+    },
+}[lang];
+
+const id = `con-${lang}`;
+const arrow = (x1: number, y1: number, x2: number, y2: number, both = false) => ({ x1, y1, x2, y2, both });
+const arrows = [
+    // Internet zu Edge und DNS
+    arrow(280, 96, 280, 136, true),
+    arrow(690, 96, 722, 136, true),
+    // Edge und DNS zur Fabric
+    arrow(280, 220, 280, 260, true),
+    arrow(725, 220, 725, 260, true),
+    // Fabric in die VPC
+    arrow(150, 328, 150, 368, true),
+    arrow(445, 328, 445, 368, true),
+    arrow(740, 328, 740, 368, true),
+];
+---
+
+<figure class="diagram" lang={lang}>
+    <div class="diagram-scroll" tabindex="0" role="region" aria-label={t.title}>
+        <svg viewBox="0 0 890 490" role="img" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+            <title id={`${id}-t`}>{t.title}</title>
+            <desc id={`${id}-d`}>{t.desc}</desc>
+            <defs>
+                <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+                </marker>
+            </defs>
+
+            <g font-family="inherit" fill="var(--ink)">
+                <!-- Internet -->
+                <rect x="180" y="16" width="530" height="76" rx="6" fill="var(--wash)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="445" y="48" text-anchor="middle" font-size="20" font-weight="800">{t.inet}</text>
+                <text x="445" y="75" text-anchor="middle" font-size="14" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.inetSub}</text>
+
+                <!-- Edge-Gateways (Fokus dieses Teils) -->
+                <rect x="20" y="140" width="520" height="76" rx="6" fill="var(--signal)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="280" y="172" text-anchor="middle" font-size="19" font-weight="800">{t.edge}</text>
+                <text x="280" y="198" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.edgeSub}</text>
+
+                <!-- DNS (Fokus dieses Teils) -->
+                <rect x="580" y="140" width="290" height="76" rx="6" fill="var(--signal)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="725" y="172" text-anchor="middle" font-size="19" font-weight="800">{t.dns}</text>
+                <text x="725" y="198" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.dnsSub}</text>
+
+                <!-- Fabric -->
+                <rect x="20" y="264" width="850" height="60" rx="6" fill="var(--ink)"></rect>
+                <text x="445" y="289" text-anchor="middle" font-size="18" font-weight="800" fill="var(--paper)">{t.fab}</text>
+                <text x="445" y="312" text-anchor="middle" font-size="13" fill="var(--paper)">{t.fabSub}</text>
+
+                <!-- VPC -->
+                <rect x="10" y="344" width="870" height="132" rx="8" fill="none" stroke="var(--slate)" stroke-width="2" stroke-dasharray="6 5"></rect>
+                <text x="22" y="361" font-size="13" font-weight="700" fill="var(--slate)">{t.vpc}</text>
+
+                <rect x="20" y="372" width="260" height="92" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="150" y="402" text-anchor="middle" font-size="17" font-weight="800">{t.vm}</text>
+                <text x="150" y="427" text-anchor="middle" font-size="14" fill="var(--slate)">{t.vmSub}</text>
+                <text x="150" y="451" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.vmNat}</text>
+
+                <rect x="305" y="372" width="280" height="92" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="445" y="402" text-anchor="middle" font-size="17" font-weight="800">{t.lb}</text>
+                <text x="445" y="427" text-anchor="middle" font-size="14" fill="var(--slate)">{t.lbSub}</text>
+                <text x="445" y="451" text-anchor="middle" font-size="13" fill="var(--slate)">{t.lbKey}</text>
+
+                <rect x="610" y="372" width="260" height="92" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="740" y="402" text-anchor="middle" font-size="17" font-weight="800">{t.res}</text>
+                <text x="740" y="427" text-anchor="middle" font-size="14" fill="var(--slate)">{t.resSub}</text>
+                <text x="740" y="451" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.resZone}</text>
+
+                {
+                    arrows.map((a) => (
+                        <line
+                            x1={a.x1}
+                            y1={a.y1}
+                            x2={a.x2}
+                            y2={a.y2}
+                            stroke="var(--ink)"
+                            stroke-width="2.5"
+                            marker-start={a.both ? `url(#${id}-a)` : undefined}
+                            marker-end={`url(#${id}-a)`}
+                        ></line>
+                    ))
+                }
+
+                <!-- Beschriftungen -->
+                <text x="292" y="121" font-size="14" font-weight="700">{t.bgp}</text>
+                <text x="742" y="121" font-size="14" font-weight="700">{t.anycast}</text>
+                <text x="292" y="245" font-size="14" font-weight="700">{t.evpn}</text>
+                <text x="737" y="245" font-size="14" font-weight="700">{t.leak}</text>
+            </g>
+        </svg>
+    </div>
+    <figcaption>{t.title}</figcaption>
+</figure>
+
+<style>
+    .diagram {
+        margin: 2.5rem 0;
+    }
+
+    .diagram-scroll {
+        overflow-x: auto;
+    }
+
+    .diagram svg {
+        display: block;
+        width: 100%;
+        min-width: 40rem;
+        height: auto;
+        max-width: 46rem;
+        margin-inline: auto;
+    }
+
+    .diagram figcaption {
+        margin-top: 0.75rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+</style>

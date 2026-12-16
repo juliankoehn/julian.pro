@@ -1,0 +1,612 @@
+---
+/**
+ * Gesamtbild der Serie „Eine Cloud auf Kubernetes bauen“ für Teil 1.
+ * Zoom- und verschiebbar (Buttons, Tastatur, Strg/⌘ + Mausrad, Ziehen, zwei Finger).
+ * Jeder Kasten mit Teilnummer verlinkt auf den Teil, der ihn beschreibt.
+ * Gestrichelt = Ausblick, also nicht oder nur skizziert in der Serie.
+ */
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+type Style = "normal" | "core" | "wash" | "dark" | "future";
+interface Box {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    label: string;
+    sub: string;
+    part?: number;
+    style?: Style;
+    mono?: boolean;
+}
+
+const slugs: Record<"de" | "en", Record<number, string>> = {
+    de: {
+        1: "cloud-auf-kubernetes-bauen-control-plane",
+        2: "cloud-auf-kubernetes-bauen-hypervisor-driver",
+        3: "cloud-auf-kubernetes-bauen-netzwerke",
+        4: "cloud-auf-kubernetes-bauen-zero-trust",
+        5: "cloud-auf-kubernetes-bauen-public-api",
+        6: "cloud-auf-kubernetes-bauen-labels-annotations",
+        7: "cloud-auf-kubernetes-bauen-observability",
+        8: "cloud-auf-kubernetes-bauen-block-storage",
+        9: "cloud-auf-kubernetes-bauen-machine-access",
+        10: "cloud-auf-kubernetes-bauen-connectivity",
+        11: "cloud-auf-kubernetes-bauen-object-storage",
+        12: "cloud-auf-kubernetes-bauen-day-2-operations",
+    },
+    en: {
+        1: "kubernetes-controller-golang",
+        2: "building-a-cloud-on-kubernetes-hypervisor-driver",
+        3: "building-a-cloud-on-kubernetes-networks",
+        4: "building-a-cloud-on-kubernetes-zero-trust",
+        5: "building-a-cloud-on-kubernetes-public-api",
+        6: "building-a-cloud-on-kubernetes-labels-annotations",
+        7: "building-a-cloud-on-kubernetes-observability",
+        8: "building-a-cloud-on-kubernetes-block-storage",
+        9: "building-a-cloud-on-kubernetes-machine-access",
+        10: "building-a-cloud-on-kubernetes-connectivity",
+        11: "building-a-cloud-on-kubernetes-object-storage",
+        12: "building-a-cloud-on-kubernetes-day-2-operations",
+    },
+};
+
+const t = {
+    de: {
+        title: "Das Gesamtbild: eine Cloud auf Kubernetes über zwei Regionen",
+        desc: "Ganz oben liegen die globalen Dienste: Kunden mit Portal, CLI und Terraform, Identity- und Policy-Service, Billing, autoritatives DNS und das IPAM. Darunter zwei Regionen. Region West ist im Detail gezeigt: Ganz oben die Edge mit Border-Leaves, BGP, öffentlichen IPs, NAT und Load Balancern, daneben der Zugang zu den Maschinen über Konsolen-Gateway, SSH-CA und Cloud-Init. Darunter die Control Plane im Management-Cluster mit Public API, Custom Resources in etcd, Labels und Admission Policies, OpenBao, dem IaaS-Controller, den PaaS-Controllern, Observability und Zero Trust. Darunter die Ports und Adapter, über die die Controller die Backends ansprechen. Ganz unten eine Zelle mit Proxmox VE, OpenStack, einer optionalen VMware-Klasse, einem Service-Cluster für PaaS-Dienste wie PostgreSQL mit CloudNativePG, der EVPN-Fabric und dem Ceph-Cluster für Block und Object Storage. Region Ost ist gleich aufgebaut und als Ausbau gestrichelt gezeigt; zwischen den Regionen laufen Replikation und Backups. Jeder Kasten mit Teilnummer verlinkt auf den Teil der Serie, der ihn beschreibt.",
+        hint: "Ziehen zum Verschieben · Strg/⌘ + Mausrad, Buttons oder Plus/Minus zum Zoomen · Kästen öffnen den passenden Teil",
+        toolbar: "Gesamtbild steuern",
+        zoomIn: "Vergrößern",
+        zoomOut: "Verkleinern",
+        reset: "Einpassen",
+        full: "Vollbild",
+        exitFull: "Vollbild beenden",
+        region: "Gesamtbild, zoombar. Pfeiltasten verschieben, Plus und Minus zoomen, Null passt ein.",
+        part: "Teil",
+        global: "Global",
+        west: "Region West",
+        east: "Region Ost · Ausbau",
+        cp: "Control Plane · Management-Cluster",
+        cell: "Zelle West-1",
+        moreCells: "+ weitere Zellen, gleich aufgebaut",
+        https: "HTTPS",
+        legend: "Legende",
+        legCore: "Kern: der Controller",
+        legDone: "in der Serie beschrieben",
+        legFuture: "Ausblick, nur skizziert",
+        legLink: "Klick öffnet den Teil",
+        boxes: {
+            customers: ["Kunden", "Portal · CLI · Terraform"],
+            identity: ["Identity · Policy", "OIDC · OpenFGA"],
+            billing: ["Billing", "Usage-Events · Rating"],
+            dns: ["Autoritatives DNS", "PowerDNS · Knot · DNSSEC"],
+            ipam: ["IPAM", "NetBox · Präfixe · VNIs"],
+            edge: ["Edge", "Border-Leaves · BGP · öffentliche IPs · NAT · Load Balancer"],
+            access: ["Zugang", "Konsolen-Gateway · SSH-CA · Cloud-Init"],
+            api: ["Public API", "OpenAPI · AuthN · Quotas · 202"],
+            crs: ["Custom Resources", "etcd · Desired State"],
+            labels: ["Labels · Admission", "Tenant-Labels · CEL-Policies"],
+            bao: ["OpenBao", "Credentials · Rotation · Transit"],
+            iaas: ["IaaS-Controller", "VM · Netz · Volume · Zugang"],
+            paas: ["PaaS-Controller", "Buckets · Service-Gerüst"],
+            obs: ["Observability", "Logs · Metriken · Traces · Alerts"],
+            zt: ["Zero Trust", "SPIFFE · mTLS · Default-Deny"],
+            ports: ["Ports & Adapter", "Driver · NetworkDriver · IPAM · StorageDriver · DNSDriver · ObjectStoreDriver"],
+            pve: ["Proxmox VE", "Hypervisor · Tasks · UPIDs"],
+            os: ["OpenStack", "Nova · Neutron · VLAN"],
+            vmw: ["VMware-Klasse", "optional · z. B. für SAP"],
+            svc: ["Service-Cluster", "PostgreSQL mit CloudNativePG"],
+            fabric: ["EVPN-Fabric", "Leaf-Switches · VXLAN · VLAN-Übergabe"],
+            ceph: ["Ceph-Cluster", "RBD für Volumes · RGW für S3"],
+            eEdge: ["Edge Ost", "eigene Präfixe · Anycast"],
+            eCp: ["Control Plane Ost", "eigener Management-Cluster"],
+            eCells: ["Zellen Ost-1 … n", "Hypervisoren · Ceph · Fabric"],
+            eDr: ["Regionale Ausfälle", "Replikation · Backups aus West"],
+        },
+    },
+    en: {
+        title: "The big picture: a cloud on Kubernetes across two regions",
+        desc: "At the top are the global services: customers with portal, CLI and Terraform, identity and policy service, billing, authoritative DNS and the IPAM. Below are two regions. Region West is shown in detail: at the top the edge with border leaves, BGP, public IPs, NAT and load balancers, next to it access to the machines through console gateway, SSH CA and cloud-init. Below it the control plane in the management cluster with public API, custom resources in etcd, labels and admission policies, OpenBao, the IaaS controller, the PaaS controllers, observability and zero trust. Below that the ports and adapters through which the controllers reach the backends. At the bottom a cell with Proxmox VE, OpenStack, an optional VMware class, a service cluster for PaaS services such as PostgreSQL with CloudNativePG, the EVPN fabric and the Ceph cluster for block and object storage. Region East is built the same way and shown dashed as the next expansion; replication and backups run between the regions. Every box with a part number links to the part of the series that describes it.",
+        hint: "Drag to pan · Ctrl/⌘ + wheel, buttons or plus/minus to zoom · boxes open the matching part",
+        toolbar: "Control the big picture",
+        zoomIn: "Zoom in",
+        zoomOut: "Zoom out",
+        reset: "Fit",
+        full: "Full screen",
+        exitFull: "Exit full screen",
+        region: "Big picture, zoomable. Arrow keys pan, plus and minus zoom, zero fits.",
+        part: "Part",
+        global: "Global",
+        west: "Region West",
+        east: "Region East · expansion",
+        cp: "Control plane · management cluster",
+        cell: "Cell West-1",
+        moreCells: "+ more cells, built the same way",
+        https: "HTTPS",
+        legend: "Legend",
+        legCore: "core: the controller",
+        legDone: "described in the series",
+        legFuture: "outlook, only sketched",
+        legLink: "click opens the part",
+        boxes: {
+            customers: ["Customers", "Portal · CLI · Terraform"],
+            identity: ["Identity · policy", "OIDC · OpenFGA"],
+            billing: ["Billing", "Usage events · rating"],
+            dns: ["Authoritative DNS", "PowerDNS · Knot · DNSSEC"],
+            ipam: ["IPAM", "NetBox · prefixes · VNIs"],
+            edge: ["Edge", "Border leaves · BGP · public IPs · NAT · load balancers"],
+            access: ["Access", "Console gateway · SSH CA · cloud-init"],
+            api: ["Public API", "OpenAPI · AuthN · quotas · 202"],
+            crs: ["Custom resources", "etcd · desired state"],
+            labels: ["Labels · admission", "Tenant labels · CEL policies"],
+            bao: ["OpenBao", "Credentials · rotation · transit"],
+            iaas: ["IaaS controller", "VM · network · volume · access"],
+            paas: ["PaaS controllers", "Buckets · service scaffold"],
+            obs: ["Observability", "Logs · metrics · traces · alerts"],
+            zt: ["Zero trust", "SPIFFE · mTLS · default deny"],
+            ports: ["Ports & adapters", "Driver · NetworkDriver · IPAM · StorageDriver · DNSDriver · ObjectStoreDriver"],
+            pve: ["Proxmox VE", "Hypervisor · tasks · UPIDs"],
+            os: ["OpenStack", "Nova · Neutron · VLAN"],
+            vmw: ["VMware class", "optional · e.g. for SAP"],
+            svc: ["Service cluster", "PostgreSQL with CloudNativePG"],
+            fabric: ["EVPN fabric", "Leaf switches · VXLAN · VLAN handoff"],
+            ceph: ["Ceph cluster", "RBD for volumes · RGW for S3"],
+            eEdge: ["Edge East", "own prefixes · anycast"],
+            eCp: ["Control plane East", "own management cluster"],
+            eCells: ["Cells East-1 … n", "Hypervisors · Ceph · fabric"],
+            eDr: ["Regional failures", "Replication · backups from West"],
+        },
+    },
+}[lang];
+
+const b = t.boxes;
+const box = (x: number, y: number, w: number, h: number, key: keyof typeof b, part?: number, style: Style = "normal", mono = false): Box => ({
+    x,
+    y,
+    w,
+    h,
+    label: b[key][0],
+    sub: b[key][1],
+    part,
+    style,
+    mono,
+});
+
+// Raster: Global y 20–200, Regionen ab y 230. Region West x 20–1140, Region Ost x 1160–1580.
+const boxes: Box[] = [
+    box(40, 72, 284, 104, "customers", undefined, "future"),
+    box(340, 72, 284, 104, "identity", 5),
+    box(640, 72, 284, 104, "billing", 5),
+    box(940, 72, 284, 104, "dns", 10),
+    box(1240, 72, 284, 104, "ipam", 3),
+
+    box(40, 280, 700, 104, "edge", 10),
+    box(760, 280, 360, 104, "access", 9),
+
+    box(58, 452, 250, 104, "api", 5),
+    box(326, 452, 250, 104, "crs", 1, "wash"),
+    box(594, 452, 250, 104, "labels", 6),
+    box(862, 452, 250, 104, "bao", 2),
+    box(58, 576, 250, 104, "iaas", 1, "core"),
+    box(326, 576, 250, 104, "paas", 11),
+    box(594, 576, 250, 104, "obs", 7),
+    box(862, 576, 250, 104, "zt", 4),
+
+    box(40, 740, 1080, 96, "ports", 2, "wash", true),
+
+    box(58, 900, 250, 104, "pve", 2),
+    box(326, 900, 250, 104, "os", 3),
+    box(594, 900, 250, 104, "vmw", 3, "future"),
+    box(862, 900, 250, 104, "svc", 11, "future"),
+    box(58, 1024, 518, 104, "fabric", 3),
+    box(594, 1024, 518, 104, "ceph", 8, "dark"),
+
+    box(1180, 280, 380, 104, "eEdge", undefined, "future"),
+    box(1180, 420, 380, 104, "eCp", undefined, "future"),
+    box(1180, 560, 380, 104, "eCells", undefined, "future"),
+    box(1180, 1024, 380, 104, "eDr", 12, "future"),
+];
+
+const arrow = (x1: number, y1: number, x2: number, y2: number, dashed = false) => ({ x1, y1, x2, y2, dashed });
+const arrows = [
+    arrow(182, 176, 182, 276),
+    arrow(182, 384, 182, 448),
+    arrow(308, 504, 322, 504),
+    arrow(183, 680, 183, 736),
+    arrow(451, 680, 451, 736),
+    arrow(230, 836, 230, 896),
+    arrow(451, 836, 451, 896),
+    arrow(1112, 1076, 1176, 1076, true),
+];
+
+const href = (part: number) => `/blog/${slugs[lang][part]}`;
+const id = `bp-${lang}`;
+const fill = (s: Style) => ({ normal: "var(--paper)", core: "var(--signal)", wash: "var(--wash)", dark: "var(--ink)", future: "var(--paper)" })[s];
+const textFill = (s: Style, secondary = false) => (s === "dark" ? "var(--paper)" : secondary && s !== "core" ? "var(--slate)" : "var(--ink)");
+---
+
+<figure class="bigpicture" data-bigpicture lang={lang}>
+    <div class="bp-toolbar" role="toolbar" aria-label={t.toolbar}>
+        <button type="button" class="target bp-btn" data-zoom="in" aria-label={t.zoomIn} title={t.zoomIn}>+</button>
+        <button type="button" class="target bp-btn" data-zoom="out" aria-label={t.zoomOut} title={t.zoomOut}>−</button>
+        <button type="button" class="target" data-zoom="reset">{t.reset}</button>
+        <button type="button" class="target" data-full data-label-on={t.full} data-label-off={t.exitFull} hidden>{t.full}</button>
+    </div>
+    <div class="bp-viewport" tabindex="0" role="region" aria-label={t.region}>
+        <svg viewBox="0 0 1600 1180" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+            <title id={`${id}-t`}>{t.title}</title>
+            <desc id={`${id}-d`}>{t.desc}</desc>
+            <defs>
+                <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+                </marker>
+            </defs>
+
+            <g font-family="inherit" fill="var(--ink)">
+                <!-- Rahmen -->
+                <rect x="20" y="20" width="1560" height="180" rx="8" fill="var(--wash)" stroke="var(--rule)" stroke-width="2"></rect>
+                <text x="40" y="52" font-size="18" font-weight="800">{t.global}</text>
+
+                <rect x="20" y="230" width="1120" height="930" rx="8" fill="none" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="40" y="262" font-size="20" font-weight="800">{t.west}</text>
+
+                <rect x="1160" y="230" width="420" height="930" rx="8" fill="none" stroke="var(--ink)" stroke-width="2.5" stroke-dasharray="10 7"></rect>
+                <text x="1180" y="262" font-size="20" font-weight="800">{t.east}</text>
+
+                <rect x="40" y="410" width="1080" height="290" rx="6" fill="none" stroke="var(--ink)" stroke-width="2" stroke-dasharray="6 5"></rect>
+                <text x="56" y="436" font-size="15" font-weight="700" fill="var(--slate)">{t.cp}</text>
+
+                <rect x="40" y="858" width="1080" height="284" rx="6" fill="none" stroke="var(--ink)" stroke-width="2" stroke-dasharray="6 5"></rect>
+                <text x="56" y="884" font-size="15" font-weight="700" fill="var(--slate)">{t.cell}</text>
+                <text x="1104" y="884" text-anchor="end" font-size="15" font-weight="700" fill="var(--slate)">{t.moreCells}</text>
+
+                <!-- Pfeile unter den Kästen -->
+                {
+                    arrows.map((a) => (
+                        <line
+                            x1={a.x1}
+                            y1={a.y1}
+                            x2={a.x2}
+                            y2={a.y2}
+                            stroke="var(--ink)"
+                            stroke-width={a.dashed ? 2 : 2.5}
+                            stroke-dasharray={a.dashed ? "6 5" : undefined}
+                            marker-end={`url(#${id}-a)`}
+                        ></line>
+                    ))
+                }
+                <text x="192" y="222" font-size="14" font-weight="700">{t.https}</text>
+
+                <!-- Kästen -->
+                {
+                    boxes.map((bx) => {
+                        const inner = (
+                            <>
+                                <rect
+                                    class="bp-box"
+                                    x={bx.x}
+                                    y={bx.y}
+                                    width={bx.w}
+                                    height={bx.h}
+                                    rx="6"
+                                    fill={fill(bx.style ?? "normal")}
+                                    stroke={bx.style === "dark" ? "none" : "var(--ink)"}
+                                    stroke-width={bx.style === "core" || bx.style === "wash" ? 3 : 2.5}
+                                    stroke-dasharray={bx.style === "future" ? "8 6" : undefined}
+                                />
+                                <text x={bx.x + bx.w / 2} y={bx.y + 34} text-anchor="middle" font-size="19" font-weight="800" fill={textFill(bx.style ?? "normal")}>
+                                    {bx.label}
+                                </text>
+                                <text
+                                    x={bx.x + bx.w / 2}
+                                    y={bx.y + 60}
+                                    text-anchor="middle"
+                                    font-size={bx.mono ? 14 : 14.5}
+                                    font-weight={bx.mono ? 700 : 400}
+                                    font-family={bx.mono ? "ui-monospace, SFMono-Regular, Menlo, monospace" : undefined}
+                                    fill={textFill(bx.style ?? "normal", true)}
+                                >
+                                    {bx.sub}
+                                </text>
+                                {bx.part && (
+                                    <text x={bx.x + bx.w / 2} y={bx.y + bx.h - 16} text-anchor="middle" font-size="13" font-weight="800" fill={textFill(bx.style ?? "normal")} class="bp-chip">
+                                        {`${t.part} ${bx.part} →`}
+                                    </text>
+                                )}
+                            </>
+                        );
+                        return bx.part ? (
+                            <a class="bp-link" href={href(bx.part)} aria-label={`${t.part} ${bx.part}: ${bx.label} – ${bx.sub}`}>
+                                {inner}
+                            </a>
+                        ) : (
+                            <g>{inner}</g>
+                        );
+                    })
+                }
+
+                <!-- Legende -->
+                <g transform="translate(1184 730)">
+                    <text x="0" y="0" font-size="16" font-weight="800">{t.legend}</text>
+                    <rect x="0" y="20" width="44" height="28" rx="4" fill="var(--signal)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                    <text x="58" y="40" font-size="15">{t.legCore}</text>
+                    <rect x="0" y="66" width="44" height="28" rx="4" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                    <text x="58" y="86" font-size="15">{t.legDone}</text>
+                    <rect x="0" y="112" width="44" height="28" rx="4" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5" stroke-dasharray="8 6"></rect>
+                    <text x="58" y="132" font-size="15">{t.legFuture}</text>
+                    <text x="0" y="178" font-size="15" font-weight="800" class="bp-chip">{`${t.part} n →`}</text>
+                    <text x="84" y="178" font-size="15">{t.legLink}</text>
+                </g>
+            </g>
+        </svg>
+    </div>
+    <p class="bp-hint">{t.hint}</p>
+    <figcaption>{t.title}</figcaption>
+</figure>
+
+<style>
+    .bigpicture {
+        margin: 2.5rem 0;
+    }
+
+    .bp-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        margin-bottom: 0.75rem;
+    }
+
+    .bp-btn {
+        min-width: 2.75rem;
+        justify-content: center;
+        font-size: 1.25rem;
+    }
+
+    .bp-viewport {
+        position: relative;
+        overflow: hidden;
+        border: var(--border-sign) solid var(--ink);
+        border-radius: var(--radius-sign);
+        background: var(--paper);
+        cursor: grab;
+        touch-action: pan-y;
+    }
+
+    .bp-viewport[data-zoomed] {
+        touch-action: none;
+    }
+
+    .bp-viewport:active {
+        cursor: grabbing;
+    }
+
+    .bp-viewport:focus-visible {
+        outline: 3px solid var(--ink);
+        outline-offset: 3px;
+    }
+
+    .bp-viewport svg {
+        display: block;
+        width: 100%;
+        height: auto;
+        transform-origin: 0 0;
+        user-select: none;
+    }
+
+    .bigpicture a,
+    .bigpicture text {
+        text-decoration: none;
+    }
+
+    .bigpicture .bp-chip {
+        text-decoration: underline;
+    }
+
+    .bp-link:focus-visible .bp-box {
+        stroke-width: 5;
+        stroke: var(--ink);
+    }
+
+    .bp-link:hover .bp-box {
+        stroke-width: 4;
+    }
+
+    .bp-hint {
+        margin-top: 0.6rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+    }
+
+    .bigpicture figcaption {
+        margin-top: 0.25rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+
+    .bigpicture:fullscreen {
+        width: 100%;
+        margin: 0;
+        padding: 1rem;
+        background: var(--paper);
+        display: flex;
+        flex-direction: column;
+    }
+
+    .bigpicture:fullscreen .bp-viewport {
+        flex: 1;
+        display: flex;
+        align-items: center;
+    }
+
+    .bigpicture:fullscreen .bp-viewport svg {
+        max-height: 100%;
+    }
+
+    .bigpicture:fullscreen figcaption,
+    .bigpicture:fullscreen .bp-hint {
+        display: none;
+    }
+</style>
+
+<script>
+    const MIN = 1;
+    const MAX = 5;
+
+    for (const fig of document.querySelectorAll<HTMLElement>("[data-bigpicture]")) {
+        const vp = fig.querySelector<HTMLElement>(".bp-viewport")!;
+        const svg = vp.querySelector<SVGSVGElement>("svg")!;
+        let s = 1;
+        let x = 0;
+        let y = 0;
+
+        const size = () => ({ w: svg.clientWidth, h: svg.clientHeight, vw: vp.clientWidth, vh: vp.clientHeight });
+
+        const clamp = () => {
+            const { w, h, vw, vh } = size();
+            x = Math.min(0, Math.max(vw - w * s, x));
+            y = Math.min(0, Math.max(vh - h * s, y));
+            if (w * s <= vw) x = (vw - w * s) / 2;
+            if (h * s <= vh) y = (vh - h * s) / 2;
+        };
+
+        const apply = () => {
+            clamp();
+            svg.style.transform = `translate(${x}px, ${y}px) scale(${s})`;
+            vp.toggleAttribute("data-zoomed", s > 1);
+        };
+
+        const zoomAt = (factor: number, cx: number, cy: number) => {
+            const ns = Math.min(MAX, Math.max(MIN, s * factor));
+            x = cx - ((cx - x) * ns) / s;
+            y = cy - ((cy - y) * ns) / s;
+            s = ns;
+            apply();
+        };
+
+        const center = () => ({ cx: vp.clientWidth / 2, cy: vp.clientHeight / 2 });
+
+        const reset = () => {
+            s = 1;
+            x = 0;
+            y = 0;
+            apply();
+        };
+
+        fig.querySelector("[data-zoom='in']")?.addEventListener("click", () => zoomAt(1.4, center().cx, center().cy));
+        fig.querySelector("[data-zoom='out']")?.addEventListener("click", () => zoomAt(1 / 1.4, center().cx, center().cy));
+        fig.querySelector("[data-zoom='reset']")?.addEventListener("click", reset);
+
+        // Mausrad nur mit Strg/⌘ oder im Vollbild, damit die Seite normal scrollt.
+        vp.addEventListener(
+            "wheel",
+            (e) => {
+                if (!(e.ctrlKey || e.metaKey || document.fullscreenElement === fig)) return;
+                e.preventDefault();
+                const r = vp.getBoundingClientRect();
+                zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX - r.left, e.clientY - r.top);
+            },
+            { passive: false },
+        );
+
+        vp.addEventListener("keydown", (e) => {
+            const step = 80;
+            const { cx, cy } = center();
+            const keys: Record<string, () => void> = {
+                ArrowLeft: () => (x += step),
+                ArrowRight: () => (x -= step),
+                ArrowUp: () => (y += step),
+                ArrowDown: () => (y -= step),
+                "+": () => zoomAt(1.4, cx, cy),
+                "=": () => zoomAt(1.4, cx, cy),
+                "-": () => zoomAt(1 / 1.4, cx, cy),
+                "0": reset,
+            };
+            const fn = keys[e.key];
+            if (!fn || (e.target !== vp && e.key.startsWith("Arrow"))) return;
+            e.preventDefault();
+            fn();
+            apply();
+        });
+
+        // Ziehen mit einem Zeiger, Zoomen mit zwei (Touch).
+        const pointers = new Map<number, { x: number; y: number }>();
+        let moved = 0;
+        let pinch = 0;
+
+        vp.addEventListener("pointerdown", (e) => {
+            if (e.pointerType === "mouse" && e.button !== 0) return;
+            pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            moved = 0;
+            if (pointers.size === 2) {
+                const [a, b] = [...pointers.values()];
+                pinch = Math.hypot(a.x - b.x, a.y - b.y);
+            }
+        });
+
+        vp.addEventListener("pointermove", (e) => {
+            const prev = pointers.get(e.pointerId);
+            if (!prev) return;
+            const next = { x: e.clientX, y: e.clientY };
+            pointers.set(e.pointerId, next);
+            if (pointers.size === 2) {
+                const [a, b] = [...pointers.values()];
+                const dist = Math.hypot(a.x - b.x, a.y - b.y);
+                const r = vp.getBoundingClientRect();
+                if (pinch > 0) zoomAt(dist / pinch, (a.x + b.x) / 2 - r.left, (a.y + b.y) / 2 - r.top);
+                pinch = dist;
+                moved += 10;
+                return;
+            }
+            if (s === 1 && e.pointerType !== "mouse") return; // Seite scrollen lassen
+            const dx = next.x - prev.x;
+            const dy = next.y - prev.y;
+            moved += Math.abs(dx) + Math.abs(dy);
+            if (moved > 4) vp.setPointerCapture(e.pointerId);
+            x += dx;
+            y += dy;
+            apply();
+        });
+
+        const end = (e: PointerEvent) => {
+            pointers.delete(e.pointerId);
+            if (pointers.size < 2) pinch = 0;
+        };
+        vp.addEventListener("pointerup", end);
+        vp.addEventListener("pointercancel", end);
+
+        // Nach einem Zug keinen Link öffnen.
+        vp.addEventListener(
+            "click",
+            (e) => {
+                if (moved > 4) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                }
+            },
+            true,
+        );
+
+        const full = fig.querySelector<HTMLButtonElement>("[data-full]");
+        if (full && document.fullscreenEnabled) {
+            full.hidden = false;
+            full.addEventListener("click", () => {
+                if (document.fullscreenElement === fig) document.exitFullscreen();
+                else fig.requestFullscreen();
+            });
+            document.addEventListener("fullscreenchange", () => {
+                const on = document.fullscreenElement === fig;
+                full.textContent = on ? full.dataset.labelOff! : full.dataset.labelOn!;
+                requestAnimationFrame(reset);
+            });
+        }
+
+        new ResizeObserver(apply).observe(vp);
+        apply();
+    }
+</script>

@@ -1,0 +1,517 @@
+---
+language: en
+translationKey: cloud-on-kubernetes-9
+series:
+  id: cloud-on-kubernetes
+  part: 9
+title: "Building a cloud on Kubernetes, part 9: Access to the machine"
+description: "SSH keys as a resource without private keys, user data via cloud-init on a seed volume of our own, an emergency console through a gateway with 40-second tickets from Proxmox, password resets via the guest agent and short-lived SSH certificates from OpenBao – without a customer ever seeing Proxmox."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+  - security
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes logo"
+date: 2026-08-18
+updated: 2026-12-16
+---
+
+import MachineAccess from "../../components/diagrams/machine-access.astro";
+
+In [part 8](/blog/building-a-cloud-on-kubernetes-block-storage) machines got disks that outlive them, plus snapshots and images from a pipeline. Since [part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver) they are created in Proxmox, since [part 3](/blog/building-a-cloud-on-kubernetes-networks) they sit in a network. The machine runs. There is just one problem: the customer cannot get in.
+
+In a self-run Proxmox environment this is a non-issue. An admin opens the web interface, clicks "Console" and logs in. In a cloud, that is exactly what does not work. Customers never see Proxmox: since [part 4](/blog/building-a-cloud-on-kubernetes-zero-trust) its API sits in a management network behind an mTLS gateway, and the tokens there belong to the platform.
+
+This part answers three questions. How does the customer's public key get into the machine without the platform ever seeing a private key? How does the customer reach the machine when SSH does not work, for example after a broken firewall rule? And how does every one of these accesses stay traceable, with the same authorization from [part 5](/blog/building-a-cloud-on-kubernetes-public-api) and the same audit logs from [part 7](/blog/building-a-cloud-on-kubernetes-observability)?
+
+## Three ways into the machine
+
+There are three ways in, and they serve different purposes:
+
+| Way | For | How | Channel |
+| --- | --- | --- | --- |
+| SSH with a key or certificate | normal operation | key via cloud-init on first boot | VPC network |
+| Emergency console | SSH does not work | serial console or screen through a gateway | hypervisor |
+| Guest agent | repairs, such as a new password | QEMU guest agent in the guest | hypervisor |
+
+The last two run through the hypervisor, past every firewall inside the machine. Whoever may open them can also get into a machine that is cut off from the network. One principle applies to all three: **the platform knows none of the customer's secrets.** It stores public keys instead of private ones, sets password hashes instead of passwords, and never hands a Proxmox ticket to a browser.
+
+<MachineAccess lang="en" />
+
+## SSH keys as a resource
+
+### Only the public half
+
+AWS offers to generate a key pair and lets you download the private key once. Convenient, but the key would be created on a platform server, pass through the API and perhaps through a log. Nobody can prove that it was deleted everywhere afterwards, and in a dispute the platform is the party that knew it.
+
+That is why the platform **never** generates private keys. Customers create their own pair, for example with `ssh-keygen -t ed25519`, ideally with a hardware token (`-t ed25519-sk`), and upload only the public half.
+
+### The model
+
+A key is a resource of its own in the group `compute.example.cloud`, in the project's namespace:
+
+```go
+// SSHKeySpec holds a public key. The platform never knows a private one.
+type SSHKeySpec struct {
+	// One line in authorized_keys format, without options and without a comment.
+	// +kubebuilder:validation:MaxLength=16384
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="publicKey is immutable"
+	PublicKey string `json:"publicKey"`
+}
+
+type SSHKeyStatus struct {
+	Type        string `json:"type"`        // e.g. "ssh-ed25519"
+	Fingerprint string `json:"fingerprint"` // "SHA256:…", as with ssh-keygen -lf
+}
+```
+
+The key is immutable. Rotating means creating a new one. That way every fingerprint in a machine's status maps to exactly one object, and no update changes after the fact what a machine received.
+
+The public API validates the key before it writes the resource. Errors go back as `422` with problem details from the `problem` package of `example.cloud/platform-kit`. The validation uses `golang.org/x/crypto/ssh` (currently v0.62):
+
+```go
+package sshkeys
+
+// Allowed types. DSA is missing: OpenSSH removed it in version 10.0.
+// Certificates (…-cert-v01@openssh.com) are missing too: they do not belong in authorized_keys.
+var allowed = map[string]bool{
+	ssh.KeyAlgoED25519:    true,
+	ssh.KeyAlgoSKED25519:  true, // FIDO token
+	ssh.KeyAlgoECDSA256:   true,
+	ssh.KeyAlgoECDSA384:   true,
+	ssh.KeyAlgoECDSA521:   true,
+	ssh.KeyAlgoSKECDSA256: true,
+	ssh.KeyAlgoRSA:        true, // only from 3072 bits, see below
+}
+
+// Normalize validates an authorized_keys line and returns it without its comment.
+func Normalize(line string) (key, fingerprint string, err error) {
+	pub, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(line))
+	if err != nil {
+		return "", "", fmt.Errorf("not a public key in authorized_keys format: %w", err)
+	}
+	if len(options) > 0 || len(bytes.TrimSpace(rest)) > 0 {
+		return "", "", errors.New("options and multiple keys are not supported")
+	}
+	if !allowed[pub.Type()] {
+		return "", "", fmt.Errorf("key type %s is not allowed", pub.Type())
+	}
+	if ck, ok := pub.(ssh.CryptoPublicKey); ok {
+		if k, ok := ck.CryptoPublicKey().(*rsa.PublicKey); ok && k.N.BitLen() < 3072 {
+			return "", "", fmt.Errorf("RSA keys need at least 3072 bits, got %d", k.N.BitLen())
+		}
+	}
+	// MarshalAuthorizedKey returns "type base64\n" – the comment stays out.
+	key = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
+	return key, ssh.FingerprintSHA256(pub), nil
+}
+```
+
+Three decisions are built into this:
+
+- **No comment.** The comment of a key line is often `anna@laptop-mueller`, which is personal data. It would otherwise end up in etcd, in the machine's seed and in every export. The API keeps the key's display name in `api.example.cloud/display-name`, as for all resources.
+- **No options.** `command=` or `from=` are guest configuration. Whoever needs them sets them via user data.
+- **RSA from 3072 bits,** following the BSI recommendation in TR-02102-1. Ed25519 is what the documentation suggests.
+
+`FingerprintSHA256` returns the same format as `ssh-keygen -lf`; customers can compare it in the portal with the one on their own machine.
+
+### Handing keys over at creation
+
+The machine refers to its keys:
+
+```go
+// AccessSpec describes what the machine learns about its access on first boot.
+type AccessSpec struct {
+	// Names of SSHKey resources in the same namespace. Only read at creation.
+	// +kubebuilder:validation:MaxItems=10
+	// +optional
+	SSHKeyRefs []string `json:"sshKeyRefs,omitempty"`
+	// cloud-config, script or MIME multipart. No secrets, see below.
+	// +kubebuilder:validation:MaxLength=32768
+	// +optional
+	UserData string `json:"userData,omitempty"`
+}
+
+// +kubebuilder:validation:XValidation:rule="has(self.access) == has(oldSelf.access) && (!has(self.access) || self.access == oldSelf.access)",message="access is set at creation only"
+type VirtualMachineSpec struct {
+	// … fields from parts 1 to 8 …
+
+	// +optional
+	Access *AccessSpec `json:"access,omitempty"`
+	// Which console the public API may open for this machine.
+	// +kubebuilder:validation:Enum=Disabled;Serial;SerialAndVNC
+	// +kubebuilder:default=Serial
+	Console string `json:"console,omitempty"`
+}
+```
+
+The CEL rule sits on the spec rather than on the field for one reason: the API server only evaluates a transition rule such as `self == oldSelf` when the field already existed in the old object. On the field itself, `access` could therefore be added later. One level up, it cannot.
+
+The controller resolves the references exactly once, before `Create`, and writes the fingerprints to `status.access.sshKeyFingerprints`. If the customer later deletes an `SSHKey`, it disappears from no running machine. AWS behaves the same way, and without an agent in the guest there is no alternative: the platform cannot reliably change `authorized_keys` on a running machine.
+
+For the metadata from [part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations) this means: `SSHKey` carries the tenant labels, and the resource list of the admission policy gains `sshkeys`. The resource needs no finalizer. It has no counterpart in a backend that would have to be torn down, and no machine depends on it.
+
+## cloud-init: how data gets into the machine
+
+### One format, three transports
+
+Keys, hostname, network configuration and the customer's user data must be available to the machine on first boot. The de facto standard for this is [cloud-init](https://cloud-init.io/) (currently 26.2), which ships in the cloud images of all major distributions. cloud-init knows many **datasources**, i.e. ways for the data to arrive. For our three hypervisors from part 3 there are three:
+
+- **NoCloud** for Proxmox: a file system labelled `cidata` (vfat or ISO 9660) with the files `meta-data`, `user-data` and optionally `network-config` and `vendor-data`.
+- **ConfigDrive and metadata service** for OpenStack: Nova passes the user data from the server request either on a drive (`--config-drive true`) or via `http://169.254.169.254`.
+- **VMware** via guestinfo: keys such as `guestinfo.userdata` in the VM's `extraConfig`, which cloud-init reads inside the guest via `vmware-rpctool`.
+
+The format is the same everywhere. Only the transport differs. This is the division of labour from part 2: the port receives the content, the adapters translate.
+
+```go
+package driver
+
+// BootConfig is everything a machine should learn about itself on first boot.
+type BootConfig struct {
+	InstanceID        string        // the UID: stable for as long as the resource lives
+	Hostname          string        // the resource name, an ID (part 5)
+	SSHAuthorizedKeys []string      // normalised, without comments
+	UserData          []byte        // from the customer, unchanged
+	VendorData        []byte        // from the platform, e.g. sshd configuration
+	Network           NetworkConfig // address and gateway from IPAM (part 3)
+}
+
+type Driver interface {
+	// … Lookup, Update, Delete, ResizeDisk, Freeze, Thaw as in parts 2, 3 and 8 …
+	Create(ctx context.Context, owner Owner, spec computev1alpha1.VirtualMachineSpec, boot BootConfig) (Task, error)
+}
+```
+
+The keys are deliberately not part of the user data. Otherwise the platform would have to parse the customer's cloud-config and merge it with MIME multipart and scripts. They go into `meta-data` as `public-keys`, and the user data remains byte for byte what the customer sent.
+
+### Proxmox: three options, one that works
+
+Proxmox VE 9.3 has its own cloud-init support. The VM config holds options such as `ciuser`, `sshkeys` and `ipconfig0` (from part 3), and on start Proxmox generates a drive `vm-<vmid>-cloudinit` from them, in NoCloud or ConfigDrive2 format (`citype`). For custom user data there is `cicustom`, which points to files on a storage with the content type `snippets`. A look at the source of `qemu-server` shows what this means for a controller:
+
+| Way | Permissions | Problem |
+| --- | --- | --- |
+| Built-in options (`ciuser`, `sshkeys`, `ipconfig0`) | `VM.Config.Cloudinit` | no free-form user data; `instance-id` is a SHA-1 over user data and network configuration |
+| `cicustom` with snippets | additionally `Datastore.AllocateSpace` on the snippet storage | snippets cannot be uploaded through the API |
+| Seed volume of our own | `VM.Config.Disk` on `/vms/999999999` (part 8) | own code for the seed |
+
+The second row fails on a detail: the upload endpoint `POST /nodes/{node}/storage/{storage}/upload` only accepts `iso`, `vztmpl` and `import`. Snippets would have to go to a shared file system, bypassing the API – exactly the second way into the hypervisors that part 4 abolished.
+
+The first row has a quieter catch. Without custom `meta-data`, the `instance-id` is a SHA-1 over user data and network configuration. If an address changes, cloud-init considers the machine a new instance on the next boot, runs all "per instance" modules again and generates new SSH host keys. To the customer that looks like a man-in-the-middle attack.
+
+So we take the third row, in the proof of concept as well: the Proxmox adapter builds the NoCloud seed itself.
+
+```go
+package proxmox
+
+// renderNoCloud creates the seed's files. The instance-id is the UID: it never
+// changes, so cloud-init's first boot runs exactly once per machine.
+func renderNoCloud(b driver.BootConfig) (map[string][]byte, error) {
+	meta, err := yaml.Marshal(map[string]any{
+		"instance-id":    b.InstanceID,
+		"local-hostname": b.Hostname,
+		"public-keys":    b.SSHAuthorizedKeys,
+	})
+	if err != nil {
+		return nil, err
+	}
+	network, err := yaml.Marshal(networkV2(b.Network)) // version 2 format, replacing ipconfig0
+	if err != nil {
+		return nil, err
+	}
+	return map[string][]byte{
+		"meta-data":      meta,
+		"user-data":      b.UserData, // may be empty, but must exist
+		"vendor-data":    b.VendorData,
+		"network-config": network,
+	}, nil
+}
+```
+
+`yaml.Marshal` instead of `fmt.Sprintf` is not a matter of style: a hostname or key containing a line break could otherwise inject keys of its own into `meta-data`. From these files the adapter builds an ISO 9660 image labelled `cidata` (in Go, for example, with [go-diskfs](https://github.com/diskfs/go-diskfs)), and the `StorageDriver` from part 8 writes it to Ceph as a small RBD image `vm-999999999-k8s-<uid>-seed`. The machine adapter attaches it read-only:
+
+```text
+scsi30: ceph-ssd:vm-999999999-k8s-<uid>-seed,ro=1
+```
+
+Three things go away as a result: Proxmox's cloud-init drive in the template from part 8, `ipconfig0` from part 3 – the address now lives in `network-config` – and the `VM.Config.Cloudinit` privilege in the controller's token. The seed belongs to the reserved owner ID, the permissions from part 8 apply unchanged, and the existing finalizer `compute.example.cloud/cleanup` removes it together with the machine. The image pipeline sets `datasource_list` to match the platform; otherwise cloud-init waits on boot for a metadata service that does not exist.
+
+### OpenStack and VMware
+
+For **OpenStack** the adapter is short. Nova accepts base64-encoded `user_data` in the server request, up to 65535 bytes according to its documentation, and the keys as a keypair. The adapter sets `config_drive: true`. cloud-init then reads the data from a drive rather than over the network, as on Proxmox.
+
+For **VMware** the adapter writes `guestinfo.metadata`, `guestinfo.userdata` and `guestinfo.vendordata` with the encoding `gzip+base64` into the VM's `extraConfig` before it starts. A `redact` list in the metadata makes cloud-init overwrite the values with `---` after reading them; according to the documentation, guestinfo keys cannot be removed entirely.
+
+### Rules for user data
+
+User data is **not** a place for secrets. It sits in plain text in etcd, in the seed in Ceph (or in vCenter, in Nova's database) and inside the machine – on OpenStack with a metadata service, for any process that speaks HTTP. With Proxmox's built-in support, `GET /nodes/{node}/qemu/{vmid}/cloudinit/dump` would even return the generated configuration with just `VM.Audit`, so to the exporter from part 7 as well; Proxmox masks only passwords.
+
+That results in five rules:
+
+1. **No secrets.** The API rejects user data with obvious patterns such as `PRIVATE KEY-----`. That catches mistakes, not intent. Secrets are fetched by the machine at boot with its own identity from a secret store.
+2. **32 KiB limit.** AWS allows 16 KB, Nova 65535 bytes after base64. 32 KiB fits every transport and keeps the object in etcd small. Whoever needs more downloads it from a script.
+3. **Hash in the status.** The controller writes `status.access.userDataSHA256`, and the Proxmox adapter writes the same value as a line `seed: sha256:…` into the VM description (scheme from part 6). If the seed differs, the drift check rewrites it – a non-destructive correction.
+4. **Immutable after creation.** A changed seed would do nothing anyway, because the `instance-id` stays the same. An update that is accepted and does nothing is worse than a `422`.
+5. **Re-running means re-creating.** A "rebuild" is a new resource with a new UID and a new `instance-id`, with the boot volume from an image or snapshot (part 8).
+
+## A metadata service?
+
+AWS, Azure, GCP and OpenStack offer an **instance metadata service** at `169.254.169.254`. The machine asks it over HTTP for its identity, its keys, its user data and often for short-lived credentials for the cloud API.
+
+The original version at AWS answered every `GET` request from the machine. A web application with a **server-side request forgery**, through which an attacker makes the server fetch a URL, thereby became a path to the instance's credentials – at Capital One in 2019 with the data of more than 100 million customers. IMDSv2 is the answer:
+
+- A session token via `PUT /latest/api/token`, with its lifetime in the header `X-aws-ec2-metadata-token-ttl-seconds` (up to six hours), has to accompany every further request. Most SSRF flaws only allow `GET` without custom headers.
+- The response has a low IP TTL (hop limit) and does not make it past another router.
+- The service rejects token requests carrying `X-Forwarded-For`: a forwarding reverse proxy gives itself away.
+
+Our proof of concept has **no** metadata service. The seed is enough for booting. It only becomes necessary once machines are to receive short-lived credentials, for example for object storage from [part 11](/blog/building-a-cloud-on-kubernetes-object-storage). Three rules then apply: it runs locally on each hypervisor host and identifies the machine by its tap device, never by its source address, which the guest is free to choose. It requires IMDSv2-style tokens from day one, without a fallback. And it serves nothing that is not in the seed anyway.
+
+## The emergency console
+
+### What Proxmox offers
+
+SSH assumes that network, sshd and firewall in the guest work. For when they do not, the customer needs a way in that bypasses the network: the console. Proxmox has three endpoints for it, all requiring `VM.Console` on `/vms/{vmid}`:
+
+| Call | Purpose |
+| --- | --- |
+| `POST /nodes/{node}/qemu/{vmid}/termproxy` | proxy for a terminal, with `serial=serial0` on the serial port; returns `user`, `ticket`, `port`, `upid` |
+| `POST /nodes/{node}/qemu/{vmid}/vncproxy` | proxy for the screen (VNC); with `websocket=1` additionally a `password` for the VNC protocol |
+| `GET /nodes/{node}/qemu/{vmid}/vncwebsocket` | websocket to that proxy, with `port` and `vncticket` |
+
+The ticket is the interesting part. In the source of `pve-access-control` it is a signed ticket over user, path (`/vms/<vmid>`) and port, and it is valid for **40 seconds**. The proxy process itself waits ten seconds for a connection and exits if none arrives. Both are well chosen: an intercepted ticket is of little use.
+
+In the Proxmox web interface, the browser connects directly to `pveproxy` with the ticket and a session cookie. For our customers that does not work: they have no Proxmox user, they cannot reach the management network, and a Proxmox permission in a customer's browser would be a permission on the hypervisor.
+
+### A gateway of its own
+
+The console gets a service of its own, the **console gateway**. It accepts websockets from browsers and holds the connection to Proxmox on the other side.
+
+It has its own Proxmox user and token, following the pattern from part 2:
+
+```bash
+# Console only: no creating, no changing, no guest agent
+pveum role add IaaSConsole -privs "VM.Console"
+pveum user add iaas-console@pve
+pveum acl modify /pool/iaas -user iaas-console@pve -role IaaSConsole
+pveum user token add iaas-console@pve con-20261216 --privsep 1 --expire "$(date -d '+14 days' +%s)"
+pveum acl modify /pool/iaas -token 'iaas-console@pve!con-20261216' -role IaaSConsole
+```
+
+Why not the controller? The gateway accepts connections from the internet. If it is compromised, the attacker should be able to open consoles, but not delete machines. Rotation, storage in OpenBao and the path through the mTLS gateway from part 4 stay as for the controller; the gateway gets a SPIFFE ID of its own, and Envoy has to allow websocket upgrades for it (`upgrade_configs` with `websocket`).
+
+### The flow
+
+1. **Request.** The customer calls `POST /v1/projects/{project}/virtual-machines/{vm}/console` with `type: serial`. The middleware chain from part 5 checks the token and the permission (see below). The API checks whether `spec.console` allows the type and creates a **one-time token**: 32 random bytes, valid for 30 seconds, bound to user, machine and type. Only its hash is stored in the database.
+2. **Connect.** The browser opens `wss://console.cell-a.example.cloud/v1/sessions` and passes the token as a subprotocol, for example `new WebSocket(url, ["console.v1", "token." + t])`. Browsers cannot set an `Authorization` header on websockets; Kubernetes uses the subprotocol `base64url.bearer.authorization.k8s.io.` for the same reason. In the URL, the token would end up in every access log.
+3. **Redeem.** The gateway redeems the token with `DELETE … RETURNING` – atomically, so exactly once – and checks the `Origin` header against the portal. Without this check, a foreign page in the customer's browser could open a console (cross-site WebSocket hijacking).
+4. **Proxmox.** The gateway calls `termproxy`, opens `vncwebsocket` and connects the two websockets. Ticket, port and Proxmox token never leave the gateway.
+
+In the adapter, step 4 looks like this, with [coder/websocket](https://github.com/coder/websocket) (currently v1.8.16):
+
+```go
+package proxmox
+
+// OpenSerial connects to a machine's serial console. Ticket and port never
+// leave the adapter; the caller only gets a stream.
+func (a *ConsoleAdapter) OpenSerial(ctx context.Context, id string) (*Terminal, error) {
+	node, vmid, err := splitID(id)
+	if err != nil {
+		return nil, err
+	}
+	base := fmt.Sprintf("/nodes/%s/qemu/%d", node, vmid)
+
+	var tp struct {
+		User   string      `json:"user"`
+		Ticket string      `json:"ticket"`
+		Port   json.Number `json:"port"`
+		UPID   string      `json:"upid"`
+	}
+	if err := a.call(ctx, http.MethodPost, base+"/termproxy", url.Values{"serial": {"serial0"}}, &tp); err != nil {
+		return nil, err
+	}
+	// The clock starts now: the ticket is valid for 40 seconds, bound to token, path and port.
+	q := url.Values{"port": {tp.Port.String()}, "vncticket": {tp.Ticket}}
+	conn, _, err := websocket.Dial(ctx, a.WSBase+"/api2/json"+base+"/vncwebsocket?"+q.Encode(),
+		&websocket.DialOptions{HTTPClient: a.HTTP, HTTPHeader: a.authHeader()})
+	if err != nil {
+		return nil, err
+	}
+	// termproxy first expects "<user>:<ticket>\n" and answers with "OK".
+	if err := conn.Write(ctx, websocket.MessageText, []byte(tp.User+":"+tp.Ticket+"\n")); err != nil {
+		return nil, err
+	}
+	_, msg, err := conn.Read(ctx)
+	if err != nil || !bytes.HasPrefix(msg, []byte("OK")) {
+		conn.Close(websocket.StatusPolicyViolation, "termproxy handshake failed")
+		return nil, fmt.Errorf("termproxy handshake failed (err=%v)", err)
+	}
+	// Whatever follows "OK" is already console output.
+	return &Terminal{conn: conn, UPID: tp.UPID, pending: msg[2:]}, nil
+}
+```
+
+`Terminal` frames input the way termproxy expects it: `0:<length>:<data>`; `1:<cols>:<rows>:` resizes, `2` is a ping.
+
+The protocol – login line, `OK`, the frames `0:`, `1:` and `2` – is not formally documented; it lives in the code of the Proxmox client `pve-xtermjs`. Whether `vncwebsocket` accepts an API token is open as well: the forum has reports of success and of 401s. If it fails, the gateway needs a Proxmox user with a password in OpenBao and a session ticket (`POST /access/ticket`) – a step back from part 2. Both belong in contract tests.
+
+### Authorization per machine
+
+Part 5 checked permissions at project level and announced a type `virtual_machine` for permissions on individual resources. The console is that case: a customer wants to give a contractor the console of one machine, not editor rights on the project.
+
+```
+type virtual_machine
+  relations
+    define project: [project]
+    define console_operator: [user]
+    define can_console: console_operator or editor from project
+```
+
+On creation, the API writes the tuple `virtual_machine:<uid>#project@project:7f3k2m`, with the UID as the stable ID. The middleware maps the operation `CreateConsoleSession` to `can_console` and checks against the object `virtual_machine:<uid>`, not against the project.
+
+A session lives longer than a request. The gateway therefore repeats the check every 60 seconds and ends the session if it comes back negative or OpenFGA does not answer – fail closed, as in part 5.
+
+### Limits per session
+
+```go
+// Limits of a console session. A session nobody ends is an open door.
+type SessionLimits struct {
+	TokenTTL     time.Duration // 30 s: from request to connect
+	Idle         time.Duration // 15 min without input: end
+	Max          time.Duration // 60 min in total, then request again
+	RecheckEvery time.Duration // 60 s: ask OpenFGA again
+	PerMachine   int           // 1 serial session per machine
+}
+```
+
+The idle limit measures input: a log scrolling by keeps no session open. A serial port has exactly one reader, so a second session gets `409 Conflict`. On top comes a rate limit per project, because every session starts a process on a hypervisor.
+
+### Audit and recording
+
+Every session creates entries in the API's tenant-level audit log (part 7): requested, connected, ended, with user, machine, type, duration, reason for the end and the UPID of the `termproxy` task. In the Proxmox task log, the user is only the gateway's token; who sat at the console is known only to the API's audit log. The UPID links the two.
+
+Whether the **content** is recorded is up to the customer, per project. When platform staff access a customer's console during an incident, however, that is an access to customer data, and C5 requires in IDM-07 that the customer is informed. The gateway always records these sessions and reports them.
+
+Only the serial console's **output** is recorded, in asciinema's asciicast format, in the WORM archive from part 7. A password typed without echo therefore appears in no recording. For VNC there is metadata only.
+
+### In the browser
+
+On the customer side, [xterm.js](https://xtermjs.org/) (currently 6.0) runs the serial console and [noVNC](https://novnc.com/) (currently 1.7) the screen, both in the portal. For the serial console to show anything, the template needs `serial0: socket` and the image a kernel parameter `console=ttyS0` with a login on that port – one more check for the pipeline from part 8. We keep the screen (`vga: std`); with `vga: serial0` in the config, the serial port would replace it.
+
+For VNC, `vncproxy` with `websocket=1` returns a password for the VNC protocol. In the proof of concept the gateway passes it to noVNC; it is valid for one connection on a port only the gateway can reach. A cleaner design has the gateway run the VNC handshake itself and offer the browser only "no authentication" over the already authenticated websocket.
+
+## Password and keys via the guest agent
+
+Sometimes a console is not enough, because the customer does not know the password or there never was one – cloud images have no password for the default user. The QEMU guest agent has `guest-set-user-password` for this, and Proxmox exposes it as `POST /nodes/{node}/qemu/{vmid}/agent/set-user-password`.
+
+The permission is the catch. Proxmox VE 9.3 splits the guest agent privileges: part 8 needed only `VM.GuestAgent.FileSystemMgmt` for snapshots. `set-user-password`, however, requires `VM.GuestAgent.Unrestricted` – the same privilege as `agent/exec`, which runs arbitrary commands as root in the guest. A token that may set passwords can do anything in every machine of the pool. It belongs neither in the controller nor in the console gateway, but in a small service of its own, with its own token, its own alert on every use and no inbound connections from the internet.
+
+Nobody has to see the plain text. The guest agent supports `crypted`: the customer sends a finished hash, for example from `mkpasswd -m yescrypt`, and only that ends up in `/etc/shadow`.
+
+```go
+// SetPasswordHash sets a guest user's password hash. The function does not even accept
+// plain text: neither the API nor Proxmox ever sees the password.
+func (a *AgentAdapter) SetPasswordHash(ctx context.Context, id, user, hash string) error {
+	if !strings.HasPrefix(hash, "$y$") && !strings.HasPrefix(hash, "$6$") { // yescrypt, SHA-512-crypt
+		return fmt.Errorf("%w: expected a yescrypt or SHA-512-crypt hash", driver.ErrInvalid)
+	}
+	node, vmid, err := splitID(id)
+	if err != nil {
+		return err
+	}
+	form := url.Values{"username": {user}, "password": {hash}, "crypted": {"1"}}
+	return a.call(ctx, http.MethodPost,
+		fmt.Sprintf("/nodes/%s/qemu/%d/agent/set-user-password", node, vmid), form, nil)
+}
+```
+
+Four risks remain:
+
+- **The agent belongs to the guest.** A compromised machine can report "success" without doing anything.
+- **Not every guest supports it.** No running agent, no reset, and according to the QEMU documentation not all guests support `crypted`. Windows needs plain text; we do not offer that for now.
+- **The channel is a way in.** Customers who do not want it restrict the agent in their image with `--block-rpcs`; reset and consistent snapshots then no longer work.
+- **Key rotation does not work.** QEMU has had `guest-ssh-add-authorized-keys` since 5.2, but Proxmox does not expose it; via `agent/exec` it would only work with the root privilege from above. Keys in running machines are managed by the customer. Whoever wants rotation without effort uses certificates.
+
+## Zero trust: no SSH from the internet
+
+### Closed by default
+
+Part 4 built zero trust for the provisioning path: no trust based on network position, every connection with a verified identity. For access to customer machines that implies a default: **no machine is reachable via SSH from the internet** unless the customer explicitly wants it. How a machine becomes reachable from outside at all is the topic of [part 10](/blog/building-a-cloud-on-kubernetes-connectivity). For this part it is enough that port 22 is closed by default, and the console works anyway.
+
+### SSH certificates from OpenBao
+
+Instead of static keys in `authorized_keys`, a machine can trust **SSH certificates**. OpenSSH then no longer checks a list of keys but the signature of a CA. OpenBao (currently 2.7) ships the SSH secrets engine, which signs public keys:
+
+```bash
+# One CA per cell
+bao secrets enable -path=ssh-cell-a ssh
+bao write ssh-cell-a/config/ca generate_signing_key=true
+
+# One role per project: certificates are only valid for that project's principal
+bao write ssh-cell-a/roles/project-7f3k2m - <<'EOF'
+{
+  "key_type": "ca",
+  "allow_user_certificates": true,
+  "allowed_users": "project-7f3k2m",
+  "default_user": "project-7f3k2m",
+  "allow_user_key_ids": true,
+  "allowed_extensions": "permit-pty",
+  "default_extensions": { "permit-pty": "" },
+  "ttl": "15m"
+}
+EOF
+```
+
+The customer sends a public key to `POST /v1/projects/{project}/ssh-certificates`. The API checks a relation `can_ssh` on the project via OpenFGA, built like `can_console`, and has OpenBao sign the key, with `key_id` set to the user's subject. sshd logs this key ID on every login, so the guest records which person logged in – not just with which key.
+
+The machine trusts the CA through the `vendor-data` in the seed. The platform writes a file to `/etc/ssh/sshd_config.d/` there:
+
+```text
+TrustedUserCAKeys /etc/ssh/platform-user-ca.pub
+AuthorizedPrincipalsFile /etc/ssh/principals/%u
+```
+
+`/etc/ssh/principals/<user>` contains the project's principal for the image's default user, which the pipeline from part 8 knows. A certificate from project A therefore opens no machine in project B, even though both trust the same CA. `vendor-data` is the right place because it is the platform's default: a customer who does not want it switches it off in their user data with `vendor_data: {enabled: false}`.
+
+A certificate is valid for 15 minutes; whoever leaves the project gets no new one, and no revocation is needed. `authorized_keys` contains at most the key from creation. And the evidence is per person: key ID in the guest's log, signature in OpenBao's audit log, request in the API's audit log. The machine still has to be reachable, though. Bastion hosts or an SSH gateway belong in part 10.
+
+## What already exists
+
+- **AWS** solves the same questions with four services: key pairs (there also generated by AWS), EC2 Instance Connect, which places a public key in the metadata for 60 seconds, the EC2 Serial Console, and Session Manager with an agent in the guest that needs no open port.
+- **OpenStack Nova** has keypairs, config drive and metadata service, and for consoles the `remote-consoles` endpoint with `nova-novncproxy` and `nova-serialproxy` – essentially the same gateway pattern as here, with short-lived tokens.
+- **[Teleport](https://goteleport.com/)** and similar access proxies provide SSH certificates and session recording as a product – an alternative to a CA of one's own, but not to the console via the hypervisor.
+
+## Limits
+
+- **Undocumented protocols.** The termproxy protocol and logging in to `vncwebsocket` with an API token are behaviour, not a contract. Contract tests against every Proxmox version: get a ticket, connect, send characters, resize, time out.
+- **Console means close to root.** The serial console shows the boot process, and with GRUB access one can set `init=/bin/sh`. Whoever has `can_console` can take over the machine. That is why the permission is a relation of its own and not part of `viewer`.
+- **User data is not confidential.** The rules above prevent mistakes, not intent. Whoever writes secrets into user data has them lying around in plain text in several places.
+- **Certificates and sessions.** The certificate is only checked at login; an open SSH session outlives its expiry. Whoever must end access immediately needs an additional way into the guest or at the network boundary.
+- **CA rotation.** `vendor-data` only takes effect on first boot. A new CA does not reach running machines by itself. `TrustedUserCAKeys` can hold several keys; rotation therefore needs a long lead time with both CAs or a tool in the guest that updates the file.
+- **Windows.** For Windows guests, Proxmox defaults to ConfigDrive2, the format Cloudbase-Init expects. The adapter needs a second seed format for it, and passwords only go through the agent in plain text there.
+
+## Compliance
+
+| Measure | ISO/IEC 27001:2022, Annex A | BSI C5:2020 |
+| --- | --- | --- |
+| Public keys only, validated types and lengths, FIDO keys possible; SSH certificates valid for 15 minutes | 5.17 Authentication information, 8.5 Secure authentication | PSS-05 |
+| Password reset only with a crypt() hash, no plain text at the platform | 5.17 | PSS-07 |
+| Console per machine in OpenFGA, checked on open and every 60 seconds, fail closed | 5.15 Access control | PSS-08, PSS-09 |
+| One-time token 30 seconds, idle 15 minutes, at most 60 minutes per session | 8.5 | PSS-06 |
+| Separate tokens for the console gateway (`VM.Console`) and the password service (`VM.GuestAgent.Unrestricted`), separate from the controller | 8.2 Privileged access rights | IDM-06 |
+| Customers never reach Proxmox; console only via gateway and management network | 8.20 Networks security | COS-05 |
+| Audit of every session with user, machine and UPID, retrievable by customers | 8.15 Logging | OPS-15, PSS-04 |
+| Console access by staff always recorded and reported to the customer | 8.2, 8.15 | IDM-07 |
+| No SSH from the internet by default | 8.20 | – |
+
+PSS-07 requires salted hashes on the server side for passwords; here the platform stores nothing at all. PSS-06 requires inactive sessions to be invalidated – the idle limit. IDM-07 additionally needs a process for notifying the customer. With C5:2026 the numbers change, not the measures.
+
+## What comes next
+
+Machines are now accessible: keys and user data on first boot, an emergency console that reveals no Proxmox access, and certificates instead of static keys on request. What remains open is how packets reach a machine at all – and how they get out.
+
+- **[Part 10](/blog/building-a-cloud-on-kubernetes-connectivity)** brings connectivity: how machines become reachable and get to the internet – and with it the question of where a bastion host sits and who may open port 22.
+- **[Part 11](/blog/building-a-cloud-on-kubernetes-object-storage)** adds object storage with an S3 API as the first PaaS service: buckets and access keys as resources, cleanly separated by tenant.
+- **[Part 12](/blog/building-a-cloud-on-kubernetes-day-2-operations)** moves into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.

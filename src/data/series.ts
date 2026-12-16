@@ -82,12 +82,26 @@ export const series: Series[] = [
             {
                 part: 9,
                 title: {
-                    de: "Object Storage: Buckets, Zugangsschlüssel und Tenants",
-                    en: "Object storage: buckets, access keys and tenants",
+                    de: "Zugang zur Maschine: SSH-Keys, Cloud-Init und Konsole",
+                    en: "Access to the machine: SSH keys, cloud-init and console",
                 },
             },
             {
                 part: 10,
+                title: {
+                    de: "Verbindung nach außen: öffentliche IPs, NAT, Load Balancer und DNS",
+                    en: "Connectivity: public IPs, NAT, load balancers and DNS",
+                },
+            },
+            {
+                part: 11,
+                title: {
+                    de: "Object Storage: der erste PaaS-Dienst",
+                    en: "Object storage: the first PaaS service",
+                },
+            },
+            {
+                part: 12,
                 title: {
                     de: "Day 2 Operations: Upgrades, Scaling und Ausfälle",
                     en: "Day 2 operations: upgrades, scaling and failures",

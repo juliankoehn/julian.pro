@@ -825,5 +825,7 @@ The platform now has a front door: customers log in, get only what they are allo
 - **[Part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations)** defines which labels and annotations exist, who may set them, and how an admin finds out with `kubectl` which tenant an object belongs to – all the way down to the VM in Proxmox.
 - **[Part 7](/blog/building-a-cloud-on-kubernetes-observability)** makes the platform observable: structured logs, controller metrics, tracing from the API request through the middlewares down to the Proxmox task, and alerts that target symptoms rather than causes – a sweeper that finds quota discrepancies, for example, or a meter that has stopped delivering.
 - **[Part 8](/blog/building-a-cloud-on-kubernetes-block-storage)** adds storage: volumes, images and snapshots, hyperconverged in the proof of concept and as a separate storage cluster in production.
-- **[Part 9](/blog/building-a-cloud-on-kubernetes-object-storage)** adds object storage with an S3 API: buckets and access keys as resources, cleanly separated by tenant.
-- **Part 10** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.
+- **[Part 9](/blog/building-a-cloud-on-kubernetes-machine-access)** covers access to the machine: SSH keys, cloud-init and an emergency console, without customers ever seeing Proxmox.
+- **[Part 10](/blog/building-a-cloud-on-kubernetes-connectivity)** connects the VPCs to the internet: public IPs, NAT gateways, load balancers and DNS.
+- **[Part 11](/blog/building-a-cloud-on-kubernetes-object-storage)** adds object storage with an S3 API: buckets and access keys as resources, cleanly separated by tenant.
+- **Part 12** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.

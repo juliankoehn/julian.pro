@@ -401,7 +401,7 @@ Für mehrere Volumes einer Datenbank, etwa Daten und Logs, kennt Ceph **Group Sn
 
 ### Snapshot ist kein Backup
 
-Ein RBD-Snapshot liegt im selben Cluster auf denselben Platten wie das Volume. Er schützt gegen ein versehentliches `rm -rf`, nicht gegen den Verlust des Clusters oder einen kompromittierten Admin. Backups bleiben Sache des Proxmox Backup Servers aus [Teil 10](/blog/cloud-auf-kubernetes-bauen-day-2-operations), mit einer Lücke: Backup-Jobs sichern Maschinen mit ihren angehängten Disks. Ein abgehängtes Volume sichert niemand. Dafür braucht es einen eigenen Weg, etwa `rbd export-diff` in den Object Storage aus Teil 9, oder eine klare Produktaussage: Gesichert wird, was angehängt ist.
+Ein RBD-Snapshot liegt im selben Cluster auf denselben Platten wie das Volume. Er schützt gegen ein versehentliches `rm -rf`, nicht gegen den Verlust des Clusters oder einen kompromittierten Admin. Backups bleiben Sache des Proxmox Backup Servers aus [Teil 12](/blog/cloud-auf-kubernetes-bauen-day-2-operations), mit einer Lücke: Backup-Jobs sichern Maschinen mit ihren angehängten Disks. Ein abgehängtes Volume sichert niemand. Dafür braucht es einen eigenen Weg, etwa `rbd export-diff` in den Object Storage aus Teil 11, oder eine klare Produktaussage: Gesichert wird, was angehängt ist.
 
 ## Images
 
@@ -411,7 +411,7 @@ Ein **Image** ist eine Disk-Vorlage. Plattform-Images liegen in einem eigenen Na
 
 ```go
 type ImageSpec struct {
-	// Woher die Datei kommt, z. B. aus dem Object Storage aus Teil 9.
+	// Woher die Datei kommt, z. B. aus dem Object Storage aus Teil 11.
 	URL string `json:"url"`
 	// +kubebuilder:validation:Pattern=`^sha256:[a-f0-9]{64}$`
 	Digest string `json:"digest"`
@@ -495,7 +495,7 @@ RBD-Images sind thin: Ein Volume mit 500 GiB belegt nur, was geschrieben wurde. 
             severity: ticket
 ```
 
-Der Faktor 2,5 ist eine Betriebsentscheidung; er hängt davon ab, wie voll Volumes im Mittel werden. Eine Klasse über der Grenze nimmt keine neuen Volumes an, und die API meldet das als Kapazitätsproblem, nicht als Quota-Fehler des Kunden. Kapazitätsplanung ist Thema von [Teil 10](/blog/cloud-auf-kubernetes-bauen-day-2-operations).
+Der Faktor 2,5 ist eine Betriebsentscheidung; er hängt davon ab, wie voll Volumes im Mittel werden. Eine Klasse über der Grenze nimmt keine neuen Volumes an, und die API meldet das als Kapazitätsproblem, nicht als Quota-Fehler des Kunden. Kapazitätsplanung ist Thema von [Teil 12](/blog/cloud-auf-kubernetes-bauen-day-2-operations).
 
 ## Metering und Quotas
 
@@ -549,7 +549,9 @@ PSS-11 verlangt für bereitgestellte Images genau, was die Pipeline liefert: Hä
 
 ## Wie es weitergeht
 
-Maschinen haben jetzt Disks, die sie überleben, Snapshots auf Knopfdruck und Images aus einer Pipeline – auf einem Storage, der keinem Hypervisor gehört. Was noch fehlt, ist Speicher für Daten, die gar keine Maschine brauchen.
+Maschinen haben jetzt Disks, die sie überleben, Snapshots auf Knopfdruck und Images aus einer Pipeline – auf einem Storage, der keinem Hypervisor gehört. Was noch fehlt, ist der Weg in die Maschine und aus dem Netz hinaus – und danach Speicher für Daten, die gar keine Maschine brauchen.
 
-- **[Teil 9](/blog/cloud-auf-kubernetes-bauen-object-storage)** ergänzt Object Storage mit S3-API: Buckets und Zugangsschlüssel als Ressourcen, sauber nach Tenants getrennt. Dort bekommen auch die Image-Dateien und Volume-Exporte aus diesem Teil ihren Platz.
-- **[Teil 10](/blog/cloud-auf-kubernetes-bauen-day-2-operations)** geht in den Betrieb (Day 2): Upgrades von Controller, Kubernetes und Proxmox ohne Ausfall, geplante Neustarts, Sharding und Kapazitätsplanung – und was passiert, wenn ein Hypervisor ausfällt.
+- **[Teil 9](/blog/cloud-auf-kubernetes-bauen-machine-access)** regelt den Zugang zur Maschine: SSH-Keys, Cloud-Init und eine Notfallkonsole, ohne dass Kunden Proxmox zu sehen bekommen.
+- **[Teil 10](/blog/cloud-auf-kubernetes-bauen-connectivity)** verbindet die VPCs mit dem Internet: öffentliche IPs, NAT-Gateways, Load Balancer und DNS.
+- **[Teil 11](/blog/cloud-auf-kubernetes-bauen-object-storage)** ergänzt Object Storage mit S3-API: Buckets und Zugangsschlüssel als Ressourcen, sauber nach Tenants getrennt. Dort bekommen auch die Image-Dateien und Volume-Exporte aus diesem Teil ihren Platz.
+- **[Teil 12](/blog/cloud-auf-kubernetes-bauen-day-2-operations)** geht in den Betrieb (Day 2): Upgrades von Controller, Kubernetes und Proxmox ohne Ausfall, geplante Neustarts, Sharding und Kapazitätsplanung – und was passiert, wenn ein Hypervisor ausfällt.

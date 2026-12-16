@@ -35,7 +35,7 @@ Die Frage hat zwei Ebenen, die man leicht verwechselt:
 - **Welches Objekt gehört zu welchem Objekt?** Das beantworten die `ownerReferences` aus [Teil 3](/blog/cloud-auf-kubernetes-bauen-netzwerke): Eine Maschine gehört zu ihrem Network, ein Network zu seiner VPC. Sie steuern die Garbage Collection und gelten nur innerhalb eines Namespaces.
 - **Welcher Kunde besitzt ein Objekt?** Das beantworten Tenant-Labels. Sie steuern nichts im Cluster, aber alles im Betrieb: Selektion, Abrechnung, Anreicherung von Logs, Inventar.
 
-Um die zweite Ebene geht es hier. Und dabei hat die Serie bisher nicht sauber gearbeitet. Die Public API nutzte in der ersten Fassung von Teil 5 Keys wie `cloud.example/organization`, `cloud.example/project` und `cloud.example/display-name`. Alle anderen Teile verwenden die Form `<komponente>.example.cloud/…`: der Finalizer `compute.example.cloud/cleanup` aus [Teil 1](/blog/cloud-auf-kubernetes-bauen-control-plane), `compute.example.cloud/network-cleanup` aus Teil 3, `metering.example.cloud/flush` und `api.example.cloud/request-fingerprint` aus Teil 5, `trace.example.cloud/traceparent` aus Teil 7, `compute.example.cloud/cluster` und `compute.example.cloud/restart-policy` aus Teil 10, dazu die SPIFFE-IDs unter `cell-a.example.cloud` und die Registry `registry.example.cloud` aus Teil 4.
+Um die zweite Ebene geht es hier. Und dabei hat die Serie bisher nicht sauber gearbeitet. Die Public API nutzte in der ersten Fassung von Teil 5 Keys wie `cloud.example/organization`, `cloud.example/project` und `cloud.example/display-name`. Alle anderen Teile verwenden die Form `<komponente>.example.cloud/…`: der Finalizer `compute.example.cloud/cleanup` aus [Teil 1](/blog/cloud-auf-kubernetes-bauen-control-plane), `compute.example.cloud/network-cleanup` aus Teil 3, `metering.example.cloud/flush` und `api.example.cloud/request-fingerprint` aus Teil 5, `trace.example.cloud/traceparent` aus Teil 7, `compute.example.cloud/cluster` und `compute.example.cloud/restart-policy` aus Teil 12, dazu die SPIFFE-IDs unter `cell-a.example.cloud` und die Registry `registry.example.cloud` aus Teil 4.
 
 Zwei Schreibweisen für dieselbe Plattform sind kein Schönheitsfehler. Eine Admission Policy, die reservierte Präfixe schützt, ein `grep` über alle Manifeste, ein Selektor im Collector – alles davon schlägt fehl, sobald es zwei Konventionen gibt. Dieser Teil entscheidet die Frage. Teil 5 ist entsprechend angepasst.
 
@@ -80,24 +80,28 @@ Damit ergibt sich die vollständige Liste. Sie ist abschließend: Was hier nicht
 | --- | --- | --- | --- | --- |
 | `tenant.example.cloud/organization` | Label | Public API | Namespace, VPC, Network, VirtualMachine | ID der Organisation |
 | `tenant.example.cloud/project` | Label | Public API | Namespace, VPC, Network, VirtualMachine | ID des Projekts |
-| `compute.example.cloud/cluster` | Label | Public API (Platzierung) | VirtualMachine | Proxmox-Cluster, Sharding (Teil 10) |
+| `compute.example.cloud/cluster` | Label | Public API (Platzierung) | VirtualMachine | Proxmox-Cluster, Sharding (Teil 12) |
 | `app.kubernetes.io/managed-by` | Label | Public API | alle Objekte, die sie anlegt | `iaas-api` |
 | `app.kubernetes.io/part-of` | Label | Public API | alle Objekte, die sie anlegt | `example-cloud` |
 | `api.example.cloud/display-name` | Annotation | Public API | VPC, Network, VirtualMachine | Anzeigename des Kunden |
 | `api.example.cloud/request-fingerprint` | Annotation | Public API | VirtualMachine | Idempotenz (Teil 5) |
 | `trace.example.cloud/traceparent` | Annotation | Public API | VPC, Network, VirtualMachine | Korrelationshinweis (Teil 7) |
-| `compute.example.cloud/restart-policy` | Annotation | Conversion Webhook | VirtualMachine, nur in `v1alpha1` | Rundweg von `restartPolicy` (Teil 10) |
+| `compute.example.cloud/restart-policy` | Annotation | Conversion Webhook | VirtualMachine, nur in `v1alpha1` | Rundweg von `restartPolicy` (Teil 12) |
 | `compute.example.cloud/cleanup` | Finalizer | IaaS-Controller | VirtualMachine | Abbau in Proxmox (Teil 1) |
 | `compute.example.cloud/network-cleanup` | Finalizer | IaaS-Controller | Network | Abbau des VNets (Teil 3) |
-| `metering.example.cloud/flush` | Finalizer | Meter | VirtualMachine, Volume | letzte Usage-Events (Teil 5) |
+| `metering.example.cloud/flush` | Finalizer | Meter | VirtualMachine, Volume, PublicIP, NATGateway, LoadBalancer | letzte Usage-Events (Teil 5) |
 | `compute.example.cloud/volume-cleanup` | Finalizer | IaaS-Controller | Volume | Abbau im Ceph-Cluster, sicheres Löschen (Teil 8) |
 | `compute.example.cloud/snapshot-cleanup` | Finalizer | IaaS-Controller | Snapshot | Abbau des Ceph-Snapshots (Teil 8) |
 | `compute.example.cloud/image-cleanup` | Finalizer | IaaS-Controller | Image | Abbau des Images (Teil 8) |
-| `objectstorage.example.cloud/cleanup` | Finalizer | Object-Storage-Controller | Bucket, AccessKey | Abbau in der RADOS Gateway (Teil 9) |
+| `compute.example.cloud/publicip-cleanup` | Finalizer | IaaS-Controller | PublicIP | Übersetzung an der Edge entfernen, Adresse ins IPAM zurück (Teil 10) |
+| `compute.example.cloud/natgateway-cleanup` | Finalizer | IaaS-Controller | NATGateway | Abbau des NAT-Gateways an der Edge (Teil 10) |
+| `compute.example.cloud/loadbalancer-cleanup` | Finalizer | IaaS-Controller | LoadBalancer | Abbau der Load-Balancer-Instanzen (Teil 10) |
+| `dns.example.cloud/cleanup` | Finalizer | DNS-Controller | DNSZone, DNSRecord | Abbau in PowerDNS (Teil 10) |
+| `objectstorage.example.cloud/cleanup` | Finalizer | Object-Storage-Controller | Bucket, AccessKey | Abbau im RADOS Gateway (Teil 11) |
 
 Zwei Zeilen brauchen eine Erklärung. `app.kubernetes.io/managed-by` und `app.kubernetes.io/part-of` gehören zu den empfohlenen Labels von Kubernetes. Sie sagen, welches Werkzeug ein Objekt verwaltet und zu welcher größeren Anwendung es gehört. Für Tenant-Objekte ist das die Public API; die Deployments der Plattform selbst tragen sie ohnehin, wie das `app.kubernetes.io/name` aus Teil 4.
 
-Und `compute.example.cloud/restart-policy` ist keine Annotation, die jemand setzt. In Teil 10 bekommt `v1beta1` das Feld `spec.restartPolicy`, das `v1alpha1` nicht kennt. Liest ein alter Client das Objekt als `v1alpha1`, legt der Conversion Webhook den Wert in diese Annotation, damit er beim Zurückschreiben nicht verloren geht, und entfernt sie bei der Umrechnung nach `v1beta1` wieder. In der Storage Version steht sie nie. Sie ist die Übergangsform aus der Zeit von `v1alpha1` und verschwindet mit dieser Version.
+Und `compute.example.cloud/restart-policy` ist keine Annotation, die jemand setzt. In Teil 12 bekommt `v1beta1` das Feld `spec.restartPolicy`, das `v1alpha1` nicht kennt. Liest ein alter Client das Objekt als `v1alpha1`, legt der Conversion Webhook den Wert in diese Annotation, damit er beim Zurückschreiben nicht verloren geht, und entfernt sie bei der Umrechnung nach `v1beta1` wieder. In der Storage Version steht sie nie. Sie ist die Übergangsform aus der Zeit von `v1alpha1` und verschwindet mit dieser Version.
 
 ## Tenant-Labels: am Namespace und an jeder Ressource
 
@@ -116,7 +120,7 @@ Eine Network Policy mit `namespaceSelector` hilft dagegen hier nicht: In Tenant-
 - Der Meter aus Teil 5 liest Organisation und Projekt direkt aus dem Objekt, das er gerade verarbeitet, ohne Zusatzabfrage.
 - Ein Objekt verlässt seinen Namespace-Kontext öfter, als man denkt: als YAML in einem Ticket, in einem Velero-Backup, als Body im Audit-Log auf Level `RequestResponse`, als Log-Record aus dem `k8s_objects`-Receiver. Dort reisen seine Labels mit, der Namespace allein sagt ohne Nachschlagen nichts.
 
-Velero ist dabei ein gutes Argument für Labels. Nach einem Restore hat jede Custom Resource eine neue UID (Teil 10), Labels bleiben erhalten. Die Zuordnung zum Tenant überlebt also genau den Fall, in dem der stabile Key aus Teil 2 bricht.
+Velero ist dabei ein gutes Argument für Labels. Nach einem Restore hat jede Custom Resource eine neue UID (Teil 12), Labels bleiben erhalten. Die Zuordnung zum Tenant überlebt also genau den Fall, in dem der stabile Key aus Teil 2 bricht.
 
 Der Preis der Redundanz ist, dass Namespace und Ressource sich widersprechen könnten. Das verhindert die Admission Policy im nächsten Abschnitt.
 
@@ -146,16 +150,20 @@ spec:
       - apiGroups: ["compute.example.cloud"]
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["vpcs", "networks", "virtualmachines", "volumes", "snapshots", "images"]
+        resources: ["vpcs", "networks", "virtualmachines", "volumes", "snapshots", "images", "sshkeys", "publicips", "natgateways", "loadbalancers"]
       - apiGroups: ["objectstorage.example.cloud"]
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE"]
         resources: ["buckets", "accesskeys"]
+      - apiGroups: ["dns.example.cloud"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["dnszones", "dnsrecords"]
   matchConditions:
     # Namespaces nur, wenn sie Tenant-Namespaces sind oder als solche markiert werden sollen.
     - name: tenant-scope
       expression: >-
-        request.resource.group in ['compute.example.cloud', 'objectstorage.example.cloud'] ||
+        request.resource.group in ['compute.example.cloud', 'objectstorage.example.cloud', 'dns.example.cloud'] ||
         object.metadata.name.startsWith('p-') ||
         object.?metadata.labels['tenant.example.cloud/project'].hasValue()
     # Plattform-Images (Teil 8) gehören keinem Tenant.
@@ -244,7 +252,7 @@ const (
 	AnnotationDisplayName        = "api.example.cloud/display-name"
 	AnnotationRequestFingerprint = "api.example.cloud/request-fingerprint"
 	AnnotationTraceparent        = "trace.example.cloud/traceparent"
-	// Nur in der v1alpha1-Darstellung, gesetzt vom Conversion Webhook (Teil 10).
+	// Nur in der v1alpha1-Darstellung, gesetzt vom Conversion Webhook (Teil 12).
 	AnnotationRestartPolicy = "compute.example.cloud/restart-policy"
 )
 
@@ -255,7 +263,11 @@ const (
 	FinalizerVolumeCleanup   = "compute.example.cloud/volume-cleanup"   // Teil 8
 	FinalizerSnapshotCleanup = "compute.example.cloud/snapshot-cleanup" // Teil 8
 	FinalizerImageCleanup    = "compute.example.cloud/image-cleanup"    // Teil 8
-	FinalizerObjectCleanup   = "objectstorage.example.cloud/cleanup"    // Teil 9
+	FinalizerPublicIPCleanup = "compute.example.cloud/publicip-cleanup"     // Teil 10
+	FinalizerNATCleanup      = "compute.example.cloud/natgateway-cleanup"   // Teil 10
+	FinalizerLBCleanup       = "compute.example.cloud/loadbalancer-cleanup" // Teil 10
+	FinalizerDNSCleanup      = "dns.example.cloud/cleanup"                  // Teil 10
+	FinalizerObjectCleanup   = "objectstorage.example.cloud/cleanup"    // Teil 11
 )
 
 const (
@@ -347,7 +359,7 @@ type Owner struct {
 }
 ```
 
-Der Controller füllt sie aus den Labels, der Adapter baut daraus die Beschreibung. Ein Key pro Zeile, und gelesen wird nach Key, nie nach Zeilennummer – sonst bricht `FindByOwner` aus Teil 10 an der ersten neuen Zeile:
+Der Controller füllt sie aus den Labels, der Adapter baut daraus die Beschreibung. Ein Key pro Zeile, und gelesen wird nach Key, nie nach Zeilennummer – sonst bricht `FindByOwner` aus Teil 12 an der ersten neuen Zeile:
 
 ```go
 // Im Controller
@@ -381,7 +393,7 @@ Den Anzeigenamen aus `api.example.cloud/display-name` schreibt der Adapter bewus
 
 Warum nicht Tags? Proxmox erlaubt in Tags Buchstaben, Ziffern, `_`, `-`, `+` und `.` (Teil 2), ein Tag `org-q4x9ta` wäre also möglich. Tags erscheinen aber direkt im Ressourcenbaum und in der Übersicht aller Gäste, ohne dass jemand eine VM öffnet. Aus einer ID pro Organisation würde eine anklickbare Kundenlandkarte für jeden mit Leserechten. Tags bleiben deshalb, was sie in Teil 2 waren: `k8s-managed`, die Aussage „diese Maschine verwaltet der Controller“. Tenant-Informationen stehen in der Beschreibung, und dort nur als IDs.
 
-Zwei Einschränkungen gelten. Erstens kann ein Proxmox-Admin mit `VM.Config.Options` die Beschreibung ändern. Sie ist ein Hinweis, kein Nachweis. Verbindlich ist der Name `k8s-<uid>`, den der Clone-Aufruf vergibt, und von dort führt der Weg über die UID zur Custom Resource mit ihren geschützten Labels. Zweitens bekommen nur neue Maschinen die neue Beschreibung, weil der Adapter sie beim Clone setzt. Bestehende Maschinen zieht ein einmaliger Job nach, der für jede Custom Resource `Adopt` aus Teil 10 mit unverändertem Namen aufruft.
+Zwei Einschränkungen gelten. Erstens kann ein Proxmox-Admin mit `VM.Config.Options` die Beschreibung ändern. Sie ist ein Hinweis, kein Nachweis. Verbindlich ist der Name `k8s-<uid>`, den der Clone-Aufruf vergibt, und von dort führt der Weg über die UID zur Custom Resource mit ihren geschützten Labels. Zweitens bekommen nur neue Maschinen die neue Beschreibung, weil der Adapter sie beim Clone setzt. Bestehende Maschinen zieht ein einmaliger Job nach, der für jede Custom Resource `Adopt` aus Teil 12 mit unverändertem Namen aufruft.
 
 Für Netze bleibt es bei Teil 3. Der Alias eines VNets ist `k8s-<uid>` und zeigt auf das Network. Zonen haben kein solches Feld; ihre ID leitet sich aus der UID der VPC ab.
 
@@ -616,5 +628,7 @@ Jedes Objekt der Plattform weiß jetzt, wem es gehört – geschützt durch eine
 
 - **[Teil 7](/blog/cloud-auf-kubernetes-bauen-observability)** macht die Plattform beobachtbar: strukturierte Logs mit Organisation, Projekt und UID, Metriken des Controllers ohne Kardinalitätsfalle, Tracing vom API-Request bis zum Proxmox-Task, Audit-Logs mit Aufbewahrung und Alerts, die auf Symptome statt auf Ursachen zielen.
 - **[Teil 8](/blog/cloud-auf-kubernetes-bauen-block-storage)** bringt Storage: Volumes, Images und Snapshots, hyperkonvergent im Proof of Concept und als eigener Storage-Cluster in Produktion.
-- **[Teil 9](/blog/cloud-auf-kubernetes-bauen-object-storage)** ergänzt Object Storage mit S3-API: Buckets und Zugangsschlüssel als Ressourcen, sauber nach Tenants getrennt.
-- **[Teil 10](/blog/cloud-auf-kubernetes-bauen-day-2-operations)** geht in den Betrieb (Day 2): Upgrades, geplante Neustarts, Sharding über das Label `compute.example.cloud/cluster` und was passiert, wenn ein Hypervisor ausfällt.
+- **[Teil 9](/blog/cloud-auf-kubernetes-bauen-machine-access)** regelt den Zugang zur Maschine: SSH-Keys, Cloud-Init und eine Notfallkonsole, ohne dass Kunden Proxmox zu sehen bekommen.
+- **[Teil 10](/blog/cloud-auf-kubernetes-bauen-connectivity)** verbindet die VPCs mit dem Internet: öffentliche IPs, NAT-Gateways, Load Balancer und DNS.
+- **[Teil 11](/blog/cloud-auf-kubernetes-bauen-object-storage)** ergänzt Object Storage mit S3-API: Buckets und Zugangsschlüssel als Ressourcen, sauber nach Tenants getrennt.
+- **[Teil 12](/blog/cloud-auf-kubernetes-bauen-day-2-operations)** geht in den Betrieb (Day 2): Upgrades, geplante Neustarts, Sharding über das Label `compute.example.cloud/cluster` und was passiert, wenn ein Hypervisor ausfällt.

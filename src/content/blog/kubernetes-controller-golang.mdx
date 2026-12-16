@@ -20,6 +20,7 @@ updated: 2026-12-16
 ---
 
 import IaasArchitecture from "../../components/diagrams/iaas-architecture.astro";
+import BigPicture from "../../components/diagrams/big-picture.astro";
 
 If you want to run your own cloud today – as a data centre, a systems integrator or for your own public administration – there is no shortage of hypervisors. Proxmox VE has just shipped version 9.3 and is the first choice for many. OpenStack has been running large clouds for years. Underneath, it is almost always KVM. Each of them is good in its own way.
 
@@ -28,6 +29,12 @@ What is missing is rarely the hypervisor. What is missing is the layer on top: a
 In this series I build that layer with Kubernetes as the control plane. Not because the virtual machines should run in Kubernetes – they don't – but because Kubernetes is a mature tool for exactly one problem: recording a desired state and pulling the world towards it until it matches.
 
 This first part describes the architecture and builds the core: an IaaS controller in Go, using Kubebuilder v4.16 and controller-runtime v0.25. Platform services (PaaS) such as managed databases are a topic of their own and come later.
+
+## The big picture
+
+Before going into detail, a look at where the series is heading. The picture shows the finished platform across two regions: the global services at the top, below them Region West in detail with edge, control plane, ports and one cell of hypervisors, fabric and Ceph. Region East is built the same way and shown dashed as the next expansion. Every box with a part number leads to the part that describes it. This first part builds the yellow box: the IaaS controller.
+
+<BigPicture lang="en" />
 
 ## The architecture
 
@@ -78,14 +85,14 @@ What the correction looks like depends on the deviation:
 
 - **Machine stopped but should be running:** start it.
 - **Cores or memory changed by hand:** reset to the spec.
-- **Machine deleted in the hypervisor:** if it was never fully created, the controller creates it again – the stable key shows that it is missing. If it had already run, its data is gone with it. Then the controller reports the drift instead of quietly putting an empty machine in its place ([part 10](/blog/building-a-cloud-on-kubernetes-day-2-operations)).
+- **Machine deleted in the hypervisor:** if it was never fully created, the controller creates it again – the stable key shows that it is missing. If it had already run, its data is gone with it. Then the controller reports the drift instead of quietly putting an empty machine in its place ([part 12](/blog/building-a-cloud-on-kubernetes-day-2-operations)).
 - **Machine with our key but no custom resource:** an orphan. It is torn down after a grace period.
 
 Not every correction should run automatically. Anything that can destroy data, such as shrinking a disk or rebuilding a machine, is better only reported: through a condition like `Drifted=True` with a reason, plus an alert. A human then decides.
 
 ### Retrying without repeating yourself
 
-The hypervisor is unreachable right now? The controller puts the item back into its work queue and tries again later, with growing intervals: the default rate limiter waits 5 milliseconds after the first failure and doubles up to 1,000 seconds. There is no global cap on calls to the hypervisor – that belongs in the adapter ([part 10](/blog/building-a-cloud-on-kubernetes-day-2-operations)). Any given resource is only ever processed by one worker at a time. Nobody has to write their own retry logic.
+The hypervisor is unreachable right now? The controller puts the item back into its work queue and tries again later, with growing intervals: the default rate limiter waits 5 milliseconds after the first failure and doubles up to 1,000 seconds. There is no global cap on calls to the hypervisor – that belongs in the adapter ([part 12](/blog/building-a-cloud-on-kubernetes-day-2-operations)). Any given resource is only ever processed by one worker at a time. Nobody has to write their own retry logic.
 
 ### Status everyone can read
 
@@ -391,5 +398,7 @@ This part built the control plane. The next parts fill it in:
 - **[Part 6](/blog/building-a-cloud-on-kubernetes-labels-annotations)** defines which labels and annotations exist, who may set them, and how an admin finds out with `kubectl` which tenant an object belongs to – all the way down to the VM in Proxmox.
 - **Part 7** makes the platform observable: structured logs, controller metrics, tracing from the API request down to the Proxmox task, and alerts that target symptoms rather than causes.
 - **[Part 8](/blog/building-a-cloud-on-kubernetes-block-storage)** adds storage: volumes, images and snapshots, hyperconverged in the proof of concept and as a separate storage cluster in production.
-- **[Part 9](/blog/building-a-cloud-on-kubernetes-object-storage)** adds object storage with an S3 API: buckets and access keys as resources, cleanly separated by tenant.
-- **Part 10** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.
+- **[Part 9](/blog/building-a-cloud-on-kubernetes-machine-access)** covers access to the machine: SSH keys, cloud-init and an emergency console, without customers ever seeing Proxmox.
+- **[Part 10](/blog/building-a-cloud-on-kubernetes-connectivity)** connects the VPCs to the internet: public IPs, NAT gateways, load balancers and DNS.
+- **[Part 11](/blog/building-a-cloud-on-kubernetes-object-storage)** adds object storage with an S3 API: buckets and access keys as resources, cleanly separated by tenant.
+- **Part 12** goes into operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails.

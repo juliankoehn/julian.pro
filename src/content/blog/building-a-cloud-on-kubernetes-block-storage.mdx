@@ -401,7 +401,7 @@ For several volumes of one database, such as data and logs, Ceph has **group sna
 
 ### A snapshot is not a backup
 
-An RBD snapshot lives in the same cluster on the same disks as the volume. It protects against an accidental `rm -rf`, not against losing the cluster or a compromised admin. Backups remain the job of the Proxmox Backup Server from [part 10](/blog/building-a-cloud-on-kubernetes-day-2-operations), with one gap: backup jobs back up machines with their attached disks. Nobody backs up a detached volume. That needs a path of its own, such as `rbd export-diff` into the object storage from part 9, or a clear product statement: what is attached gets backed up.
+An RBD snapshot lives in the same cluster on the same disks as the volume. It protects against an accidental `rm -rf`, not against losing the cluster or a compromised admin. Backups remain the job of the Proxmox Backup Server from [part 12](/blog/building-a-cloud-on-kubernetes-day-2-operations), with one gap: backup jobs back up machines with their attached disks. Nobody backs up a detached volume. That needs a path of its own, such as `rbd export-diff` into the object storage from part 11, or a clear product statement: what is attached gets backed up.
 
 ## Images
 
@@ -411,7 +411,7 @@ An **Image** is a disk template. Platform images live in a namespace of their ow
 
 ```go
 type ImageSpec struct {
-	// Where the file comes from, e.g. the object storage from part 9.
+	// Where the file comes from, e.g. the object storage from part 11.
 	URL string `json:"url"`
 	// +kubebuilder:validation:Pattern=`^sha256:[a-f0-9]{64}$`
 	Digest string `json:"digest"`
@@ -495,7 +495,7 @@ RBD images are thin: a 500 GiB volume only occupies what has been written. Overc
             severity: ticket
 ```
 
-The factor 2.5 is an operational decision; it depends on how full volumes get on average. A class above the limit accepts no new volumes, and the API reports this as a capacity problem, not as the customer's quota error. Capacity planning is the topic of [part 10](/blog/building-a-cloud-on-kubernetes-day-2-operations).
+The factor 2.5 is an operational decision; it depends on how full volumes get on average. A class above the limit accepts no new volumes, and the API reports this as a capacity problem, not as the customer's quota error. Capacity planning is the topic of [part 12](/blog/building-a-cloud-on-kubernetes-day-2-operations).
 
 ## Metering and quotas
 
@@ -549,7 +549,9 @@ PSS-11 requires for provided images exactly what the pipeline delivers: hardenin
 
 ## What comes next
 
-Machines now have disks that outlive them, snapshots on demand and images from a pipeline – on a storage system that belongs to no hypervisor. What is still missing is storage for data that needs no machine at all.
+Machines now have disks that outlive them, snapshots on demand and images from a pipeline – on a storage system that belongs to no hypervisor. What is still missing is the way into the machine and out of the network – and after that, storage for data that needs no machine at all.
 
-- **[Part 9](/blog/building-a-cloud-on-kubernetes-object-storage)** adds object storage with an S3 API: buckets and access keys as resources, cleanly separated by tenant. The image files and volume exports from this part get their place there as well.
-- **[Part 10](/blog/building-a-cloud-on-kubernetes-day-2-operations)** moves into operations (day 2): upgrades of controller, Kubernetes and Proxmox without downtime, planned restarts, sharding and capacity planning – and what happens when a hypervisor fails.
+- **[Part 9](/blog/building-a-cloud-on-kubernetes-machine-access)** covers access to the machine: SSH keys, cloud-init and an emergency console, without customers ever seeing Proxmox.
+- **[Part 10](/blog/building-a-cloud-on-kubernetes-connectivity)** connects the VPCs to the internet: public IPs, NAT gateways, load balancers and DNS.
+- **[Part 11](/blog/building-a-cloud-on-kubernetes-object-storage)** adds object storage with an S3 API: buckets and access keys as resources, cleanly separated by tenant. The image files and volume exports from this part get their place there as well.
+- **[Part 12](/blog/building-a-cloud-on-kubernetes-day-2-operations)** moves into operations (day 2): upgrades of controller, Kubernetes and Proxmox without downtime, planned restarts, sharding and capacity planning – and what happens when a hypervisor fails.

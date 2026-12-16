@@ -1,0 +1,527 @@
+---
+language: en
+translationKey: cloud-on-kubernetes-10
+series:
+  id: cloud-on-kubernetes
+  part: 10
+title: "Building a cloud on Kubernetes, part 10: Connectivity"
+description: "Public IPs as a re-attachable resource, IPv6 by default, NAT at the edge instead of on the hypervisor, one NAT gateway per VPC, load balancers as dedicated instances per customer and DNS with PowerDNS, Knot DNS and one resolver per VPC – with three new ports and a seventh rule for the path to your own fabric."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+  - networking
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes logo"
+date: 2026-09-15
+updated: 2026-12-16
+---
+
+import Connectivity from "../../components/diagrams/connectivity.astro";
+
+In [part 3](/blog/building-a-cloud-on-kubernetes-networks) the machines got networks: one VPC per project as a VRF of its own, networks with an anycast gateway, addresses from a central IPAM that belongs to no hypervisor. In [part 9](/blog/building-a-cloud-on-kubernetes-machine-access) customers got access to their machines – with SSH keys, cloud-init and a console that is not publicly reachable anywhere.
+
+One thing is still missing: the way out and the way in. A machine in a VPC can neither download updates nor serve a website so far. It has no public address, no load balancer in front of it and no name under which anyone can find it.
+
+This part completes the IaaS layer. It turns public addresses, NAT gateways, load balancers and DNS zones into resources. The guiding question is the same as in part 3: what has to be right in the proof of concept already so that moving to your own EVPN fabric later does not become a rebuild?
+
+## What "outside" means
+
+Four building blocks that customers know from every cloud:
+
+- **Public addresses.** An IPv4 address that is assigned to a machine or a load balancer and can be re-attached. Plus IPv6 for every network.
+- **Egress.** Machines without a public address reach the internet through a NAT gateway of their VPC – with a fixed source address that customers can put into third-party allowlists.
+- **Load balancers.** Spread connections across several machines, at layer 4 or as an HTTP proxy with TLS.
+- **DNS.** Customer zones, reverse records for public addresses and names inside the VPC.
+
+<Connectivity lang="en" />
+
+### Where NAT happens: at the edge, not on the hypervisor
+
+The first decision shapes all others. A public IPv4 address is almost always a 1:1 translation to a private address in the VPC. That translation has to happen somewhere. There are two places for it.
+
+**On the hypervisor.** Proxmox has exit nodes for EVPN zones and SNAT per subnet; Neutron with DVR translates floating IPs on the compute host. That is short and fast, but it ties the translation to the machine's platform. If an address moves from a Proxmox machine to a load balancer elsewhere, the NAT rule migrates between two systems. And moving to the fabric would mean recreating every translation.
+
+**At the edge.** A small group of edge gateways is attached to the border leafs. Each gateway is a member of every tenant VRF and of the public VRF. It translates public addresses, runs the NAT gateways and routes IPv6. To the hypervisors the gateway is just another BGP EVPN peer that announces a default route into every VRF.
+
+We take the edge: Linux with FRRouting and nftables. FRR speaks BGP EVPN with VRFs just as on every Proxmox host. In the proof of concept the edge peers with the Proxmox hosts, later with the leafs of the fabric – nothing changes for the edge. Whether a Proxmox EVPN zone cleanly takes the default route of an external peer instead of its own exit nodes belongs in a test first.
+
+### A seventh rule
+
+Part 3 set up six rules so that moving to your own fabric stays easy. They apply unchanged, and four of them become concrete here:
+
+- **Rule 1:** The spec of a `PublicIP` knows an address family and a target, but no exit nodes, no edge and no nftables table.
+- **Rule 2:** Public addresses, IPv6 prefixes, the route targets of the edge and the resolver address come from the central IPAM.
+- **Rule 5:** Which edge is responsible for a VPC follows from its `NetworkClass`.
+- **Rule 6:** Every new port gets a contract test.
+
+A seventh one joins them: **translation and filtering for traffic to the outside live at the edge, never on the hypervisor.** The Proxmox option `snat` on subnets and the exit nodes of EVPN zones stay unused. In the PoC that costs two additional machines for the edge. In return every public address stays where it is during the move.
+
+## Public addresses
+
+### IPv4 is scarce, IPv6 is the default
+
+Public IPv4 addresses are scarce. The RIPE NCC ran out of its free pool in 2019; new addresses are only available through a waiting list or the transfer market. Since February 2024 AWS charges 0.005 US dollars per hour for every public IPv4 address, attached ones included. On our platform they are therefore a quota dimension of their own, and a small one.
+
+IPv6, on the other hand, is plentiful. Every VPC therefore gets a prefix of its own by default, for example a /56 from the platform's block, and every network a /64 from it. A /64 is the size that SLAAC and most operating systems expect. As with IPv4, the address comes from the IPAM and reaches the machine via cloud-init (`ipconfig0` knows `ip6=`).
+
+This corrects part 3. There, the `cidrBlock` of a VPC is explicitly restricted to IPv4. In `v1alpha2` the spec gets a field `ipv6: Allocated` (default) or `Disabled`; the prefix itself only appears in the status, because it comes from the IPAM and not from the customer. Without NAT an IPv6 address is routable from everywhere. It is still not reachable: the edge drops incoming connections into every VPC until someone explicitly allows them. That is exactly what the next resource is for.
+
+### The PublicIP resource
+
+A `PublicIP` describes what is reachable from outside. For IPv4 that is an address of its own that the edge translates. For IPv6 it is a permission for the global address the target already has. Customers see the same model in both cases.
+
+```go
+// PublicIPSpec describes an externally reachable address of a project.
+type PublicIPSpec struct {
+	// +kubebuilder:validation:Enum=IPv4;IPv6
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="family is immutable"
+	Family string `json:"family"`
+
+	// What the address is attached to. Empty: reserved, but attached nowhere.
+	// Mutable – that is the point of the resource.
+	// +optional
+	Target *PublicIPTarget `json:"target,omitempty"`
+
+	// Name for the PTR record. Only valid if it resolves forward to the address.
+	// +optional
+	ReverseName string `json:"reverseName,omitempty"`
+}
+
+type PublicIPTarget struct {
+	// +kubebuilder:validation:Enum=VirtualMachine;LoadBalancer;NATGateway
+	Kind string `json:"kind"`
+	// Name of the resource in the same namespace.
+	Name string `json:"name"`
+}
+
+type PublicIPStatus struct {
+	// Assigned by the IPAM and immutable afterwards, as long as the resource exists.
+	// +optional
+	Address string `json:"address,omitempty"`
+	// Private address the edge currently translates to (IPv4 only).
+	// +optional
+	TargetAddress string `json:"targetAddress,omitempty"`
+	// +optional
+	Usage []PublicIPUsageSegment `json:"usage,omitempty"`
+	// … PendingTask, LastTask and Conditions as in part 3 …
+}
+```
+
+The assignment deliberately starts from the address, not from the machine. A machine has no `publicIP` field. That way, re-attaching an address means changing a single object, and a machine can be deleted without losing the address. This is the behaviour customers know from elastic IPs and floating IPs.
+
+### Re-attaching without a new address
+
+The reconcile loop of the `PublicIP` follows the pattern from part 3. It waits until the target is ready and reports the reason as a condition:
+
+```go
+func (r *PublicIPReconciler) reconcileIPv4(ctx context.Context, ip *computev1alpha1.PublicIP) (ctrl.Result, error) {
+	owner := driver.OwnerOf(ip) // key, namespace, name, organization, project as in part 6
+	if ip.Status.Address == "" {
+		// From the platform's pool, idempotent via owner.Key.
+		addr, err := r.IPAM.Allocate(ctx, owner, "public-v4")
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		ip.Status.Address = addr.String()
+		return ctrl.Result{}, r.Status().Update(ctx, ip)
+	}
+	// Private address and VPC of the target. Not ready: wait, no error.
+	target, vpcKey, err := r.resolveTarget(ctx, ip)
+	if errors.Is(err, errTargetNotReady) {
+		r.setReady(ip, metav1.ConditionFalse, "TargetNotReady", err.Error())
+		return ctrl.Result{RequeueAfter: time.Minute}, r.Status().Update(ctx, ip)
+	} else if err != nil {
+		return ctrl.Result{}, err
+	}
+	// An invalid target (no target) detaches.
+	task, err := r.Edge.EnsurePublicIP(ctx, owner, vpcKey, netip.MustParseAddr(ip.Status.Address), target)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if task.ID != "" {
+		return r.startTask(ctx, ip, "attach", task)
+	}
+	recordPublicIPUsage(ip, r.Clock.Now())
+	r.setReady(ip, metav1.ConditionTrue, "Attached", "")
+	return ctrl.Result{}, r.Status().Update(ctx, ip)
+}
+```
+
+Watches on machines and load balancers, with an index as in part 3, make sure a `PublicIP` follows immediately when its target changes. If the target is deleted, the controller detaches the address but keeps it for the project.
+
+On deletion the finalizer `compute.example.cloud/publicip-cleanup` holds the resource until the edge has removed the translation and the IPAM has taken the address back. It is only handed out again after a quarantine of about 30 days. The reason is forgotten DNS records at third-party providers: if `shop.example.com` still points to the old address and another customer gets it the next day, that customer serves content under someone else's name.
+
+### The translation at the edge
+
+A 1:1 translation needs no state. Every packet to `203.0.113.7` goes to `10.20.1.7`, every packet from `10.20.1.7` to the outside gets `203.0.113.7` as its source. nftables can do this statelessly, in the `raw` hook before connection tracking. Simplified, without the VRF details:
+
+```bash
+table inet edge-raw {
+  chain prerouting {
+    type filter hook prerouting priority raw; policy accept;
+    # from outside: public address to the machine's private address
+    iifname "uplink" ip daddr 203.0.113.7 ip daddr set 10.20.1.7 notrack
+    # to the outside: private source address to the public one
+    iifname "vrf-z3k9q2a" ip saddr 10.20.1.7 ip saddr set 203.0.113.7 notrack
+  }
+}
+```
+
+Stateless has two advantages. It does not matter which edge gateway sees a packet: all of them have the same rules and announce the same prefixes via ECMP, and a failed gateway costs no connection. And an attack fills no conntrack table. Which ports are reachable is still governed by the machine's firewall from part 3; in the public API its rule sets are called security groups.
+
+For a translation to be routed into the tenant VRF, the edge's public VRF needs routes into the tenant VRFs. That works because CIDRs are unique per cell – a decision from part 3 that pays off here.
+
+### Announcing prefixes: BGP, ROAs, reverse DNS
+
+The edge announces the platform's public prefixes via BGP to the upstream providers. In practice most networks on the internet accept IPv4 prefixes up to /24 and IPv6 prefixes up to /48; smaller prefixes are filtered. That determines the size of the blocks per site.
+
+Every announced prefix needs a **ROA** in the RPKI of the responsible RIR. It states which autonomous system may announce the prefix, and networks with route origin validation drop everything else. [RFC 9319](https://www.rfc-editor.org/rfc/rfc9319.html) recommends minimal ROAs: exactly the prefixes that are actually announced, and `maxLength` only if every permitted more-specific is announced as well. A generous `maxLength` opens the door to forged-origin sub-prefix hijacks. On top come route objects in the IRR database, from which many upstreams build their filters.
+
+The reverse zones of the prefixes – `113.0.203.in-addr.arpa.` and its counterpart under `ip6.arpa.` – are delegated by the RIR to the platform's name servers. They belong to the platform, never to a customer. Customers set individual PTR records via `reverseName` of their `PublicIP`; how that is checked is described in the DNS chapter.
+
+## Egress: one NAT gateway per VPC
+
+Machines without a public address reach the internet through a `NATGateway`. The spec only names the VPC; the public source addresses are the `PublicIP` objects that point to the gateway with `target.kind: NATGateway`. As with attaching, the relationship starts from the address. The status shows the addresses and the utilization of the source ports.
+
+Unlike the 1:1 translation, SNAT is stateful. Many private addresses share a few public ones, and the edge has to remember which source port belongs to which connection. Two properties follow from that, and customers need to know them.
+
+**Ports run out.** Per public address and destination – destination IP, destination port, protocol – there are at most about 64,000 source ports. If a VPC talks to the same API with many connections, that limit is reached quickly, and new connections fail. AWS states 55,000 simultaneous connections per destination and address for its NAT gateway and scales through additional addresses. We do the same: more `PublicIP` objects on the gateway mean more ports. The edge reports the utilization, the status shows it, and an alert fires before the limit.
+
+**A gateway has a location.** The state lives in the conntrack table of one edge gateway, so the traffic of a NAT gateway has to pass through exactly that one. The edge therefore announces a VPC's default route from a primary gateway, with a second one on standby. On failover existing connections break, unless a conntrack sync such as `conntrackd` runs. For long-lived database or VPN connections this belongs in the service documentation.
+
+### Default deny to the outside?
+
+Part 4 set default deny in both directions for the platform itself. Customer VPCs get a weaker form: **a VPC without a NAT gateway has no IPv4 path to the internet.** The edge then announces no default route into its VRF. For IPv6 a field on the VPC decides, `egress: Internet` or `None`. A new VPC is closed at first, and the way out is a deliberate, visible and billable decision.
+
+The edge does not filter more finely. Rules per destination are the job of the security groups on the machine. A filter by domain name would have to evaluate SNI or read along DNS answers – a product decision of its own, not a line in nftables. The micro-segmentation from part 3 still governs traffic inside the VPC, the edge governs the boundary.
+
+## Load balancers
+
+### One resource for L4 and L7
+
+A `LoadBalancer` has listeners with one backend each. TCP and UDP are layer 4, HTTP and HTTPS layer 7 – one resource, not two products.
+
+```go
+type LoadBalancerSpec struct {
+	// Network that holds the VIP and the instances.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="networkRef is immutable"
+	NetworkRef string `json:"networkRef"`
+	// +kubebuilder:validation:Enum=Small;Medium;Large
+	Size string `json:"size"`
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	Listeners []Listener `json:"listeners"`
+}
+
+type Listener struct {
+	Port int32 `json:"port"`
+	// +kubebuilder:validation:Enum=TCP;UDP;HTTP;HTTPS
+	Protocol string `json:"protocol"`
+	// HTTPS only: ID of a certificate in OpenBao, never the certificate itself.
+	// +optional
+	CertificateRef string `json:"certificateRef,omitempty"`
+	Backend Backend `json:"backend"`
+}
+
+type Backend struct {
+	Port int32 `json:"port"`
+	// Machines in the same network.
+	Machines []string `json:"machines"`
+	// TCP connect, HTTP path or off.
+	HealthCheck HealthCheck `json:"healthCheck"`
+	// PROXY protocol v2, so that backends see the client's address.
+	// +optional
+	ProxyProtocol bool `json:"proxyProtocol,omitempty"`
+}
+```
+
+A load balancer is always internal at first: it gets a VIP in the given network. It becomes public when a `PublicIP` with `target.kind: LoadBalancer` points to it. That leaves exactly one way to make something public – for machines and load balancers alike.
+
+### Shared or per customer
+
+There are two basic forms of implementation.
+
+**A shared fleet.** Proxies such as Envoy or HAProxy serve all customers, in front of them an L4 layer that announces VIPs via BGP and ECMP – for example IPVS in the kernel or Katran, Meta's XDP-based balancer. That is efficient. But the fleet has to reach into every tenant VRF, the TLS keys of all customers live in the same processes, and one customer's load spike hits everyone.
+
+**Dedicated instances per load balancer.** Every load balancer gets two small machines with HAProxy, active and standby, directly in its network. This is the model of OpenStack Octavia with its amphorae. It costs two machines per load balancer and takes a few seconds longer to create. In return, the isolation is that of machines: separate processes, separate keys, separate limits for CPU and memory.
+
+For the proof of concept we take **dedicated instances**. They are just more machines in the VPC and need no new network architecture. One customer's keys never live in another customer's process, and whoever overloads their load balancer overloads only theirs. The size becomes a `MachineClass` with fixed cores and RAM. A shared fleet remains the option for later, behind the same port.
+
+HAProxy is the obvious choice for this: layer 4 and 7 in one process, health checks, PROXY protocol, clean reloads without dropping connections. The current LTS version is 3.4 from June 2026; it brings dynamic backends that can be created and changed via the CLI without a reload.
+
+### How the load balancer reaches the backends
+
+The instances have two network interfaces: one in the customer's network, through which they reach the backends directly, and one in the platform's management network. Through the latter an agent fetches configuration and certificates – outbound, via mTLS with a SPIFFE ID as in part 4. Nothing on the instance listens in the management network.
+
+The VIP moves between the two instances via VRRP, with keepalived. Here lurks a trap from part 3: with `ipfilter=1` the Proxmox firewall drops all packets whose source does not belong to the interface – and the VIP belongs to no interface permanently. The adapter therefore adds the VIP to the IPSet `ipfilter-net0` of both instances. The MAC address stays that of the interface; a virtual MAC would be dropped by the MAC filter.
+
+Health checks run from the instances; the status shows per machine whether it is healthy. Because the instances terminate the connection, backends see the instance as the source. The client's address is in `X-Forwarded-For` for HTTP and in PROXY protocol v2 for TCP, if the backend speaks it.
+
+The instances are not `VirtualMachine` resources. Part 4 only allows the public API to create machines, and customers should neither see nor delete them. The load balancer adapter therefore creates them itself through the machine port, just as Octavia manages its amphorae in a service project. In Proxmox they are called `k8s-<uid>-0` and `k8s-<uid>-1`, with the UID of the `LoadBalancer`. The description from part 6 gets an additional line `kind: LoadBalancer`, so an admin immediately sees what the machine belongs to.
+
+### Customers' TLS keys
+
+The private key of a certificate belongs to the customer and does not belong in etcd. The public API writes uploaded certificates directly to OpenBao, for example under `secret/tenants/<organization>/<project>/certificates/<id>`; the custom resource only holds the ID. The agent reads with its workload identity, and the OpenBao policy, maintained by the controller, allows each instance exactly the certificates of its load balancer. Every access is in the audit log.
+
+Customers without a certificate of their own get one via ACME. If their zone is hosted in the platform's DNS, the controller handles the DNS-01 challenge through a `DNSRecord` resource – wildcard certificates included. That requires the next building block.
+
+## DNS
+
+### Three kinds of DNS
+
+"DNS" means three different things in a cloud, and they should not end up in one pot:
+
+| Kind | Who asks | What it resolves | Here |
+| --- | --- | --- | --- |
+| Cluster DNS of the platform | Pods in the cell's Kubernetes | Services and pods of the platform | CoreDNS, standard in every cluster, not a customer service |
+| Authoritative DNS as a service | the whole internet | Customer zones, names and reverse records of the platform | a service of its own, this chapter |
+| Private DNS in the VPC | Machines in a VPC | Internal names, private zones, everything else recursively | one resolver per VPC, this chapter |
+
+CoreDNS stays what it is. It resolves the names the controller and the API need and has nothing to do with customers. The other two kinds are products.
+
+### Which software?
+
+For authoritative DNS there are four mature open-source servers:
+
+| Server | License | Control | DNSSEC | Strengths and weaknesses |
+| --- | --- | --- | --- | --- |
+| [PowerDNS Authoritative](https://doc.powerdns.com/authoritative/) 5.x | GPLv2 | HTTP API, zones in PostgreSQL or LMDB | Live signing, keys via API; rollover not automatic | API made for a controller; catalog zones since 4.7 |
+| [Knot DNS](https://www.knot-dns.cz/) 3.6 | GPL | `knotc` via control socket, configuration transactions | Fully automatic including KSK rollover with DS check at the parent | Very fast, best DNSSEC automation, no HTTP API |
+| NSD | BSD | Zone files, `nsd-control` | Does not sign itself | Lean, pure secondary |
+| BIND 9.20 | MPL 2.0 | Zone files, `rndc`, dynamic update | `dnssec-policy` with parental agents | Can do everything; ISC has postponed 9.22 to the end of 2026 at the earliest |
+
+As resolvers, [PowerDNS Recursor](https://doc.powerdns.com/recursor/) (GPLv2), [Unbound](https://nlnetlabs.nl/projects/unbound/about/) (BSD) and Knot Resolver 6 (GPL) are available, all actively maintained. In front of them [dnsdist](https://www.dnsdist.org/) can sit, a DNS load balancer with rate limiting, with YAML configuration since 2.0.
+
+The reference architecture is OpenStack [Designate](https://docs.openstack.org/designate/latest/): zones live in a database of their own, pools distribute them to BIND 9 or PowerDNS – desired state here, execution in the DNS server. For customer clusters there is [ExternalDNS](https://github.com/kubernetes-sigs/external-dns); new providers are only added there as webhooks, and a webhook against our public API is enough.
+
+### The recommendation
+
+**PowerDNS Authoritative as hidden primary, Knot DNS as public secondaries, dnsdist in front, one Unbound per VPC.** The reasons:
+
+- **API for the controller.** Only PowerDNS lets you manage zones, RRsets and DNSSEC keys entirely through an HTTP API. A `PATCH` with `changetype: REPLACE` replaces an RRset atomically and idempotently – the semantics of `Ensure`.
+- **Hidden primary.** The primary sits in the management network, and only the DNS controller talks to it. An attack on the public name servers never hits the database.
+- **Anycast secondaries with Knot DNS.** They receive zones via AXFR and IXFR with TSIG; which zones exist is stated by a catalog zone according to RFC 9432, which PowerDNS produces and Knot consumes. A new customer needs no change on the secondaries. And a second implementation means: a bug in PowerDNS does not take down all name servers at once.
+- **dnsdist at the edge** for rate limits per source and measurement points.
+- **Multi-tenancy in the controller.** None of the servers knows tenants; PowerDNS has one API key per server. Who owns which zone is decided by the public API and the controller.
+- **DNSSEC automation.** Knot would be better here: PowerDNS signs live, but someone has to trigger rollovers. The controller takes care of that. The API weighs more.
+
+Knot DNS as primary would be the alternative for teams that weigh DNSSEC automation higher than an HTTP API; the adapter would then talk to the control socket. Behind the port this remains reversible.
+
+### DNSZone and DNSRecord
+
+DNS gets an API group of its own, `dns.example.cloud/v1alpha1`, and a controller of its own with its own ServiceAccount and its own OpenBao path – the same reasoning as for object storage in part 11.
+
+```go
+type DNSZoneSpec struct {
+	// Fully qualified, e.g. "shop.example.com.".
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="zoneName is immutable"
+	ZoneName string `json:"zoneName"`
+	// +kubebuilder:validation:Enum=Public;Private
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="visibility is immutable"
+	Visibility string `json:"visibility"`
+	// Private only: VPCs in the same namespace that see the zone.
+	// +optional
+	VPCRefs []string `json:"vpcRefs,omitempty"`
+	// +optional
+	DNSSEC bool `json:"dnssec,omitempty"`
+}
+
+type DNSZoneStatus struct {
+	// What the customer enters at the registrar.
+	Nameservers []string `json:"nameservers,omitempty"`
+	DSRecords   []string `json:"dsRecords,omitempty"`
+	// TXT record the customer uses to prove ownership.
+	VerificationRecord string `json:"verificationRecord,omitempty"`
+	// Verified, Delegated, DNSSECValid, Ready
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// DNSRecordSpec describes an RRset: all values of one name and type.
+type DNSRecordSpec struct {
+	ZoneRef string `json:"zoneRef"`
+	// Relative to the zone, "@" for the apex.
+	Name string `json:"name"`
+	// +kubebuilder:validation:Enum=A;AAAA;CNAME;MX;TXT;SRV;CAA;NS
+	Type string `json:"type"`
+	// +kubebuilder:validation:Minimum=60
+	TTL int32 `json:"ttl"`
+	// +kubebuilder:validation:MinItems=1
+	Values []string `json:"values"`
+}
+```
+
+A `DNSRecord` is an RRset, not a single record. That matches PowerDNS's data model and prevents two objects from fighting over the same name and type. The API makes sure there is only one resource per zone, name and type.
+
+Public zones are not regional. A name is valid worldwide, regardless of the cell the project lives in. Public zones are therefore managed by a DNS controller in a global cell of its own; private zones live in the cell of their VPC, because their resolver runs there. The public API routes by `visibility`.
+
+### Who owns a zone?
+
+An authoritative server knows every zone exactly once. Without a check, an attacker could create `shop.example.com` in advance – and as soon as the real owner switches the delegation to our name servers, the attacker's zone would be served.
+
+A public zone is therefore only served once ownership is proven. The controller derives a token from the UID and expects it as a TXT record under `_example-cloud-challenge.shop.example.com` – in the zone that is delegated **today**, that is, at the previous provider. The check runs through an external resolver:
+
+```go
+func (r *DNSZoneReconciler) verified(ctx context.Context, z *dnsv1alpha1.DNSZone) (bool, error) {
+	name := "_example-cloud-challenge." + z.Spec.ZoneName
+	txts, err := r.PublicResolver.LookupTXT(ctx, name) // *net.Resolver, Dial to an external resolver
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		return false, nil // not set yet: wait, no error
+	}
+	if err != nil {
+		return false, err
+	}
+	return slices.Contains(txts, verificationToken(z.UID)), nil
+}
+```
+
+Until then `Verified=False` applies: records can be created, nothing is served. Afterwards the adapter creates the zone in PowerDNS, and the catalog zone distributes it. `Delegated` shows whether the NS records at the parent already point to us.
+
+Three rules complement this. The API rejects zones below a verified zone of another project. Nobody can create zones on the public suffix list, such as `co.uk`. And the API checks uniqueness before the `202` with a cluster-wide `DNSZoneClaim` resource in the global cell, named after a hash of the zone name – the pattern of the `BucketNameClaim` from part 11.
+
+### DNSSEC without manual work
+
+If `dnssec: true` is set, the adapter creates a combined signing key via the PowerDNS cryptokeys API, ECDSA P-256 (algorithm 13), and activates it. The status shows the DS records the customer registers with their registrar. `DNSSECValid` only becomes true once a validating external resolver confirms the zone as secure.
+
+The controller triggers rollovers, following the documented procedure for KSK rollovers with CDS:
+
+1. Create a new key, `published: true`, but not yet active. Wait until the TTL of the DNSKEY RRset has expired.
+2. Publish CDS and CDNSKEY records (zone metadata `PUBLISH-CDS` and `PUBLISH-CDNSKEY`). Parents that scan according to RFC 7344 and RFC 8078 pick up the new DS themselves.
+3. Check at the parent whether the new DS is there. Only then activate the new key, deactivate the old one and delete it after another TTL.
+
+Step 3 is the important one: whoever removes the old key before the parent knows the new DS makes the zone unreachable for validating resolvers. If the parent does not scan, the rollover stops there, and the condition tells the customer why.
+
+### Automatic records
+
+The platform creates two kinds of records itself:
+
+- **For public addresses.** Every IPv4 `PublicIP` gets a forward record in the platform's zone, for example `ip-203-0-113-7.fra1.example.cloud`, and a matching PTR. If the customer sets `reverseName`, the controller checks whether that name points to exactly this address via an A record (forward-confirmed reverse DNS). Only then does it replace the PTR. Mail servers check exactly this, and nobody should be able to point an address's PTR to someone else's name.
+- **For machines.** Every machine gets a record in its VPC under the private zone `internal.` – with its ID and with the hostname it gets via cloud-init (part 9). ICANN permanently reserved the `.internal` suffix for private use in July 2024; it will never be delegated in public DNS.
+
+### Private DNS in the VPC
+
+Private zones have a problem that public ones do not: two customers may both create `corp.internal`, and every VPC has to see its own variant. A single server knows every zone only once. PowerDNS 5.0 introduced views for this, which choose a zone variant by source address or EDNS client subnet. They are, however, explicitly marked as experimental.
+
+In the proof of concept we take the simpler path: **one resolver per VPC.** On the edge gateways an Unbound runs per VPC in a network namespace of its own, attached to the VPC's VRF – similar to how Neutron runs dnsmasq per network. Every VPC reaches it under the same address from a range the API blocks for VPCs; the address reaches the machine via cloud-init. Private zones live in it as `auth-zone`: the DNS controller writes the zone file and calls `unbound-control auth_zone_reload`. Unbound resolves everything else recursively, with DNSSEC validation.
+
+One side effect counts for isolation: there is no shared cache, and no timing channel between VPCs either. The price is one process per VPC. A shared fleet with views is the way to go once the number of VPCs requires it and views are stable.
+
+## Ports and adapters
+
+The obvious move would be to extend the `NetworkDriver` from part 3. The three reasons from part 3 speak against it: a different backend (edge instead of Proxmox SDN or fabric), different permissions (whoever writes NAT rules can redirect every tenant's traffic) and a different lifetime (a `PublicIP` outlives its targets). So, three new ports:
+
+```go
+package driver
+
+// EdgeDriver is the port for everything between VPC and internet.
+type EdgeDriver interface {
+	TaskPoller
+	// EnsurePublicIP translates (IPv4) or allows (IPv6). Invalid target: detach.
+	EnsurePublicIP(ctx context.Context, owner Owner, vpcKey string, addr, target netip.Addr) (Task, error)
+	DeletePublicIP(ctx context.Context, key string) (Task, error)
+	EnsureNATGateway(ctx context.Context, owner Owner, vpcKey string, addrs []netip.Addr) (NATInfo, Task, error)
+	DeleteNATGateway(ctx context.Context, key string) (Task, error)
+	// SetEgress opens or closes the path to the internet for a VPC.
+	SetEgress(ctx context.Context, vpcKey string, ipv4, ipv6 bool) (Task, error)
+	// Counters returns monotonically increasing byte counters per public address.
+	Counters(ctx context.Context) ([]TrafficCounter, error)
+}
+
+// LoadBalancerDriver builds load balancers – in the PoC as dedicated instances.
+type LoadBalancerDriver interface {
+	TaskPoller
+	EnsureLoadBalancer(ctx context.Context, owner Owner, net NetworkInfo,
+		spec computev1alpha1.LoadBalancerSpec, members []Member) (LoadBalancerInfo, Task, error)
+	DeleteLoadBalancer(ctx context.Context, key string) (Task, error)
+}
+
+// DNSDriver manages zones and RRsets. No TaskPoller: the calls are synchronous.
+type DNSDriver interface {
+	EnsureZone(ctx context.Context, owner Owner, zone string, dnssec bool) (ZoneInfo, error)
+	DeleteZone(ctx context.Context, zone string) error
+	EnsureRRSet(ctx context.Context, zone string, rr RRSet) error
+	DeleteRRSet(ctx context.Context, zone, name, rrType string) error
+	// RollKey advances a key rollover by one step, see DNSSEC.
+	RollKey(ctx context.Context, zone string) (KeyRolloverState, error)
+}
+```
+
+`DNSDriver` does not embed a `TaskPoller`: PowerDNS answers synchronously, an empty task would be ceremony.
+
+For the proof of concept there is one adapter each:
+
+- **`linux-edge`**: an agent on every edge gateway fetches its desired configuration via mTLS and applies it to FRR and nftables. A configuration version is the task; it is done when all gateways report it – the same caution as with the SDN apply in part 3.
+- **`instances`**: two machines per load balancer through the machine port, HAProxy 3.4 and keepalived, configuration through the same agent.
+- **`powerdns`**: the HTTP API of the hidden primary, API key in OpenBao under `secret/iaas/powerdns/<cell>`, rotated like the Proxmox tokens from part 2.
+
+The adapter sets an RRset exactly as the API intends:
+
+```bash
+curl -s -X PATCH \
+  -H "X-API-Key: $PDNS_API_KEY" -H "Content-Type: application/json" \
+  https://pdns-primary.mgmt.example.cloud/api/v1/servers/localhost/zones/shop.example.com. \
+  -d '{"rrsets": [{"name": "www.shop.example.com.", "type": "A", "ttl": 300,
+       "changetype": "REPLACE", "records": [{"content": "203.0.113.7", "disabled": false}]}]}'
+```
+
+On top come fake adapters and the contract tests from rule 6: `Ensure` is idempotent, a detached target no longer receives traffic, a deleted RRset is no longer served.
+
+## DDoS and rate limits
+
+A data centre cannot fend off a volumetric attack that is larger than its own uplinks by itself. What the platform can do:
+
+- **Blackholing at the upstream.** The edge announces an attacked address as a /32 with the BLACKHOLE community from RFC 7999, and the upstream drops the traffic before it reaches our link. The address is unreachable for the duration of the attack, all other customers stay online. Where upstreams accept BGP FlowSpec (RFC 8955), it can be done more finely, for example only UDP from port 123.
+- **Scrubbing as a service** for larger attacks – a contractual question to settle before the first attack.
+- **Rate limits at the edge:** nftables for new connections per address, HAProxy per client, dnsdist per source. They protect neighbours from a noisy customer.
+- **Flow data** via IPFIX into the pipeline from part 7, with an alert on suddenly rising packets per address.
+
+## Metering and quotas
+
+The patterns from part 5 and part 8 fit here as well: segments in the status, hourly CloudEvents from the meter, the finalizer `metering.example.cloud/flush` on every billable resource.
+
+- **Public IPv4 addresses** cost per hour as long as the `PublicIP` exists, attached or not (`cloud.example.network.publicip.usage.v1`). IPv6 permissions are free.
+- **Egress traffic** is measured by the edge per public address. The meter computes differences of the counters from `Counters` and assigns them to the project via the `PublicIP`. Traffic within the region does not pass through the edge.
+- **NAT gateways** cost per hour and per processed gigabyte.
+- **Load balancers** cost per hour and size. A later shared fleet is better billed by capacity units, like AWS with LCUs made up of new and active connections, bytes and rule evaluations.
+- **DNS** counts zones per month and queries per million; dnsdist provides the numbers.
+
+The quotas from part 5 get new dimensions: IPv4 addresses per project (about two, more on request) and per organization, load balancers, NAT gateways, zones and RRsets per zone.
+
+## What already exists
+
+- **[OpenStack Neutron](https://docs.openstack.org/neutron/latest/)** has floating IPs, routers with SNAT and security groups – the model for `PublicIP` and `NATGateway`. **[Octavia](https://docs.openstack.org/octavia/latest/)** builds load balancers from amphorae, machines with HAProxy, active and standby via VRRP; our `instances` adapter follows this model.
+- **MetalLB** and **Cilium** announce service IPs via BGP – for pods in their own cluster, not for machines on external hypervisors.
+
+## Limits
+
+- **The edge is a new critical system.** If it fails, every VPC is cut off from the outside. At least two gateways per site, separate uplinks, alerts on BGP sessions and upgrades that respect the state of the NAT gateways.
+- **Many VRFs on one Linux host.** Every VPC is a VRF on every edge gateway, with its own Unbound. How many a gateway can handle has to be measured; if necessary, spread VPCs across groups of gateways.
+- **NAT failover loses connections.** Without conntrack sync, all connections of a NAT gateway break on failover.
+- **Two machines per load balancer** are expensive for many small load balancers.
+- **DNSSEC depends on the registrar.** Without CDS scanning at the parent, every KSK rollover waits for the customer. A CSK with algorithm 13 makes this rare, but not never.
+- **Inventory.** The load balancer instances are called `k8s-<uid>-0` and `-1`, not `k8s-<uid>`. The inventory reconciliation from part 6 and `FindByOwner` from part 12 have to know this suffix, otherwise they report the instances as orphaned.
+
+## Compliance
+
+| Measure | ISO/IEC 27001:2022, Annex A | BSI C5:2020 |
+| --- | --- | --- |
+| Edge as the only transition, default deny inbound, egress enabled per VPC | 8.20 Networks security | COS-04 |
+| NAT, load balancers and DNS as services with documented security features | 8.21 Security of network services | COS-02 |
+| Dedicated load balancer instances and resolver per VPC, no shared cache | 8.22 Segregation of networks | COS-06 |
+| Blackholing, FlowSpec, rate limits, flow data in the observability pipeline | 8.20, 8.16 Monitoring activities | COS-01 |
+| TLS keys only in OpenBao, retrieval with workload identity, TSIG between name servers | 8.24 Use of cryptography | CRY-02, CRY-04 |
+| Prefixes, ROAs and assignments as resources; topology queryable | 8.20 | COS-07 |
+| Quotas for IPv4, utilization of NAT ports, load balancer sizes | 8.6 Capacity management | OPS-01, OPS-02 |
+
+COS-01 names DDoS explicitly and requires that the data from protective measures flows into a SIEM. COS-04 requires security gateways at every network perimeter, redundant and highly available in the additional criterion – the edge with at least two gateways. ISO 8.23 (web filtering) is left out on purpose: it concerns staff, not customer egress. With C5:2026 the numbers change, not the measures.
+
+## What comes next
+
+With this part the IaaS layer is complete: machines, networks, volumes, access and now the way out – with public addresses, NAT, load balancers and DNS, all as resources behind ports that survive the move to your own fabric.
+
+- **[Part 11](/blog/building-a-cloud-on-kubernetes-object-storage)** starts the PaaS layer with object storage: buckets and access keys as resources on the Ceph cluster from part 8. It shows for the first time what a service looks like whose data plane customers talk to directly.
+- **[Part 12](/blog/building-a-cloud-on-kubernetes-day-2-operations)** turns to operations (day 2): upgrades, planned restarts, sharding and what happens when a hypervisor fails – and, after this part, an edge as well.

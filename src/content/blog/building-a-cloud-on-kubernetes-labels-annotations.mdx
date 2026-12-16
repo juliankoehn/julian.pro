@@ -35,7 +35,7 @@ The question has two levels that are easy to confuse:
 - **Which object belongs to which object?** The `ownerReferences` from [part 3](/blog/building-a-cloud-on-kubernetes-networks) answer that: a machine belongs to its network, a network to its VPC. They drive garbage collection and only apply within a namespace.
 - **Which customer owns an object?** Tenant labels answer that. They drive nothing in the cluster but everything in operations: selection, billing, log enrichment, inventory.
 
-This part is about the second level. And here the series has not been tidy so far. In the first version of part 5, the public API used keys such as `cloud.example/organization`, `cloud.example/project` and `cloud.example/display-name`. All other parts use the form `<component>.example.cloud/…`: the finalizer `compute.example.cloud/cleanup` from [part 1](/blog/kubernetes-controller-golang), `compute.example.cloud/network-cleanup` from part 3, `metering.example.cloud/flush` and `api.example.cloud/request-fingerprint` from part 5, `trace.example.cloud/traceparent` from part 7, `compute.example.cloud/cluster` and `compute.example.cloud/restart-policy` from part 10, plus the SPIFFE IDs under `cell-a.example.cloud` and the registry `registry.example.cloud` from part 4.
+This part is about the second level. And here the series has not been tidy so far. In the first version of part 5, the public API used keys such as `cloud.example/organization`, `cloud.example/project` and `cloud.example/display-name`. All other parts use the form `<component>.example.cloud/…`: the finalizer `compute.example.cloud/cleanup` from [part 1](/blog/kubernetes-controller-golang), `compute.example.cloud/network-cleanup` from part 3, `metering.example.cloud/flush` and `api.example.cloud/request-fingerprint` from part 5, `trace.example.cloud/traceparent` from part 7, `compute.example.cloud/cluster` and `compute.example.cloud/restart-policy` from part 12, plus the SPIFFE IDs under `cell-a.example.cloud` and the registry `registry.example.cloud` from part 4.
 
 Two spellings for the same platform are not a cosmetic issue. An admission policy that protects reserved prefixes, a `grep` across all manifests, a selector in the collector – all of these fail as soon as there are two conventions. This part settles the question. Part 5 has been updated accordingly.
 
@@ -80,24 +80,28 @@ That gives the complete list. It is exhaustive: whatever is not listed here, the
 | --- | --- | --- | --- | --- |
 | `tenant.example.cloud/organization` | Label | Public API | Namespace, VPC, Network, VirtualMachine | Organisation ID |
 | `tenant.example.cloud/project` | Label | Public API | Namespace, VPC, Network, VirtualMachine | Project ID |
-| `compute.example.cloud/cluster` | Label | Public API (placement) | VirtualMachine | Proxmox cluster, sharding (part 10) |
+| `compute.example.cloud/cluster` | Label | Public API (placement) | VirtualMachine | Proxmox cluster, sharding (part 12) |
 | `app.kubernetes.io/managed-by` | Label | Public API | all objects it creates | `iaas-api` |
 | `app.kubernetes.io/part-of` | Label | Public API | all objects it creates | `example-cloud` |
 | `api.example.cloud/display-name` | Annotation | Public API | VPC, Network, VirtualMachine | Customer's display name |
 | `api.example.cloud/request-fingerprint` | Annotation | Public API | VirtualMachine | Idempotency (part 5) |
 | `trace.example.cloud/traceparent` | Annotation | Public API | VPC, Network, VirtualMachine | Correlation hint (part 7) |
-| `compute.example.cloud/restart-policy` | Annotation | Conversion webhook | VirtualMachine, only in `v1alpha1` | Round trip of `restartPolicy` (part 10) |
+| `compute.example.cloud/restart-policy` | Annotation | Conversion webhook | VirtualMachine, only in `v1alpha1` | Round trip of `restartPolicy` (part 12) |
 | `compute.example.cloud/cleanup` | Finalizer | IaaS controller | VirtualMachine | Teardown in Proxmox (part 1) |
 | `compute.example.cloud/network-cleanup` | Finalizer | IaaS controller | Network | Teardown of the VNet (part 3) |
-| `metering.example.cloud/flush` | Finalizer | Meter | VirtualMachine, Volume | Last usage events (part 5) |
+| `metering.example.cloud/flush` | Finalizer | Meter | VirtualMachine, Volume, PublicIP, NATGateway, LoadBalancer | Last usage events (part 5) |
 | `compute.example.cloud/volume-cleanup` | Finalizer | IaaS controller | Volume | Teardown in the Ceph cluster, secure deletion (part 8) |
 | `compute.example.cloud/snapshot-cleanup` | Finalizer | IaaS controller | Snapshot | Teardown of the Ceph snapshot (part 8) |
 | `compute.example.cloud/image-cleanup` | Finalizer | IaaS controller | Image | Teardown of the image (part 8) |
-| `objectstorage.example.cloud/cleanup` | Finalizer | Object storage controller | Bucket, AccessKey | Teardown in the RADOS Gateway (part 9) |
+| `compute.example.cloud/publicip-cleanup` | Finalizer | IaaS controller | PublicIP | Remove the translation at the edge, return the address to the IPAM (part 10) |
+| `compute.example.cloud/natgateway-cleanup` | Finalizer | IaaS controller | NATGateway | Teardown of the NAT gateway at the edge (part 10) |
+| `compute.example.cloud/loadbalancer-cleanup` | Finalizer | IaaS controller | LoadBalancer | Teardown of the load balancer instances (part 10) |
+| `dns.example.cloud/cleanup` | Finalizer | DNS controller | DNSZone, DNSRecord | Teardown in PowerDNS (part 10) |
+| `objectstorage.example.cloud/cleanup` | Finalizer | Object storage controller | Bucket, AccessKey | Teardown in the RADOS Gateway (part 11) |
 
 Two rows need an explanation. `app.kubernetes.io/managed-by` and `app.kubernetes.io/part-of` are among Kubernetes' recommended labels. They state which tool manages an object and which larger application it belongs to. For tenant objects that is the public API; the platform's own deployments carry them anyway, like the `app.kubernetes.io/name` from part 4.
 
-And `compute.example.cloud/restart-policy` is not an annotation anyone sets. In part 10, `v1beta1` gets the field `spec.restartPolicy`, which `v1alpha1` does not know. When an old client reads the object as `v1alpha1`, the conversion webhook puts the value into this annotation so it is not lost when the client writes back, and removes it again when converting to `v1beta1`. It never appears in the storage version. It is the interim form from the `v1alpha1` era and disappears with that version.
+And `compute.example.cloud/restart-policy` is not an annotation anyone sets. In part 12, `v1beta1` gets the field `spec.restartPolicy`, which `v1alpha1` does not know. When an old client reads the object as `v1alpha1`, the conversion webhook puts the value into this annotation so it is not lost when the client writes back, and removes it again when converting to `v1beta1`. It never appears in the storage version. It is the interim form from the `v1alpha1` era and disappears with that version.
 
 ## Tenant labels: on the namespace and on every resource
 
@@ -116,7 +120,7 @@ A network policy with a `namespaceSelector`, on the other hand, does not help he
 - The meter from part 5 reads organisation and project straight from the object it is processing, without an extra lookup.
 - An object leaves its namespace context more often than one might think: as YAML in a ticket, in a Velero backup, as a body in the audit log at level `RequestResponse`, as a log record from the `k8s_objects` receiver. Its labels travel with it there; the namespace alone says nothing without a lookup.
 
-Velero is a good argument for labels. After a restore, every custom resource has a new UID (part 10), but labels are preserved. The tenant mapping therefore survives exactly the case in which the stable key from part 2 breaks.
+Velero is a good argument for labels. After a restore, every custom resource has a new UID (part 12), but labels are preserved. The tenant mapping therefore survives exactly the case in which the stable key from part 2 breaks.
 
 The price of the redundancy is that namespace and resource could contradict each other. The admission policy in the next section prevents that.
 
@@ -146,16 +150,20 @@ spec:
       - apiGroups: ["compute.example.cloud"]
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["vpcs", "networks", "virtualmachines", "volumes", "snapshots", "images"]
+        resources: ["vpcs", "networks", "virtualmachines", "volumes", "snapshots", "images", "sshkeys", "publicips", "natgateways", "loadbalancers"]
       - apiGroups: ["objectstorage.example.cloud"]
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE"]
         resources: ["buckets", "accesskeys"]
+      - apiGroups: ["dns.example.cloud"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["dnszones", "dnsrecords"]
   matchConditions:
     # Namespaces only if they are tenant namespaces or are about to be marked as such.
     - name: tenant-scope
       expression: >-
-        request.resource.group in ['compute.example.cloud', 'objectstorage.example.cloud'] ||
+        request.resource.group in ['compute.example.cloud', 'objectstorage.example.cloud', 'dns.example.cloud'] ||
         object.metadata.name.startsWith('p-') ||
         object.?metadata.labels['tenant.example.cloud/project'].hasValue()
     # Platform images (part 8) belong to no tenant.
@@ -244,7 +252,7 @@ const (
 	AnnotationDisplayName        = "api.example.cloud/display-name"
 	AnnotationRequestFingerprint = "api.example.cloud/request-fingerprint"
 	AnnotationTraceparent        = "trace.example.cloud/traceparent"
-	// Only in the v1alpha1 representation, set by the conversion webhook (part 10).
+	// Only in the v1alpha1 representation, set by the conversion webhook (part 12).
 	AnnotationRestartPolicy = "compute.example.cloud/restart-policy"
 )
 
@@ -255,7 +263,11 @@ const (
 	FinalizerVolumeCleanup   = "compute.example.cloud/volume-cleanup"   // part 8
 	FinalizerSnapshotCleanup = "compute.example.cloud/snapshot-cleanup" // part 8
 	FinalizerImageCleanup    = "compute.example.cloud/image-cleanup"    // part 8
-	FinalizerObjectCleanup   = "objectstorage.example.cloud/cleanup"    // part 9
+	FinalizerPublicIPCleanup = "compute.example.cloud/publicip-cleanup"     // part 10
+	FinalizerNATCleanup      = "compute.example.cloud/natgateway-cleanup"   // part 10
+	FinalizerLBCleanup       = "compute.example.cloud/loadbalancer-cleanup" // part 10
+	FinalizerDNSCleanup      = "dns.example.cloud/cleanup"                  // part 10
+	FinalizerObjectCleanup   = "objectstorage.example.cloud/cleanup"    // part 11
 )
 
 const (
@@ -347,7 +359,7 @@ type Owner struct {
 }
 ```
 
-The controller fills them from the labels, the adapter builds the description from them. One key per line, and parsing goes by key, never by line number – otherwise `FindByOwner` from part 10 breaks on the first new line:
+The controller fills them from the labels, the adapter builds the description from them. One key per line, and parsing goes by key, never by line number – otherwise `FindByOwner` from part 12 breaks on the first new line:
 
 ```go
 // In the controller
@@ -381,7 +393,7 @@ The adapter deliberately does not write the display name from `api.example.cloud
 
 Why not tags? Proxmox allows letters, digits, `_`, `-`, `+` and `.` in tags (part 2), so a tag `org-q4x9ta` would be possible. But tags appear directly in the resource tree and in the overview of all guests, without anyone opening a VM. One ID per organisation would turn into a clickable customer map for everyone with read access. Tags therefore stay what they were in part 2: `k8s-managed`, the statement "the controller manages this machine". Tenant information lives in the description, and only as IDs.
 
-Two limitations apply. First, a Proxmox admin with `VM.Config.Options` can change the description. It is a hint, not evidence. What is binding is the name `k8s-<uid>`, assigned by the clone call, and from there the path leads via the UID to the custom resource with its protected labels. Second, only new machines get the new description, because the adapter sets it on clone. A one-off job brings existing machines up to date by calling `Adopt` from part 10 with an unchanged name for every custom resource.
+Two limitations apply. First, a Proxmox admin with `VM.Config.Options` can change the description. It is a hint, not evidence. What is binding is the name `k8s-<uid>`, assigned by the clone call, and from there the path leads via the UID to the custom resource with its protected labels. Second, only new machines get the new description, because the adapter sets it on clone. A one-off job brings existing machines up to date by calling `Adopt` from part 12 with an unchanged name for every custom resource.
 
 For networks, part 3 stays as it is. A VNet's alias is `k8s-<uid>` and points to the Network. Zones have no such field; their ID is derived from the VPC's UID.
 
@@ -616,5 +628,7 @@ Every object of the platform now knows who it belongs to – protected by an adm
 
 - **[Part 7](/blog/building-a-cloud-on-kubernetes-observability)** makes the platform observable: structured logs with organisation, project and UID, controller metrics without a cardinality trap, tracing from the API request to the Proxmox task, audit logs with retention and alerts that target symptoms rather than causes.
 - **[Part 8](/blog/building-a-cloud-on-kubernetes-block-storage)** adds storage: volumes, images and snapshots, hyperconverged in the proof of concept and as a separate storage cluster in production.
-- **[Part 9](/blog/building-a-cloud-on-kubernetes-object-storage)** adds object storage with an S3 API: buckets and access keys as resources, cleanly separated by tenant.
-- **[Part 10](/blog/building-a-cloud-on-kubernetes-day-2-operations)** moves into operations (day 2): upgrades, planned restarts, sharding via the `compute.example.cloud/cluster` label and what happens when a hypervisor fails.
+- **[Part 9](/blog/building-a-cloud-on-kubernetes-machine-access)** covers access to the machine: SSH keys, cloud-init and an emergency console, without customers ever seeing Proxmox.
+- **[Part 10](/blog/building-a-cloud-on-kubernetes-connectivity)** connects the VPCs to the internet: public IPs, NAT gateways, load balancers and DNS.
+- **[Part 11](/blog/building-a-cloud-on-kubernetes-object-storage)** adds object storage with an S3 API: buckets and access keys as resources, cleanly separated by tenant.
+- **[Part 12](/blog/building-a-cloud-on-kubernetes-day-2-operations)** moves into operations (day 2): upgrades, planned restarts, sharding via the `compute.example.cloud/cluster` label and what happens when a hypervisor fails.

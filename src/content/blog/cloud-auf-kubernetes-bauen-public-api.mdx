@@ -825,5 +825,7 @@ Die Plattform hat jetzt eine Vorderseite: Kunden melden sich an, bekommen nur, w
 - **[Teil 6](/blog/cloud-auf-kubernetes-bauen-labels-annotations)** legt fest, welche Labels und Annotations es gibt, wer sie setzen darf und wie ein Admin mit `kubectl` herausfindet, welchem Tenant ein Objekt gehört – bis hinunter zur VM in Proxmox.
 - **[Teil 7](/blog/cloud-auf-kubernetes-bauen-observability)** macht die Plattform beobachtbar: strukturierte Logs, Metriken des Controllers, Tracing vom API-Request über die Middlewares bis zum Proxmox-Task und Alerts, die auf Symptome statt auf Ursachen zielen – etwa auf einen Sweeper, der Quota-Abweichungen findet, oder einen Meter, der nicht mehr zustellt.
 - **[Teil 8](/blog/cloud-auf-kubernetes-bauen-block-storage)** bringt Storage: Volumes, Images und Snapshots, hyperkonvergent im Proof of Concept und als eigener Storage-Cluster in Produktion.
-- **[Teil 9](/blog/cloud-auf-kubernetes-bauen-object-storage)** ergänzt Object Storage mit S3-API: Buckets und Zugangsschlüssel als Ressourcen, sauber nach Tenants getrennt.
-- **Teil 10** geht in den Betrieb (Day 2): Upgrades, geplante Neustarts, Sharding und was passiert, wenn ein Hypervisor ausfällt.
+- **[Teil 9](/blog/cloud-auf-kubernetes-bauen-machine-access)** regelt den Zugang zur Maschine: SSH-Keys, Cloud-Init und eine Notfallkonsole, ohne dass Kunden Proxmox zu sehen bekommen.
+- **[Teil 10](/blog/cloud-auf-kubernetes-bauen-connectivity)** verbindet die VPCs mit dem Internet: öffentliche IPs, NAT-Gateways, Load Balancer und DNS.
+- **[Teil 11](/blog/cloud-auf-kubernetes-bauen-object-storage)** ergänzt Object Storage mit S3-API: Buckets und Zugangsschlüssel als Ressourcen, sauber nach Tenants getrennt.
+- **Teil 12** geht in den Betrieb (Day 2): Upgrades, geplante Neustarts, Sharding und was passiert, wenn ein Hypervisor ausfällt.

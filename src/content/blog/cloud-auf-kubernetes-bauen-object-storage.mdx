@@ -1,11 +1,11 @@
 ---
 language: de
-translationKey: cloud-on-kubernetes-9
+translationKey: cloud-on-kubernetes-11
 series:
   id: cloud-on-kubernetes
-  part: 9
-title: "Eine Cloud auf Kubernetes bauen, Teil 9: Object Storage"
-description: "Object Storage mit S3-API auf dem Ceph-Cluster aus Teil 8: Buckets und Zugangsschlüssel als Custom Resources, ein ObjectStoreDriver-Port mit RGW-Adapter, Tenants und Accounts pro Projekt, Secrets, die Kunden genau einmal sehen, und Usage-Events für Speicher, Requests und Egress."
+  part: 11
+title: "Eine Cloud auf Kubernetes bauen, Teil 11: Object Storage als erster PaaS-Dienst"
+description: "Object Storage mit S3-API auf dem Ceph-Cluster aus Teil 8: Buckets und Zugangsschlüssel als Custom Resources, ein ObjectStoreDriver-Port mit RGW-Adapter, global eindeutige Bucket-Namen wie bei AWS, ein Account pro Projekt, Secrets, die Kunden genau einmal sehen, und Usage-Events für Speicher, Requests und Egress – und ein gemeinsames Gerüst für weitere PaaS-Dienste wie PostgreSQL."
 topics:
   - kubernetes
   - golang
@@ -17,19 +17,21 @@ author: "Julian Köhn"
 image:
   url: "../../assets/images/kubernetes.jpg"
   alt: "Kubernetes-Logo"
-date: 2026-08-25
+date: 2026-10-13
 updated: 2026-12-16
 ---
 
 import ObjectStorage from "../../components/diagrams/object-storage.astro";
 
+Mit [Teil 10](/blog/cloud-auf-kubernetes-bauen-connectivity) ist die IaaS-Schicht vollständig: Maschinen, Netze, Volumes, Zugang und Verbindung nach außen. Dieser Teil beginnt die nächste Schicht, Platform as a Service.
+
 In [Teil 8](/blog/cloud-auf-kubernetes-bauen-block-storage) haben die Maschinen Daten bekommen, die sie überleben: Volumes, Images und Snapshots auf einem eigenen Ceph-Cluster, getrennt von den Hypervisoren, angesprochen über einen weiteren Port, den `StorageDriver`, und ausgewählt über `VolumeClass` statt über Pool-Namen. Ein Volume hängt dabei immer an einer Maschine. Ohne VM ist es ein Block Device, mit dem niemand etwas anfangen kann.
 
-Object Storage funktioniert anders. Ein Bucket hängt an keiner Maschine. Kunden sprechen ihn per HTTPS über die S3-API an – aus einer VM, aus einem Kubernetes-Cluster beim Kunden, aus einer CI-Pipeline oder aus einem Backup-Werkzeug im eigenen Rechenzentrum. Damit spricht ein Kunde zum ersten Mal in dieser Serie direkt mit einer Komponente der Plattform, die nicht die [Public API](/blog/cloud-auf-kubernetes-bauen-public-api) ist.
+Object Storage funktioniert anders. Ein Bucket hängt an keiner Maschine. Kunden sprechen ihn per HTTPS über die S3-API an – aus einer VM, aus einem Kubernetes-Cluster beim Kunden, aus einer CI-Pipeline oder aus einem Backup-Werkzeug im eigenen Rechenzentrum. Nameserver und Load Balancer aus Teil 10 nehmen zwar auch schon Verkehr an, der nicht über die [Public API](/blog/cloud-auf-kubernetes-bauen-public-api) läuft. Hier aber liegen zum ersten Mal die Daten der Kunden selbst in einem Dienst der Plattform.
 
-Dieser Teil baut Object Storage auf dem Ceph-Cluster aus Teil 8: mit Buckets und Zugangsschlüsseln als Custom Resources, einem eigenen Port mit einem Adapter für das RADOS Gateway, einer Abbildung von Organisationen und Projekten auf Tenants und Accounts, Secrets, die nie in etcd landen, und Usage-Events für das Billing aus Teil 5.
+Dieser Teil baut Object Storage auf dem Ceph-Cluster aus Teil 8: mit Buckets und Zugangsschlüsseln als Custom Resources, einem eigenen Port mit einem Adapter für das RADOS Gateway, Bucket-Namen, die wie bei AWS eindeutig sind, einem Account pro Projekt, Secrets, die nie in etcd landen, und Usage-Events für das Billing aus Teil 5. Am Ende steht ein Gerüst, mit dem sich weitere Dienste wie eine verwaltete PostgreSQL-Datenbank auf dieselbe Weise bauen lassen.
 
-## Ein anderer Dienst
+## Der erste PaaS-Dienst
 
 Maschinen, Netze und Volumes sind klassisches IaaS. Object Storage passt nicht ganz in dieses Bild:
 
@@ -37,9 +39,9 @@ Maschinen, Netze und Volumes sind klassisches IaaS. Object Storage passt nicht g
 - **Es gibt keine Maschine dazwischen.** Was ein Bucket kann – Versionierung, Lifecycle, Verschlüsselung, Object Lock –, ist Funktion des Dienstes, nicht eines Betriebssystems, das der Kunde selbst konfiguriert.
 - **Die Nutzung ist anders.** Anwendungen schreiben Uploads und Exporte, Backup-Werkzeuge Sicherungen, Websites holen statische Assets. Abgerechnet wird nicht nach Laufzeit, sondern nach gespeicherten Bytes, Requests und ausgehendem Traffic.
 
-Streng genommen ist Object Storage damit näher an einem Plattformdienst als an IaaS. Trotzdem gehört er in dieses Angebot. Kunden erwarten ihn neben VMs, weil fast jede Anwendung irgendwo Dateien ablegt und weil Backups einen Ort außerhalb der Maschinen brauchen, die sie sichern. Und die Plattform braucht ihn selbst: Das Audit-Archiv aus [Teil 7](/blog/cloud-auf-kubernetes-bauen-observability) liegt in einem Bucket mit Object Lock, der Image-Import aus Teil 8 veröffentlicht seine Images dort, und der Proxmox Backup Server kann seit Version 4.0 auf S3 schreiben.
+Object Storage ist damit kein IaaS mehr, sondern **Platform as a Service**: Der Kunde bekommt einen fertigen Dienst mit eigener API und betreibt nichts davon selbst – kein Betriebssystem, keine Software, keine Kapazitätsplanung. Er gehört trotzdem früh in das Angebot. Kunden erwarten ihn neben VMs, weil fast jede Anwendung irgendwo Dateien ablegt und weil Backups einen Ort außerhalb der Maschinen brauchen, die sie sichern. Und die Plattform braucht ihn selbst: Das Audit-Archiv aus [Teil 7](/blog/cloud-auf-kubernetes-bauen-observability) liegt in einem Bucket mit Object Lock, der Image-Import aus Teil 8 veröffentlicht seine Images dort, und der Proxmox Backup Server kann seit Version 4.0 auf S3 schreiben.
 
-Das Muster bleibt trotzdem dasselbe wie in allen bisherigen Teilen: Bestellt wird über die Public API, der Desired State liegt in Custom Resources, ein Controller gleicht ihn über einen Port mit dem Backend ab. Neu ist nur, dass die Daten an all dem vorbeifließen.
+Das Muster bleibt trotzdem dasselbe wie in allen bisherigen Teilen: Bestellt wird über die Public API, der Desired State liegt in Custom Resources, ein Controller gleicht ihn über einen Port mit dem Backend ab. Neu ist nur, dass die Daten an all dem vorbeifließen. Gerade weil das Muster gleich bleibt, eignet sich dieser Teil als Vorlage für weitere PaaS-Dienste – mehr dazu im Kapitel „Ein Gerüst für jeden Dienst“.
 
 <ObjectStorage lang="de" />
 
@@ -51,7 +53,7 @@ Der Ceph-Cluster aus Teil 8 bringt ein S3-Gateway mit: das **RADOS Gateway (RGW)
 
 Für eine Plattform mit vielen Kunden zählen am RGW vor allem die Funktionen für Multi-Tenancy:
 
-- **Tenants** trennen Namensräume. Jeder Tenant hat eigene Bucket-Namen; zwei Kunden können beide einen Bucket `backups` haben.
+- **Tenants** trennen Namensräume. Jeder Tenant hat eigene Bucket-Namen; zwei Kunden könnten beide einen Bucket `backups` haben. Wir nutzen das bewusst nicht, siehe „Namen und Accounts“.
 - **Accounts**, seit Squid. Ein Account bündelt Users, Groups und Roles und schaltet für seinen Root-User eine IAM-API frei, ähnlich wie bei AWS. Buckets, die Account-Users anlegen, gehören dem Account, nicht dem einzelnen User. Account-Users haben anfangs keinerlei Rechte; erst Policies geben welche.
 - **Bucket Policies** und IAM-Policies, inklusive Bedingungen wie `aws:SecureTransport` oder `aws:SourceIp`.
 - **Quotas** pro User, pro Bucket und seit Squid pro Account.
@@ -94,7 +96,7 @@ type ObjectStoreClassSpec struct {
 }
 
 type BucketSpec struct {
-	// S3-Name, vom Kunden gewählt, eindeutig im Projekt. Bewusst ohne Punkte, siehe TLS.
+	// S3-Name, vom Kunden gewählt, eindeutig am Endpunkt wie bei AWS. Bewusst ohne Punkte, siehe TLS.
 	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="bucketName is immutable"
 	BucketName string `json:"bucketName"`
@@ -151,7 +153,7 @@ func bucketResourceID(project, bucketName string) string {
 }
 ```
 
-Das hat einen Nebeneffekt, den wir gern nehmen: Legt ein Kunde zweimal denselben Bucket an, scheitert der zweite `Create` in Kubernetes mit `AlreadyExists`. Die Eindeutigkeit des Namens im Projekt garantiert damit der API-Server, nicht eine Prüfung in der API, die zwei parallele Requests übersehen könnte. Die API antwortet mit `409` und einem Problem-Typ `bucket-exists`.
+Dass ein Name über alle Projekte hinweg nur einmal vergeben wird, regelt das Kapitel „Namen und Accounts“.
 
 Der stabile Key bleibt die UID. Der Adapter schreibt sie als Tag an den Bucket, und die Account-ID steht im Status. Wird ein Bucket gelöscht und mit demselben Namen neu angelegt, hat die neue Ressource denselben Namen, aber eine neue UID – und der Adapter erkennt am Tag, ob ein vorgefundener Bucket wirklich zu dieser Ressource gehört.
 
@@ -167,19 +169,69 @@ Wir übernehmen Ideen aus beiden: die Trennung in Klasse (Betreiber) und Anspruc
 - **Die Zielgruppe ist eine andere.** COSI beantwortet die Frage „Wie bekommt ein Pod einen Bucket?“. Wir beantworten „Wie bekommt ein Projekt einen Bucket, und wer darf ihn wie nutzen?“. Tenant, Account, Quota und Billing kommen in COSI nicht vor.
 - **Stabilität.** Eine Pre-Alpha-API als Grundlage einer öffentlichen Schnittstelle ist ein Risiko, das wir nicht brauchen. Hinter der Public API darf sich unser Modell ändern, ohne dass Kunden es merken – das war das Argument für die Übersetzungsschicht in Teil 5.
 
-## Tenancy und Namen
+## Namen und Accounts
 
-### Der globale Namensraum
+### Ein globaler Namensraum, wie bei AWS
 
-S3 hat einen Konstruktionsfehler, den alle Implementierungen erben: Bucket-Namen sind pro Endpunkt global. Bei AWS gilt das praktisch weltweit. Ein Kunde, der `backups` will, bekommt ihn nur, wenn niemand sonst ihn hat. Für eine öffentliche Cloud bedeutet das: Ein Kunde kann über den Namen herausfinden, welche Buckets andere Kunden haben, und Namen werden zu einem knappen Gut.
+S3 hat eine Eigenheit, die alle Implementierungen erben: Bucket-Namen sind pro Endpunkt global. Bei AWS gilt das standardmäßig über alle Kunden hinweg. Ein Kunde, der `backups` will, bekommt den Namen nur, wenn niemand sonst ihn hat. Erst seit März 2026 bietet AWS zusätzlich einen Namensraum pro Account und Region an. Aber auch dort bleiben die Namen eindeutig: Sie müssen auf ein Suffix aus Account-ID und Region enden.
 
-Das RGW löst das mit **Tenants**. Jeder Tenant hat einen eigenen Namensraum, intern adressiert als `tenant:bucket`. Wir bilden Projekte darauf ab:
+Das RGW könnte mehr. Mit **Tenants** bekommt jeder Tenant einen eigenen Namensraum, intern adressiert als `tenant:bucket`, und zwei Kunden könnten beide einen Bucket `backups` haben. Wir nutzen das bewusst nicht, aus drei Gründen:
 
-- **Tenant = Projekt-ID.** Jedes Projekt bekommt einen eigenen Namensraum für Buckets. `backups` gibt es in jedem Projekt einmal.
-- **Account pro Projekt.** Er liegt im Tenant des Projekts, besitzt alle Buckets und trägt die Quota.
-- **Ein Account-User pro `AccessKey`-Ressource**, mit einer IAM-Policy, die genau die Grants der Ressource abbildet.
+- **Kompatibilität.** Werkzeuge, SDKs und Kunden gehen davon aus, dass ein Bucket-Name einen Bucket bezeichnet. Ein Tenant lässt sich im Hostnamen nicht angeben. Anonyme Zugriffe, etwa auf eine statische Website, bräuchten dann den Präfix `tenant:bucket`, den kein Browser und kein CDN kennt.
+- **Eindeutigkeit im Betrieb.** Taucht `backups` in einem Ticket, einem Log oder einer Alert-Meldung auf, ist klar, welcher Bucket gemeint ist. Mit Tenants wäre er erst zusammen mit der Projekt-ID eindeutig.
+- **Kein Unterschied zum Original.** Wer von AWS kommt, erwartet dieselben Regeln. Eine Abweichung, die erst im Betrieb auffällt, kostet mehr als ein Name, den man sich anders ausdenken muss.
+
+Die Buckets liegen deshalb alle im globalen Namensraum des RGW, und das RGW selbst lehnt einen zweiten Bucket gleichen Namens mit `BucketAlreadyExists` ab. Für die Trennung der Kunden reichen **Accounts**:
+
+- **Ein Account pro Projekt.** Er besitzt alle Buckets des Projekts und trägt die Quota.
+- **Ein Account-User pro `AccessKey`-Ressource**, mit einer IAM-Policy, die genau die Grants der Ressource abbildet. Account-Users haben ohne Policy keine Rechte.
 
 Die Organisation taucht im RGW nicht auf. Sie hängt, wie überall, als Label an den Custom Resources.
+
+### Eindeutigkeit vor dem 202
+
+Das RGW prüft den Namen erst, wenn der Controller den Bucket anlegt – also nach dem `202 Accepted` der Public API. Ein Kunde bekäme die Absage dann asynchron, über eine Condition. Das ist unnötig spät. Die Public API soll mit `409` antworten, solange der Request noch offen ist.
+
+Den Custom Resources hilft das nicht direkt: Sie liegen in den Namespaces der Projekte, und Namen sind nur pro Namespace eindeutig. Deshalb gibt es eine kleine, clusterweite Ressource, die den Namen reserviert:
+
+```go
+// BucketNameClaim reserviert einen S3-Namen am Endpunkt einer Klasse.
+// Clusterweit. Der Objektname ist ein Hash aus Klasse und S3-Name, damit der Name
+// selbst nicht in Logs und Metriken auftaucht (Teil 6).
+type BucketNameClaimSpec struct {
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="claim is immutable"
+	BucketRef BucketRef `json:"bucketRef"` // Namespace, Name und UID der Bucket-Ressource
+	// Bis wann der Name nach dem Löschen des Buckets gesperrt bleibt.
+	// +optional
+	ReleaseAfter *metav1.Time `json:"releaseAfter,omitempty"`
+}
+
+func claimName(class, bucketName string) string {
+	sum := sha256.Sum256([]byte(class + "\x00" + bucketName))
+	return "bnc-" + hex.EncodeToString(sum[:8])
+}
+```
+
+Die API legt zuerst den Claim an, dann den Bucket. Scheitert der Claim mit `AlreadyExists`, antwortet sie mit `409` und dem Problem-Typ `bucket-name-taken`. Die Eindeutigkeit garantiert so der API-Server, auch bei zwei gleichzeitigen Requests. Das RGW bleibt die zweite Sicherung.
+
+Eine Owner Reference vom Claim auf den Bucket geht nicht: Ein clusterweites Objekt darf keinem Objekt in einem Namespace gehören. Den Claim räumt deshalb der Finalizer des Buckets auf – aber nicht sofort.
+
+### Freigegebene Namen
+
+Ein gelöschter Bucket-Name ist gefährlich. Anwendungen, Backup-Jobs und Konfigurationen schreiben oft noch Wochen später an die alte Adresse. Bekommt ein anderer Kunde den Namen, landen diese Daten bei ihm. Der Finalizer setzt deshalb `releaseAfter` auf 30 Tage nach dem Löschen. Bis dahin darf nur das Projekt, dem der Name gehört hat, ihn wieder anlegen; danach löscht ein Aufräumjob den Claim.
+
+### Ein eigener Namensraum pro Projekt, optional
+
+Global eindeutige Namen machen Namen knapp. Wer `backups` nicht mehr bekommt, weicht auf `backups-2` oder `acme-backups` aus – und verrät dabei womöglich mehr, als ihm lieb ist. Wie AWS bieten wir deshalb einen zweiten, reservierten Namensraum an: Namen, die auf `-<projekt-id>-<zone>-pn` enden, etwa `backups-7f3k2m-fra1-pn`, darf nur das Projekt `7f3k2m` anlegen. Die Admission Policy prüft das beim Anlegen der Bucket-Ressource:
+
+```yaml
+- expression: >-
+    !object.spec.bucketName.endsWith('-pn') ||
+    object.spec.bucketName.endsWith('-' + object.metadata.labels['tenant.example.cloud/project'] + '-fra1-pn')
+  message: "names ending in -pn are reserved for the project in their suffix"
+```
+
+Damit ist ein solcher Name für immer an ein Projekt gebunden. Kein anderer Kunde kann ihn je bekommen, auch nicht nach dem Löschen.
 
 ### Path-style, Virtual-hosted-style und TLS
 
@@ -190,9 +242,9 @@ S3 kennt zwei Arten, einen Bucket zu adressieren:
 
 AWS bevorzugt Virtual-hosted-style, und viele SDKs nutzen es standardmäßig. Für das RGW braucht es dafür `rgw_dns_name` mit dem Endpunkt, einen Wildcard-DNS-Eintrag `*.s3.fra1.example.cloud` und ein Wildcard-Zertifikat für denselben Namen. Ein Wildcard-Zertifikat deckt genau ein Label ab. Ein Bucket-Name mit Punkt – `backups.prod` – ergäbe einen Hostnamen mit zwei Labels vor der Domain, und die TLS-Prüfung scheitert. Deshalb erlaubt das Schema in `BucketSpec` keine Punkte.
 
-Und die Tenants? Die RGW-Dokumentation sagt deutlich, dass sich ein Tenant nicht im Hostnamen angeben lässt; Doppelpunkte sind dort nicht erlaubt. Das ist weniger schlimm, als es klingt: Für **authentifizierte** Requests leitet das RGW den Tenant aus den Zugangsdaten ab. Eine Anwendung mit einem Schlüssel aus Projekt `7f3k2m` schreibt also einfach nach `backups`, in beiden Adressierungsarten. Den expliziten Präfix `7f3k2m:backups` braucht nur, wer **anonym** auf einen öffentlichen Bucket zugreift oder auf den Bucket eines anderen Tenants – und das ist bei uns ohnehin standardmäßig gesperrt.
+Und weil es keine Tenants gibt, funktionieren beide Adressierungsarten ohne Sonderfälle – für authentifizierte Requests ebenso wie für anonyme auf einen öffentlichen Bucket, etwa für eine statische Website hinter einem CDN. Den Bucket bestimmt allein sein Name.
 
-Für Kunden heißt das: Path-style funktioniert immer, Virtual-hosted-style für alle authentifizierten Zugriffe. Im AWS SDK für Go v2 schaltet `o.UsePathStyle = true` in den Client-Optionen auf Path-style.
+Im AWS SDK für Go v2 schaltet `o.UsePathStyle = true` in den Client-Optionen auf Path-style, falls ein Werkzeug Virtual-hosted-style nicht beherrscht.
 
 ## Der Port: ObjectStoreDriver
 
@@ -201,9 +253,9 @@ Der Object-Storage-Controller spricht über einen eigenen Port, neben `Driver`, 
 ```go
 package objstore
 
-// Project ist die Einheit, auf die Tenant und Account im Backend abgebildet werden.
+// Project ist die Einheit, auf die ein Account im Backend abgebildet wird.
 type Project struct {
-	ID string // Projekt-ID, zugleich Tenant im RGW
+	ID string // Projekt-ID, zugleich Name des Accounts im RGW
 }
 
 type BucketInfo struct {
@@ -228,7 +280,7 @@ type UsageRecord struct {
 
 // ObjectStoreDriver ist der Port für Buckets und Zugangsschlüssel.
 type ObjectStoreDriver interface {
-	// EnsureProject legt Tenant, Account und Root-Schlüssel an. Liefert die Account-ID.
+	// EnsureProject legt Account und Root-Schlüssel an. Liefert die Account-ID.
 	EnsureProject(ctx context.Context, p Project) (account string, err error)
 	SetQuota(ctx context.Context, account string, maxBytes, maxObjects int64) error
 
@@ -337,7 +389,7 @@ func (a *Adapter) EnsureBucket(ctx context.Context, account string, owner driver
 }
 ```
 
-Das Muster ist aus Teil 2 bekannt: Zwischen `CreateBucket` und `PutBucketTagging` kann der Controller abstürzen. Dann existiert ein Bucket ohne Tag. Beim nächsten Durchlauf meldet `CreateBucket` Erfolg oder `BucketAlreadyOwnedByYou`, der Adapter findet keinen Tag und übernimmt den Bucket. Das ist sicher, weil der Bucket im Tenant des Projekts liegt und der Ressourcenname aus Projekt und S3-Name abgeleitet ist: Es kann keine zweite Ressource geben, die denselben Bucket meint. Trägt der Bucket dagegen eine fremde UID, meldet der Controller `Conflict` und rührt nichts an.
+Das Muster ist aus Teil 2 bekannt: Zwischen `CreateBucket` und `PutBucketTagging` kann der Controller abstürzen. Dann existiert ein Bucket ohne Tag. Beim nächsten Durchlauf meldet `CreateBucket` Erfolg oder `BucketAlreadyOwnedByYou`, der Adapter findet keinen Tag und übernimmt den Bucket. Das ist sicher, weil `BucketAlreadyOwnedByYou` nur für Buckets des eigenen Accounts kommt und der `BucketNameClaim` garantiert, dass es keine zweite Ressource gibt, die denselben Namen meint. Trägt der Bucket dagegen eine fremde UID, meldet der Controller `Conflict` und rührt nichts an.
 
 `bucketInfo` liest Größe und Objektzahl über `GET /admin/bucket`. Der Controller schreibt sie nur bei merklichen Änderungen in den Status, damit Uploads keine Schreiblast auf etcd erzeugen.
 
@@ -531,6 +583,125 @@ Der Object-Storage-Controller nutzt dasselbe `platform-kit` wie alle anderen Ser
 
 Zwei Dinge sind neu. Erstens hat Object Storage einen Datenpfad, den die Control Plane nicht sieht. Ob ein `GET` beim Kunden in 50 Millisekunden oder in fünf Sekunden ankommt, misst kein Reconcile. Das RGW liefert dafür eigene Metriken über den Ceph-Exporter beziehungsweise das Prometheus-Modul des Ceph-Managers, und ein synthetischer Check schreibt und liest regelmäßig ein Objekt über den öffentlichen Endpunkt – das SLO, das dem Erleben der Kunden am nächsten kommt. Zweitens gibt es mit dem Ops-Log des RGW eine Spur einzelner S3-Requests. Sie gehört, wie die Audit-Logs, in einen eigenen Store mit eigener Frist und enthält personenbezogene Daten wie IP-Adressen.
 
+## Ein Gerüst für jeden Dienst
+
+Legt man diesen Teil neben die Teile 1, 3 und 8, fällt auf, wie wenig sich unterscheidet. Ob Maschine, Netz, Volume oder Bucket – jeder Dienst besteht aus denselben sechs Teilen:
+
+1. **Eine Ressource in der Public API.** OpenAPI-Schema, AuthN, AuthZ, Quota-Reservierung, Idempotency-Key, Antwort mit `202` (Teil 5).
+2. **Eine Custom Resource** mit Tenant-Labels, Finalizer, Conditions und einer Spec, deren unveränderliche Felder per CEL geschützt sind (Teil 1 und 6).
+3. **Ein Controller** mit immer derselben Schleife: lesen, Löschung behandeln, Finalizer setzen, Actual State herstellen, Status schreiben, Events senden.
+4. **Ein Port mit Adaptern**, der das Backend kapselt (Teil 2, 3, 8 und hier).
+5. **Usage-Events** für Metering und Billing (Teil 5).
+6. **Telemetrie und Fehlerformat** aus dem `platform-kit` (Teil 7).
+
+Nur der vierte Teil ist wirklich dienstspezifisch, und im Controller der Schritt „Actual State herstellen“. Alles andere ist Gerüst. Wer es für jeden Dienst neu schreibt, bekommt genau den Drift, den Teil 7 mit dem `platform-kit` verhindern wollte – diesmal nicht bei Feldnamen im Log, sondern bei Finalizern, Conditions und Quotas.
+
+### Ein generischer Reconciler
+
+Das Gerüst wandert deshalb als eigenes Paket `servicekit` ins `platform-kit`. Ein Dienst liefert nur noch, was ihn ausmacht:
+
+```go
+package servicekit
+
+// Object ist jede Custom Resource eines Dienstes.
+type Object interface {
+	client.Object
+	GetConditions() []metav1.Condition
+	SetConditions([]metav1.Condition)
+}
+
+// Service ist alles, was ein Dienst selbst implementieren muss.
+type Service[T Object] interface {
+	// Ensure stellt den Actual State her und schreibt ihn in obj.Status.
+	// Ready meldet, ob die Ressource benutzbar ist; Requeue, wann wieder geprüft wird.
+	Ensure(ctx context.Context, obj T) (Result, error)
+	// Teardown baut alles im Backend ab. Erst wenn es nil liefert, fällt der Finalizer.
+	Teardown(ctx context.Context, obj T) error
+}
+
+type Result struct {
+	Ready   bool
+	Reason  string
+	Requeue time.Duration
+}
+
+// Reconciler ist die gemeinsame Schleife für alle Dienste.
+type Reconciler[T Object] struct {
+	Client    client.Client
+	Recorder  events.EventRecorder
+	Finalizer string
+	New       func() T
+	Service   Service[T]
+}
+
+func (r *Reconciler[T]) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	obj := r.New()
+	if err := r.Client.Get(ctx, req.NamespacedName, obj); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	ctx, span := telemetry.StartReconcile(ctx, obj) // Origin aus der Annotation, Teil 7
+	defer span.End()
+
+	if err := meta.CheckTenantLabels(obj); err != nil { // Teil 6: lieber stehen bleiben als raten
+		return ctrl.Result{}, r.fail(ctx, obj, "MissingTenantLabels", err)
+	}
+
+	if !obj.GetDeletionTimestamp().IsZero() {
+		if err := r.Service.Teardown(ctx, obj); err != nil {
+			return ctrl.Result{}, r.fail(ctx, obj, "TeardownFailed", err)
+		}
+		controllerutil.RemoveFinalizer(obj, r.Finalizer)
+		return ctrl.Result{}, r.Client.Update(ctx, obj)
+	}
+	if controllerutil.AddFinalizer(obj, r.Finalizer) {
+		if err := r.Client.Update(ctx, obj); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	res, err := r.Service.Ensure(ctx, obj)
+	if err != nil {
+		return ctrl.Result{}, r.fail(ctx, obj, "EnsureFailed", err)
+	}
+	r.setReady(obj, res)
+	return ctrl.Result{RequeueAfter: res.Requeue}, r.Client.Status().Update(ctx, obj)
+}
+```
+
+`fail` setzt die Condition `Ready=False` mit dem Grund, sendet ein Event und gibt den Fehler zurück, damit controller-runtime mit Backoff wiederholt. Der Bucket-Controller aus diesem Teil schrumpft damit auf seine eigentliche Arbeit:
+
+```go
+err := ctrl.NewControllerManagedBy(mgr).
+	For(&v1alpha1.Bucket{}).
+	Complete(&servicekit.Reconciler[*v1alpha1.Bucket]{
+		Client:    mgr.GetClient(),
+		Recorder:  mgr.GetEventRecorder("objectstorage-controller"),
+		Finalizer: meta.FinalizerObjectCleanup,
+		New:       func() *v1alpha1.Bucket { return &v1alpha1.Bucket{} },
+		Service:   &bucketService{driver: rgw},
+	})
+```
+
+Auf der Seite der Public API gilt dasselbe. Statt Handler pro Dienst registriert ein Dienst eine Beschreibung: Schema, Kind, welche Felder in die Spec wandern, welche Quota-Dimensionen eine Bestellung belegt und welche Usage-Events daraus entstehen. Routen, Middlewares, Idempotenz und das `202` mit Status-URL erzeugt `servicekit` daraus.
+
+Und weil jeder Dienst dieselben Zusagen macht, testet `kittest.Service` sie auch für jeden: Finalizer wird gesetzt und erst nach erfolgreichem `Teardown` entfernt, fehlende Tenant-Labels halten die Schleife an, jeder Fehler endet in einer Condition und einem Event, der Trace-Kontext wird fortgesetzt.
+
+Eine Grenze gehört dazu. Ein generischer Reconciler passt auf Dienste, die eine Ressource auf ein Backend abbilden. Die Maschine aus Teil 1 mit ihren Tasks, der Platzierung und der Drift-Erkennung ist komplexer; ihr Controller bleibt eigener Code, nutzt aber dieselben Bausteine für Finalizer, Conditions und Telemetrie.
+
+### Der nächste Dienst: PostgreSQL mit CloudNativePG
+
+Wie viel das Gerüst trägt, zeigt der nächste naheliegende Dienst: eine verwaltete PostgreSQL-Datenbank. Ein Kunde bestellt `PostgresCluster` mit Version, Größe, Anzahl der Instanzen und Backup-Frist. Gebaut wird daraus nichts Neues, sondern die Bausteine aus dieser Serie:
+
+- **Das Backend ist CloudNativePG.** Der Operator verwaltet PostgreSQL in Kubernetes: Replikation, Failover, Rolling Updates. Der Adapter hinter einem Port `DatabaseDriver` übersetzt `PostgresCluster` in eine CNPG-Ressource `Cluster` und liest deren Status zurück.
+- **Die Datenbanken laufen nicht in der Control Plane.** CNPG läuft in eigenen **Service-Clustern**, getrennt vom Management-Cluster, in dem unsere Controller und etcd liegen. Der Controller spricht den Service-Cluster über einen eigenen Client an. Für strenge Trennung bekommt ein Kunde einen eigenen Service-Cluster, sonst einen Namespace pro Projekt mit Default-Deny-NetworkPolicy.
+- **Volumes kommen aus Teil 8.** Der Service-Cluster bindet den Ceph-Cluster per ceph-csi an; jede Instanz bekommt ein RBD-Volume aus einer `VolumeClass`.
+- **Backups gehen in Object Storage aus diesem Teil.** CNPG sichert Base Backups und WAL in einen S3-kompatiblen Speicher. Seit Version 1.26 ist der Weg dafür das Barman-Cloud-Plugin; die eingebaute `barmanObjectStore`-Konfiguration gilt als veraltet. Der Datenbank-Controller legt dafür selbst einen `Bucket` und einen `AccessKey` an – die Plattform ist ihr eigener Kunde, mit denselben Regeln wie alle anderen. Und die Backups liegen nach der Regel aus „Grenzen“ in einer anderen Zelle als die Datenbank.
+- **Erreichbar nur aus der VPC des Kunden.** Die Datenbank bekommt einen privaten Endpunkt im Netz des Kunden ([Teil 10](/blog/cloud-auf-kubernetes-bauen-connectivity)), keinen öffentlichen.
+- **Zugangsdaten wie bei Zugangsschlüsseln.** CNPG erzeugt das Passwort im Service-Cluster. Der Kunde sieht es genau einmal, über denselben Weg wie das Secret eines `AccessKey`.
+- **Metering** zählt Instanzstunden pro Größe und den Speicher der Volumes und Backups.
+
+Neu zu schreiben sind damit nur der `DatabaseDriver`, sein CNPG-Adapter und die Beschreibung der Ressource für die Public API. Finalizer, Tenant-Labels, Quotas, Metering, Tracing, Fehlerformat und Tests kommen aus dem Gerüst. Dasselbe Muster trägt weitere Dienste – Redis- oder Valkey-Caches, Message Queues, verwaltete Kubernetes-Cluster –, solange es für das Backend einen ordentlichen Operator oder eine API gibt.
+
 ## Grenzen
 
 - **Ein Projekt, eine Zelle, ein Ceph-Cluster.** Buckets liegen dort, wo die Zelle des Projekts ihren Ceph-Cluster hat. Multisite-Replikation zwischen Regionen kann das RGW, aber sie ist eine eigene Operation mit eigenen Fragen nach Konsistenz und Kosten.
@@ -538,14 +709,16 @@ Zwei Dinge sind neu. Erstens hat Object Storage einen Datenpfad, den die Control
 - **Quota-Durchsetzung** ist pro RGW-Instanz gecacht und damit nicht exakt.
 - **Ein Cluster für Volumes und Objekte.** Was die Betriebsseite vereinfacht, ist für Backups ein Risiko: Sicherungen von Volumes im Object Storage desselben Ceph-Clusters überleben dessen Ausfall nicht. Backups gehören in einen Bucket in einer anderen Zelle oder Region.
 - **Kein zweites Mal Secret.** Ein verlorenes Secret ist verloren. Das ist Absicht, aber Kunden müssen es wissen, und die Dokumentation muss es sagen.
-- **Policies im Detail.** Das RGW implementiert IAM- und Bucket-Policies weitgehend, aber nicht in jeder Einzelheit wie AWS: Bucket Policies kennen etwa keine Variablen. Die genaue Form der ARNs und Bedingungen bei Tenants und Accounts gehört in die Integrationstests.
+- **Policies im Detail.** Das RGW implementiert IAM- und Bucket-Policies weitgehend, aber nicht in jeder Einzelheit wie AWS: Bucket Policies kennen etwa keine Variablen. Die genaue Form der ARNs und Bedingungen bei Accounts gehört in die Integrationstests.
+- **Knappe Namen.** Global eindeutige Namen sind knapp, und die `409` verrät, dass ein Name vergeben ist. Das ist bei AWS genauso. Wer das nicht will, nutzt den Namensraum des Projekts.
+- **Ein generischer Reconciler passt nicht überall.** Dienste mit Tasks, Platzierung oder mehreren Backends pro Ressource brauchen eigenen Code und nutzen vom Gerüst nur die Bausteine.
 - **Kein Löschschutz gegen den Cluster-Betreiber.** Object Lock schützt auf S3-Ebene, nicht gegen jemanden, der Ceph selbst administriert.
 
 ## Compliance
 
 | Maßnahme | ISO/IEC 27001:2022, Anhang A | BSI C5:2020 |
 | --- | --- | --- |
-| Tenant und Account pro Projekt, Account-Users ohne Default-Rechte, Policies aus Grants | 5.15 Zugangssteuerung, 8.3 Informationszugangsbeschränkung | OPS-24, PSS-08, PSS-09 |
+| Account pro Projekt, Account-Users ohne Default-Rechte, Policies aus Grants, Sperrfrist für freigegebene Bucket-Namen | 5.15 Zugangssteuerung, 8.3 Informationszugangsbeschränkung | OPS-24, PSS-08, PSS-09 |
 | Secrets genau einmal ausgegeben, nie in etcd, Admin-Cap ohne Lesezugriff auf Schlüssel | 5.17 Informationen zur Authentifizierung | PSS-05 |
 | Ablaufdatum, Rotation mit zwei Schlüsseln, Widerruf unbekannter Schlüssel, STS mit OIDC | 5.17, 8.5 Sichere Authentifizierung | PSS-05 |
 | TLS-Zwang per Endpunkt und Bucket Policy | 8.24 Verwendung von Kryptographie | CRY-02 |
@@ -558,6 +731,6 @@ Wie in den vorigen Teilen gilt: C5:2026 ordnet die Kriterien neu, die Maßnahmen
 
 ## Wie es weitergeht
 
-Die Plattform hat jetzt alles, was eine kleine öffentliche Cloud braucht: Maschinen, Netze, Volumes und Object Storage, bestellt über eine Public API, getrennt nach Tenants, abgerechnet nach Verbrauch und beobachtbar vom Request bis zum Backend. Was bleibt, ist der Betrieb über Jahre.
+Die Plattform hat jetzt alles, was eine kleine öffentliche Cloud braucht: Maschinen, Netze, Volumes, Zugang, Verbindung nach außen und mit Object Storage den ersten PaaS-Dienst, bestellt über eine Public API, getrennt nach Tenants, abgerechnet nach Verbrauch und beobachtbar vom Request bis zum Backend. Weitere Dienste wie PostgreSQL entstehen nach demselben Gerüst. Was bleibt, ist der Betrieb über Jahre.
 
-- **[Teil 10](/blog/cloud-auf-kubernetes-bauen-day-2-operations)** geht in den Betrieb (Day 2): Upgrades von Controller, Kubernetes und Proxmox ohne Ausfall, geplante Neustarts, Sharding und Kapazitätsplanung, Backups von etcd und den Daten der Kunden – und was passiert, wenn ein Hypervisor ausfällt. Zum Abschluss fasst er zusammen, was die Serie zusammenhält.
+- **[Teil 12](/blog/cloud-auf-kubernetes-bauen-day-2-operations)** geht in den Betrieb (Day 2): Upgrades von Controller, Kubernetes und Proxmox ohne Ausfall, geplante Neustarts, Sharding und Kapazitätsplanung, Backups von etcd und den Daten der Kunden – und was passiert, wenn ein Hypervisor ausfällt. Zum Abschluss fasst er zusammen, was die Serie zusammenhält.

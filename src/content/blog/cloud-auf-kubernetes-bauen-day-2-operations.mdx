@@ -1,10 +1,10 @@
 ---
 language: de
-translationKey: cloud-on-kubernetes-10
+translationKey: cloud-on-kubernetes-12
 series:
   id: cloud-on-kubernetes
-  part: 10
-title: "Eine Cloud auf Kubernetes bauen, Teil 10: Day 2 Operations"
+  part: 12
+title: "Eine Cloud auf Kubernetes bauen, Teil 12: Day 2 Operations"
 description: "Wie die Cloud im Betrieb stabil bleibt: Controller- und CRD-Upgrades ohne Ausfall, Proxmox-Wartung mit Live-Migration, geplante Neustarts mit Zustimmung, Scaling über Zellen und ein Controller, der bei Ausfällen nichts Falsches repariert."
 topics:
   - kubernetes
@@ -16,7 +16,7 @@ author: "Julian Köhn"
 image:
   url: "../../assets/images/kubernetes.jpg"
   alt: "Kubernetes-Logo"
-date: 2026-09-29
+date: 2026-11-10
 updated: 2026-12-16
 ---
 
@@ -713,9 +713,30 @@ Auch dieser Teil lässt sich auf gängige Kontrollen abbilden:
 
 Wie in Teil 2 gilt: C5:2026 ist inzwischen veröffentlicht, die Nummern ändern sich, die Maßnahmen nicht. Und eine Tabelle ersetzt keinen Notfallplan. Sie zeigt nur, wo im System die Nachweise entstehen.
 
+## Was zu einem echten Provider noch fehlt
+
+Diese Serie beschreibt die Architektur einer kleinen Cloud: die Control Plane, die IaaS-Schicht und den Einstieg in PaaS. Ein fertiger Cloud-Provider ist das nicht. Wer daraus einen bauen will, sollte wissen, was noch fehlt.
+
+**Technisch**
+
+- **Werkzeuge für Kunden.** Ein Portal, eine CLI und vor allem ein Terraform- bzw. OpenTofu-Provider. Ohne ihn nutzt in der Praxis kaum jemand eine Cloud ernsthaft.
+- **Identität und Organisation.** Registrierung, Verwaltung von Organisationen, Nutzern und Rollen, SSO für Firmenkunden und Service-Accounts für deren Automatisierung. Teil 5 setzt einen Identity-Service voraus, beschreibt ihn aber nicht.
+- **Billing bis zur Rechnung.** Die Serie erzeugt Usage-Events. Preismodell, Rating, Rechnungsstellung, Zahlungsabwicklung und Mahnwesen sind eigene Systeme.
+- **Mehrere Regionen.** Die Zellen sind darauf vorbereitet, eine globale API, Replikation zwischen Regionen und Failover über Regionen hinweg sind es noch nicht.
+- **Weitere Dienste.** Managed Kubernetes, Backup als Dienst für Kunden und die PaaS-Dienste, die mit dem Gerüst aus [Teil 11](/blog/cloud-auf-kubernetes-bauen-object-storage) entstehen sollen.
+
+**Außerhalb der Technik**
+
+- **Rechenzentrum und Hardware.** Fläche, Strom, Kühlung, Beschaffung, Ersatzteile, Upstream-Anbindung und Kapazitätsplanung über Jahre.
+- **Betriebsorganisation.** Bereitschaftsdienst, Runbooks, eine Statusseite, Kommunikation bei Störungen und Support mit vertraglichen SLAs.
+- **Missbrauch und Betrug.** Spam-Versand, Krypto-Mining, Angriffe aus Kunden-VMs und Zahlungen mit gestohlenen Kreditkarten treffen jeden öffentlichen Anbieter am ersten Tag. Es braucht Prüfungen bei der Registrierung, Limits für neue Kunden und einen Prozess für Abuse-Meldungen.
+- **Verträge und Nachweise.** AGB, Auftragsverarbeitungsvertrag, Leistungsbeschreibung – und ein echtes C5-Testat oder eine ISO-27001-Zertifizierung. Die Compliance-Tabellen dieser Serie zeigen, welche Kontrollen die Architektur abdeckt. Ein Audit ersetzen sie nicht.
+
+Und schließlich: Der Code in dieser Serie zeigt, wie die Teile zusammenpassen. Er ist kein lauffähiges Produkt. Bis aus dem Bauplan ein Proof of Concept wird, braucht es ein Team, Hardware und Zeit – und bis zu einem Provider, dem Kunden ihre Daten anvertrauen, deutlich mehr.
+
 ## Was die Serie zusammenhält
 
-Zehn Teile, ein Gedanke: **Der Desired State liegt in Kubernetes, die Welt wird ihm nachgezogen – und alles, was dabei passiert, ist sicher und nachweisbar.**
+Zwölf Teile, ein Gedanke: **Der Desired State liegt in Kubernetes, die Welt wird ihm nachgezogen – und alles, was dabei passiert, ist sicher und nachweisbar.**
 
 - **[Teil 1](/blog/cloud-auf-kubernetes-bauen-control-plane)** hat das Muster gelegt: Public API, Custom Resources, ein IaaS-Controller, der level-based abgleicht, Finalizer, Drift-Erkennung und Zellen als Einheit der Skalierung.
 - **[Teil 2](/blog/cloud-auf-kubernetes-bauen-hypervisor-driver)** hat den Hypervisor hinter einen Port gestellt: Proxmox als Adapter, asynchrone Tasks, der stabile Key im VM-Namen und Tokens, die in OpenBao liegen und rotieren.
@@ -725,8 +746,10 @@ Zehn Teile, ein Gedanke: **Der Desired State liegt in Kubernetes, die Welt wird 
 - **[Teil 6](/blog/cloud-auf-kubernetes-bauen-labels-annotations)** hat festgelegt, welche Labels und Annotations es gibt und wie sich jedes Objekt seinem Tenant zuordnen lässt.
 - **[Teil 7](/blog/cloud-auf-kubernetes-bauen-observability)** hat die Plattform beobachtbar gemacht, vom API-Request bis zum Proxmox-Task.
 - **[Teil 8](/blog/cloud-auf-kubernetes-bauen-block-storage)** hat Volumes, Images und Snapshots hinzugefügt, auf einem Storage, der keinem Hypervisor gehört.
-- **[Teil 9](/blog/cloud-auf-kubernetes-bauen-object-storage)** hat Object Storage mit S3-API für Tenants angeboten.
-- **[Teil 10](/blog/cloud-auf-kubernetes-bauen-day-2-operations)** hat gezeigt, wie sie im Betrieb bleibt: Upgrades ohne Ausfall, Wartung ohne Kampf gegen den Drift-Check, Scaling entlang der Fehlerdomänen und Ausfälle, bei denen der Controller lieber meldet als repariert.
+- **[Teil 9](/blog/cloud-auf-kubernetes-bauen-machine-access)** hat den Zugang zur Maschine geregelt: SSH-Keys, Cloud-Init und eine Konsole, die Proxmox nie nach außen zeigt.
+- **[Teil 10](/blog/cloud-auf-kubernetes-bauen-connectivity)** hat die VPCs mit dem Internet verbunden: öffentliche IPs, NAT an der Edge, Load Balancer und DNS mit PowerDNS und Knot.
+- **[Teil 11](/blog/cloud-auf-kubernetes-bauen-object-storage)** hat mit Object Storage die PaaS-Schicht begonnen – und ein Gerüst gezeigt, mit dem weitere Dienste wie PostgreSQL entstehen.
+- **[Teil 12](/blog/cloud-auf-kubernetes-bauen-day-2-operations)** hat gezeigt, wie sie im Betrieb bleibt: Upgrades ohne Ausfall, Wartung ohne Kampf gegen den Drift-Check, Scaling entlang der Fehlerdomänen und Ausfälle, bei denen der Controller lieber meldet als repariert.
 
 Drei Entscheidungen tragen das Ganze. Erstens: **Desired State in Kubernetes.** Was laufen soll, steht an genau einer Stelle, versioniert, berechtigt und auditiert; ein Controller, der Events verpasst, verliert trotzdem nichts. Zweitens: **Adapter zu den Hypervisoren.** Der Domänenkern kennt keinen Proxmox, und deshalb lassen sich Proxmox, OpenStack oder libvirt austauschen, in Tests durch einen Fake ersetzen und in Game Days gezielt stören. Drittens: **Sicherheit und Nachweise eingebaut.** Minimale Rechte, rotierende Tokens, mTLS, Audit-Logs, die Kette vom Request bis zur UPID – nichts davon wurde für ein Audit nachgerüstet, alles entsteht im normalen Betrieb.
 

@@ -208,7 +208,7 @@ func (a *Adapter) Lookup(ctx context.Context, key string) (*driver.Machine, erro
 }
 ```
 
-`/cluster/resources` liefert alle VMs des Clusters in einem Aufruf, über alle Nodes. Bei sehr vielen Maschinen lohnt sich ein Cache, der einmal pro Durchlauf aller Ressourcen aktualisiert wird – dazu mehr in Teil 10.
+`/cluster/resources` liefert alle VMs des Clusters in einem Aufruf, über alle Nodes. Bei sehr vielen Maschinen lohnt sich ein Cache, der einmal pro Durchlauf aller Ressourcen aktualisiert wird – dazu mehr in Teil 12.
 
 ### Anlegen heißt klonen – den Rest erledigt der Drift-Check
 
@@ -280,7 +280,7 @@ func (a *Adapter) Update(ctx context.Context, id string, spec computev1alpha1.Vi
 }
 ```
 
-Eine Einschränkung: Mehr Kerne oder RAM an einer **laufenden** VM greifen nur mit aktiviertem Hotplug sofort. Sonst merkt Proxmox die Änderung als „pending“ vor, und sie wird erst nach einem Neustart wirksam. Der Controller sollte dann nicht eigenmächtig neu starten – das ist genau die Art Korrektur, die aus Teil 1 als „melden statt machen“ bekannt ist. Geplante Neustarts sind Thema von Teil 10.
+Eine Einschränkung: Mehr Kerne oder RAM an einer **laufenden** VM greifen nur mit aktiviertem Hotplug sofort. Sonst merkt Proxmox die Änderung als „pending“ vor, und sie wird erst nach einem Neustart wirksam. Der Controller sollte dann nicht eigenmächtig neu starten – das ist genau die Art Korrektur, die aus Teil 1 als „melden statt machen“ bekannt ist. Geplante Neustarts sind Thema von Teil 12.
 
 ### Tasks abfragen
 
@@ -564,5 +564,7 @@ Der Controller kann jetzt echte Maschinen in Proxmox anlegen, anpassen und abbau
 - **[Teil 6](/blog/cloud-auf-kubernetes-bauen-labels-annotations)** legt fest, welche Labels und Annotations es gibt, wer sie setzen darf und wie ein Admin mit `kubectl` herausfindet, welchem Tenant ein Objekt gehört – bis hinunter zur VM in Proxmox.
 - **Teil 7** macht die Plattform beobachtbar: strukturierte Logs, Metriken des Controllers, Tracing vom API-Request bis zum Proxmox-Task und Alerts, die auf Symptome statt auf Ursachen zielen.
 - **[Teil 8](/blog/cloud-auf-kubernetes-bauen-block-storage)** bringt Storage: Volumes, Images und Snapshots, hyperkonvergent im Proof of Concept und als eigener Storage-Cluster in Produktion.
-- **[Teil 9](/blog/cloud-auf-kubernetes-bauen-object-storage)** ergänzt Object Storage mit S3-API: Buckets und Zugangsschlüssel als Ressourcen, sauber nach Tenants getrennt.
-- **Teil 10** geht in den Betrieb (Day 2): Upgrades, geplante Neustarts, Sharding und was passiert, wenn ein Hypervisor ausfällt.
+- **[Teil 9](/blog/cloud-auf-kubernetes-bauen-machine-access)** regelt den Zugang zur Maschine: SSH-Keys, Cloud-Init und eine Notfallkonsole, ohne dass Kunden Proxmox zu sehen bekommen.
+- **[Teil 10](/blog/cloud-auf-kubernetes-bauen-connectivity)** verbindet die VPCs mit dem Internet: öffentliche IPs, NAT-Gateways, Load Balancer und DNS.
+- **[Teil 11](/blog/cloud-auf-kubernetes-bauen-object-storage)** ergänzt Object Storage mit S3-API: Buckets und Zugangsschlüssel als Ressourcen, sauber nach Tenants getrennt.
+- **Teil 12** geht in den Betrieb (Day 2): Upgrades, geplante Neustarts, Sharding und was passiert, wenn ein Hypervisor ausfällt.
