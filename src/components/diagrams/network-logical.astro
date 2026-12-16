@@ -1,0 +1,182 @@
+---
+/**
+ * Logisches Netz einer Zelle (Serie „Eine Cloud auf Kubernetes bauen“, Teil 3).
+ * VRFs als Spalten, VNIs und Adressen aus dem Netzplan, Route-Leaking nur an der Edge,
+ * darunter Underlay, Storage- und Out-of-Band-Netz. Nur Dokumentationsbereiche.
+ */
+import ZoomFrame from "./zoom-frame.astro";
+
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "Logisches Netz einer Zelle: VRFs, VNIs und Adressen",
+        desc: "Oben die Upstreams mit AS64501 und AS64502 und der IXP mit AS64510, daneben die öffentlichen Präfixe von AS64500: 203.0.113.0/24, 198.51.100.0/24 und 2001:db8:100::/40. Darunter die Edge-Gateways: nach außen AS64500, zur Fabric AS4200000200. Sie machen 1:1-NAT für Public IPs und SNAT für NAT-Gateways, routen IPv6 und sind der einzige Ort, an dem Verkehr zwischen VRFs wechselt. Darunter vier VRFs als Spalten. VRF public mit L3VNI 900001 enthält den Ingress für API und S3 und die VIPs der Load Balancer. VRF mgmt mit L3VNI 900002 und 10.20.0.0/24 enthält Management-Cluster, mTLS-Gateway auf 10.20.0.10 und .11, die Proxmox-API und die Plattform-Dienste; die Edge leitet nur Port 443 zum Ingress, ohne Routen auszutauschen. VRF vpc-7f3k2m von Kunde A mit L3VNI 910042 hat die Networks web mit 10.20.1.0/24 und L2VNI 100101 und db mit 10.20.2.0/24 und L2VNI 100102, jeweils mit Anycast-Gateway auf der ersten Adresse. VRF vpc-q4x9ta von Kunde B mit L3VNI 910043 hat das Network app, ebenfalls 10.20.1.0/24, mit L2VNI 100205; gleiche Präfixe sind erlaubt, weil jede VRF eine eigene Routing-Tabelle ist. Zwischen den VRFs gibt es keine Route. Darunter die Fabric mit EVPN-Routen vom Typ 2 und 5 und Route Targets aus AS und VNI, das Underlay mit eBGP unnumbered, Loopbacks in 10.255.0.0/24 und MTU 9216, das Storage-Netz mit 10.30.0.0/24 auf VLAN 30 und 10.31.0.0/24 auf VLAN 31 und das Out-of-Band-Netz 10.99.0.0/22 ohne Routing.",
+        hint: "Ziehen zum Verschieben · Strg/⌘ + Mausrad, Buttons oder Plus/Minus zum Zoomen",
+        toolbar: "Logisches Netz steuern",
+        region: "Logisches Netz, zoombar. Pfeiltasten verschieben, Plus und Minus zoomen, Null passt ein.",
+        upA: ["Upstream A", "AS64501"],
+        upB: ["Upstream B", "AS64502"],
+        ixp: ["IXP", "AS64510"],
+        pfx: ["Unsere Präfixe · AS64500", "203.0.113.0/24 · 198.51.100.0/24", "2001:db8:100::/40"],
+        edge: ["Edge-Gateways ×2", "nach außen AS64500 · zur Fabric AS4200000200", "1:1-NAT · SNAT · IPv6 geroutet · einziger Übergang zwischen VRFs"],
+        lanes: [
+            { name: "VRF public", vni: "L3VNI 900001", rows: [["Ingress für API und S3", "203.0.113.10 · 2001:db8:100::10"], ["VIPs der Load Balancer", "aus 198.51.100.0/24"], ["Public IPs der Kunden", "liegen an der Edge, 1:1 auf die VM"]] },
+            { name: "VRF mgmt", vni: "L3VNI 900002 · 10.20.0.0/24", rows: [["Management-Cluster", "Public API · Controller · etcd"], ["mTLS-Gateway", "10.20.0.10 · 10.20.0.11"], ["Proxmox-API :8006", "nur vom mTLS-Gateway"], ["Plattform-Dienste", "OpenBao · NetBox · PowerDNS"]] },
+            { name: "VRF vpc-7f3k2m", vni: "Kunde A · L3VNI 910042", rows: [["Network web", "10.20.1.0/24 · L2VNI 100101"], ["Gateway 10.20.1.1", "Anycast auf jedem Leaf"], ["Network db", "10.20.2.0/24 · L2VNI 100102"], ["VMs des Kunden", "Adressen aus dem IPAM"]] },
+            { name: "VRF vpc-q4x9ta", vni: "Kunde B · L3VNI 910043", rows: [["Network app", "10.20.1.0/24 · L2VNI 100205"], ["Gateway 10.20.1.1", "Anycast auf jedem Leaf"], ["Gleiches Präfix wie A", "erlaubt: eigene Routing-Tabelle"]] },
+        ],
+        toLane: ["Routen", "nur :443 zum Ingress", "NAT · Public IPs", "NAT · Public IPs"],
+        noRoute: "keine Route",
+        fabric: ["EVPN-Fabric", "Type-2- und Type-5-Routen · Route Target = AS:VNI · VNIs aus dem IPAM"],
+        underlay: ["Underlay", "eBGP unnumbered (RFC 8950) · Loopbacks und VTEPs 10.255.0.0/24 · MTU 9216 · Spines AS4200000100 · Leaf-Paare AS42000011xx"],
+        storage: ["Storage-Netz · eigene Switches", "Ceph public 10.30.0.0/24 (VLAN 30) · Ceph cluster 10.31.0.0/24 (VLAN 31) · MTU 9000"],
+        oob: ["Out-of-Band · eigene Switches", "BMCs 10.99.0.0/22 · nicht geroutet · nur über das Zugangsgateway"],
+        note: "Alle Adressen und AS-Nummern stammen aus Dokumentationsbereichen (RFC 5737, RFC 3849, RFC 5398, RFC 6996).",
+    },
+    en: {
+        title: "Logical network of a cell: VRFs, VNIs and addresses",
+        desc: "At the top the upstreams with AS64501 and AS64502 and the IXP with AS64510, next to them the public prefixes of AS64500: 203.0.113.0/24, 198.51.100.0/24 and 2001:db8:100::/40. Below that the edge gateways: AS64500 towards the outside, AS4200000200 towards the fabric. They do 1:1 NAT for public IPs and SNAT for NAT gateways, route IPv6 and are the only place where traffic moves between VRFs. Below that four VRFs as columns. VRF public with L3VNI 900001 holds the ingress for API and S3 and the load balancer VIPs. VRF mgmt with L3VNI 900002 and 10.20.0.0/24 holds the management cluster, the mTLS gateway on 10.20.0.10 and .11, the Proxmox API and the platform services; the edge forwards only port 443 to the ingress, without exchanging routes. VRF vpc-7f3k2m of customer A with L3VNI 910042 has the networks web with 10.20.1.0/24 and L2VNI 100101 and db with 10.20.2.0/24 and L2VNI 100102, each with an anycast gateway on the first address. VRF vpc-q4x9ta of customer B with L3VNI 910043 has the network app, also 10.20.1.0/24, with L2VNI 100205; identical prefixes are allowed because every VRF is a routing table of its own. There is no route between the VRFs. Below that the fabric with EVPN type 2 and type 5 routes and route targets from AS and VNI, the underlay with eBGP unnumbered, loopbacks in 10.255.0.0/24 and MTU 9216, the storage network with 10.30.0.0/24 on VLAN 30 and 10.31.0.0/24 on VLAN 31 and the out-of-band network 10.99.0.0/22 without routing.",
+        hint: "Drag to pan · Ctrl/⌘ + wheel, buttons or plus/minus to zoom",
+        toolbar: "Logical network controls",
+        region: "Logical network, zoomable. Arrow keys pan, plus and minus zoom, zero fits.",
+        upA: ["Upstream A", "AS64501"],
+        upB: ["Upstream B", "AS64502"],
+        ixp: ["IXP", "AS64510"],
+        pfx: ["Our prefixes · AS64500", "203.0.113.0/24 · 198.51.100.0/24", "2001:db8:100::/40"],
+        edge: ["Edge gateways ×2", "AS64500 outside · AS4200000200 towards the fabric", "1:1 NAT · SNAT · IPv6 routed · the only crossing between VRFs"],
+        lanes: [
+            { name: "VRF public", vni: "L3VNI 900001", rows: [["Ingress for API and S3", "203.0.113.10 · 2001:db8:100::10"], ["Load balancer VIPs", "from 198.51.100.0/24"], ["Customers' public IPs", "live on the edge, 1:1 to the VM"]] },
+            { name: "VRF mgmt", vni: "L3VNI 900002 · 10.20.0.0/24", rows: [["Management cluster", "Public API · controllers · etcd"], ["mTLS gateway", "10.20.0.10 · 10.20.0.11"], ["Proxmox API :8006", "only from the mTLS gateway"], ["Platform services", "OpenBao · NetBox · PowerDNS"]] },
+            { name: "VRF vpc-7f3k2m", vni: "Customer A · L3VNI 910042", rows: [["Network web", "10.20.1.0/24 · L2VNI 100101"], ["Gateway 10.20.1.1", "Anycast on every leaf"], ["Network db", "10.20.2.0/24 · L2VNI 100102"], ["Customer VMs", "Addresses from the IPAM"]] },
+            { name: "VRF vpc-q4x9ta", vni: "Customer B · L3VNI 910043", rows: [["Network app", "10.20.1.0/24 · L2VNI 100205"], ["Gateway 10.20.1.1", "Anycast on every leaf"], ["Same prefix as A", "allowed: own routing table"]] },
+        ],
+        toLane: ["Routes", "only :443 to the ingress", "NAT · public IPs", "NAT · public IPs"],
+        noRoute: "no route",
+        fabric: ["EVPN fabric", "Type 2 and type 5 routes · route target = AS:VNI · VNIs from the IPAM"],
+        underlay: ["Underlay", "eBGP unnumbered (RFC 8950) · loopbacks and VTEPs 10.255.0.0/24 · MTU 9216 · spines AS4200000100 · leaf pairs AS42000011xx"],
+        storage: ["Storage network · own switches", "Ceph public 10.30.0.0/24 (VLAN 30) · Ceph cluster 10.31.0.0/24 (VLAN 31) · MTU 9000"],
+        oob: ["Out-of-band · own switches", "BMCs 10.99.0.0/22 · not routed · only via the access gateway"],
+        note: "All addresses and AS numbers come from documentation ranges (RFC 5737, RFC 3849, RFC 5398, RFC 6996).",
+    },
+}[lang];
+
+const laneX = [60, 445, 830, 1215];
+const laneW = 345;
+const laneY = 400;
+const laneH = 470;
+const id = `nl-${lang}`;
+
+interface Box {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    text: string[];
+    dark?: boolean;
+}
+
+const boxes: Box[] = [
+    { x: 60, y: 40, w: 220, h: 80, text: t.upA },
+    { x: 300, y: 40, w: 220, h: 80, text: t.upB },
+    { x: 540, y: 40, w: 220, h: 80, text: t.ixp },
+    { x: 1060, y: 30, w: 500, h: 100, text: t.pfx },
+    { x: 60, y: 190, w: 1500, h: 110, text: t.edge, dark: true },
+    { x: 60, y: 920, w: 1500, h: 76, text: t.fabric },
+    { x: 60, y: 1016, w: 1500, h: 76, text: t.underlay, dark: true },
+    { x: 60, y: 1132, w: 735, h: 76, text: t.storage },
+    { x: 825, y: 1132, w: 735, h: 76, text: t.oob },
+];
+---
+
+<ZoomFrame lang={lang} caption={t.title} hint={t.hint} region={t.region} toolbar={t.toolbar}>
+    <svg viewBox="0 0 1620 1290" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+        <title id={`${id}-t`}>{t.title}</title>
+        <desc id={`${id}-d`}>{t.desc}</desc>
+
+        <g font-family="inherit" fill="var(--ink)">
+            <!-- Upstreams zur Edge -->
+            {[170, 410, 650].map((x) => <line x1={x} y1="122" x2={x} y2="188" stroke="var(--ink)" stroke-width="4"></line>)}
+            <text x="700" y="164" font-size="14" font-weight="700">eBGP</text>
+
+            <!-- Edge zu den VRFs -->
+            {
+                laneX.map((x, i) => (
+                    <g>
+                        <line
+                            x1={x + laneW / 2}
+                            y1="302"
+                            x2={x + laneW / 2}
+                            y2={laneY - 2}
+                            stroke="var(--ink)"
+                            stroke-width={i === 1 ? 2.5 : 3.5}
+                            stroke-dasharray={i === 1 ? "6 5" : undefined}
+                        ></line>
+                        <text x={x + laneW / 2 + 12} y="356" font-size="14" font-weight="700" paint-order="stroke" stroke="var(--paper)" stroke-width="6">
+                            {t.toLane[i]}
+                        </text>
+                    </g>
+                ))
+            }
+
+            <!-- VRF-Spalten -->
+            {
+                t.lanes.map((lane, i) => {
+                    const x = laneX[i];
+                    const tenant = i >= 2;
+                    return (
+                        <g>
+                            <rect x={x} y={laneY} width={laneW} height={laneH} rx="8" fill={tenant ? "var(--wash)" : "var(--paper)"} stroke="var(--ink)" stroke-width={tenant ? 3 : 2.5}></rect>
+                            <text x={x + 20} y={laneY + 34} font-size="19" font-weight="800" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{lane.name}</text>
+                            <text x={x + 20} y={laneY + 60} font-size="14.5" fill="var(--slate)">{lane.vni}</text>
+                            {lane.rows.map((r, k) => (
+                                <g>
+                                    <rect x={x + 18} y={laneY + 82 + k * 94} width={laneW - 36} height="78" rx="4" fill="var(--paper)" stroke="var(--ink)" stroke-width="2"></rect>
+                                    <text x={x + laneW / 2} y={laneY + 114 + k * 94} text-anchor="middle" font-size="16" font-weight="700">{r[0]}</text>
+                                    <text x={x + laneW / 2} y={laneY + 140 + k * 94} text-anchor="middle" font-size="14" fill="var(--slate)">{r[1]}</text>
+                                </g>
+                            ))}
+                        </g>
+                    );
+                })
+            }
+
+            <!-- Keine Route zwischen den VRFs -->
+            {
+                [1, 2, 3].map((i) => {
+                    const x = laneX[i] - 20;
+                    return (
+                        <g>
+                            <line x1={x - 12} y1={laneY + laneH / 2 - 12} x2={x + 12} y2={laneY + laneH / 2 + 12} stroke="var(--ink)" stroke-width="4"></line>
+                            <line x1={x - 12} y1={laneY + laneH / 2 + 12} x2={x + 12} y2={laneY + laneH / 2 - 12} stroke="var(--ink)" stroke-width="4"></line>
+                            <text transform={`translate(${x + 5} ${laneY + laneH / 2 + 30}) rotate(90)`} font-size="13" font-weight="700">{t.noRoute}</text>
+                        </g>
+                    );
+                })
+            }
+
+            <!-- Kästen -->
+            {
+                boxes.map((b) => (
+                    <g>
+                        <rect x={b.x} y={b.y} width={b.w} height={b.h} rx="6" fill={b.dark ? "var(--ink)" : "var(--paper)"} stroke={b.dark ? "none" : "var(--ink)"} stroke-width="2.5"></rect>
+                        <text x={b.x + b.w / 2} y={b.y + 32} text-anchor="middle" font-size="18" font-weight="800" fill={b.dark ? "var(--paper)" : "var(--ink)"}>
+                            {b.text[0]}
+                        </text>
+                        {b.text.slice(1).map((line, k) => (
+                            <text x={b.x + b.w / 2} y={b.y + 58 + k * 24} text-anchor="middle" font-size="14.5" fill={b.dark ? "var(--paper)" : "var(--slate)"}>
+                                {line}
+                            </text>
+                        ))}
+                    </g>
+                ))
+            }
+
+            <text x="60" y="1250" font-size="14.5" fill="var(--slate)">{t.note}</text>
+        </g>
+    </svg>
+</ZoomFrame>

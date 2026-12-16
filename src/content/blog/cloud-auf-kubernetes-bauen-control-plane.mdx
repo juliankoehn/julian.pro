@@ -21,6 +21,7 @@ updated: 2026-12-16
 
 import IaasArchitecture from "../../components/diagrams/iaas-architecture.astro";
 import BigPicture from "../../components/diagrams/big-picture.astro";
+import Deployment from "../../components/diagrams/deployment.astro";
 
 Wer heute eine eigene Cloud anbieten will – als Rechenzentrum, als Systemhaus oder für die eigene Verwaltung –, hat an Hypervisoren keinen Mangel. Proxmox VE ist gerade in Version 9.3 erschienen und für viele die erste Wahl. OpenStack betreibt seit Jahren große Clouds. Darunter läuft fast immer KVM. Jedes dieser Systeme ist auf seine Art gut.
 
@@ -35,6 +36,14 @@ Dieser erste Teil beschreibt die Architektur und baut den Kern: einen IaaS-Contr
 Bevor es ins Detail geht, ein Blick darauf, wohin die Serie führt. Das Bild zeigt die fertige Plattform über zwei Regionen: oben die globalen Dienste, darunter Region West im Detail mit Edge, Control Plane, Ports und einer Zelle aus Hypervisoren, Fabric und Ceph. Region Ost ist gleich aufgebaut und als nächster Ausbau gestrichelt. Jeder Kasten mit Teilnummer führt zu dem Teil, der ihn beschreibt. Dieser erste Teil baut den gelben Kasten: den IaaS-Controller.
 
 <BigPicture lang="de" />
+
+### Wo was läuft
+
+Das Gesamtbild zeigt, welche Bausteine es gibt. Das zweite Bild zeigt, wo sie laufen und wie sie verbunden sind: welche Systeme in einer Region stehen und an welchen Netzen sie hängen. Die Trennung der Netze ist eine Sicherheitsentscheidung. Kunden-VMs sehen nur ihre Tenant-VRF, die Steuerung läuft über ein eigenes Management-Netz mit mTLS, Storage-Verkehr bleibt auf eigenen Switches, und die BMCs der Server sind nur über ein isoliertes Out-of-Band-Netz erreichbar – für Admins nur mit Just-in-Time-Freigabe.
+
+<Deployment lang="de" />
+
+Das Bild ist bewusst eine Übersicht. Die genauen Sichten, wie Netzwerk-Architekten sie zeichnen, stehen dort, wo das Thema behandelt wird: physische Topologie und logisches Netz mit Adressplan, VNIs und AS-Nummern in [Teil 3](/blog/cloud-auf-kubernetes-bauen-netzwerke), Sicherheitszonen und Flussmatrix in [Teil 4](/blog/cloud-auf-kubernetes-bauen-zero-trust).
 
 ## Die Architektur
 

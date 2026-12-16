@@ -1,0 +1,177 @@
+---
+/**
+ * Metadata Service (Serie „Eine Cloud auf Kubernetes bauen“, Teil 13).
+ * Die VM fragt den Metadata Service auf ihrem Host, der sie über VRF und Quelladresse erkennt.
+ * Signiert wird in der Zelle mit einem Schlüssel in OpenBao Transit; das RGW prüft die Tokens über JWKS.
+ */
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "Metadata Service: Identität der Maschine vom Host, Signatur aus der Zelle",
+        desc: "Unten links steht die Kunden-VM. Ihr Tap-Device lässt dank IP- und MAC-Filter nur die Adresse aus dem IPAM durch. Die VM holt sich per PUT ein Session-Token vom Metadata Service auf ihrem Hypervisor-Host, dem Fokus dieses Teils; die Antwort hat ein IP-TTL von 1. Der Metadata Service lauscht auf 169.254.169.254 in jeder VRF des Hosts und erkennt die Maschine an VRF und Quelladresse. Welche Maschinen auf dem Host laufen, erfährt er vom IaaS-Controller und dem IPAM, nie vom Gast. Für Identity-Dokumente und Tokens fragt er per mTLS mit der SPIFFE-ID des Hosts beim Identity-Signer der Zelle an. Der Signer prüft, ob die Maschine wirklich auf diesem Host läuft, und lässt das Token von OpenBao Transit signieren; der private Schlüssel verlässt OpenBao nie. Die öffentlichen Schlüssel veröffentlicht ein OIDC-Issuer als JWKS. Mit dem Token fragt die VM beim RGW nach kurzlebigen Zugangsdaten per AssumeRoleWithWebIdentity, und das RGW prüft die Signatur über die JWKS des Issuers.",
+        ctrl: "IaaS-Controller",
+        ctrlSub: "IPAM · Placement",
+        bao: "OpenBao Transit",
+        baoSub: "imds-cell-a · ecdsa-p256",
+        iss: "OIDC-Issuer",
+        issSub: "/.well-known · JWKS",
+        mds: "Metadata Service",
+        mdsSub: "169.254.169.254 · pro VRF",
+        signer: "Identity-Signer",
+        signerSub: "prüft Host ↔ VM",
+        vm: "Kunden-VM",
+        vmSub: "Tap · ipfilter · MAC-Filter · Agent",
+        rgw: "RGW STS",
+        rgwSub: "AssumeRoleWithWebIdentity",
+        lHost: "VMs dieses Hosts",
+        lSign: "transit/sign",
+        lTok: "PUT /token · TTL 1",
+        lJwks: "JWKS",
+    },
+    en: {
+        title: "Metadata service: machine identity from the host, signature from the cell",
+        desc: "At the bottom left is the customer VM. Thanks to the IP and MAC filter, its tap device only lets through the address from the IPAM. The VM obtains a session token by PUT from the metadata service on its hypervisor host, the focus of this part; the response has an IP TTL of 1. The metadata service listens on 169.254.169.254 in every VRF of the host and recognises the machine by VRF and source address. Which machines run on the host it learns from the IaaS controller and the IPAM, never from the guest. For identity documents and tokens it asks the cell's identity signer via mTLS with the host's SPIFFE ID. The signer checks that the machine really runs on this host and has the token signed by OpenBao Transit; the private key never leaves OpenBao. An OIDC issuer publishes the public keys as JWKS. With the token, the VM asks the RGW for short-lived credentials via AssumeRoleWithWebIdentity, and the RGW checks the signature against the issuer's JWKS.",
+        ctrl: "IaaS controller",
+        ctrlSub: "IPAM · placement",
+        bao: "OpenBao Transit",
+        baoSub: "imds-cell-a · ecdsa-p256",
+        iss: "OIDC issuer",
+        issSub: "/.well-known · JWKS",
+        mds: "Metadata service",
+        mdsSub: "169.254.169.254 · per VRF",
+        signer: "Identity signer",
+        signerSub: "checks host ↔ VM",
+        vm: "Customer VM",
+        vmSub: "tap · ipfilter · MAC filter · agent",
+        rgw: "RGW STS",
+        rgwSub: "AssumeRoleWithWebIdentity",
+        lHost: "VMs on this host",
+        lSign: "transit/sign",
+        lTok: "PUT /token · TTL 1",
+        lJwks: "JWKS",
+    },
+}[lang];
+
+const id = `hrd-${lang}`;
+const arrow = (x1: number, y1: number, x2: number, y2: number, dashed = false) => ({ x1, y1, x2, y2, dashed });
+const arrows = [
+    // Controller zum Metadata Service
+    arrow(150, 92, 150, 146),
+    // Metadata Service zum Signer
+    arrow(280, 188, 311, 188),
+    // Signer zu OpenBao
+    arrow(445, 150, 445, 96),
+    // OpenBao veröffentlicht Public Keys beim Issuer
+    arrow(575, 54, 606, 54, true),
+    // VM zum Metadata Service
+    arrow(150, 284, 150, 230),
+    // VM zum RGW
+    arrow(575, 322, 606, 322),
+    // RGW holt JWKS beim Issuer
+    arrow(740, 284, 740, 96, true),
+];
+---
+
+<figure class="diagram" lang={lang}>
+    <div class="diagram-scroll" tabindex="0" role="region" aria-label={t.title}>
+        <svg viewBox="0 0 890 376" role="img" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+            <title id={`${id}-t`}>{t.title}</title>
+            <desc id={`${id}-d`}>{t.desc}</desc>
+            <defs>
+                <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+                </marker>
+            </defs>
+
+            <g font-family="inherit" fill="var(--ink)">
+                <!-- IaaS-Controller -->
+                <rect x="20" y="16" width="260" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="150" y="48" text-anchor="middle" font-size="19" font-weight="800">{t.ctrl}</text>
+                <text x="150" y="75" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.ctrlSub}</text>
+
+                <!-- OpenBao -->
+                <rect x="315" y="16" width="260" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="445" y="48" text-anchor="middle" font-size="19" font-weight="800">{t.bao}</text>
+                <text x="445" y="75" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.baoSub}</text>
+
+                <!-- OIDC-Issuer -->
+                <rect x="610" y="16" width="260" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="740" y="48" text-anchor="middle" font-size="19" font-weight="800">{t.iss}</text>
+                <text x="740" y="75" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.issSub}</text>
+
+                <!-- Metadata Service (Fokus dieses Teils) -->
+                <rect x="20" y="150" width="260" height="76" rx="6" fill="var(--signal)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="150" y="182" text-anchor="middle" font-size="19" font-weight="800">{t.mds}</text>
+                <text x="150" y="208" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.mdsSub}</text>
+
+                <!-- Identity-Signer -->
+                <rect x="315" y="150" width="260" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="445" y="182" text-anchor="middle" font-size="19" font-weight="800">{t.signer}</text>
+                <text x="445" y="208" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.signerSub}</text>
+
+                <!-- Kunden-VM -->
+                <rect x="20" y="288" width="555" height="76" rx="6" fill="var(--wash)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="297" y="320" text-anchor="middle" font-size="19" font-weight="800">{t.vm}</text>
+                <text x="297" y="346" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.vmSub}</text>
+
+                <!-- RGW STS -->
+                <rect x="610" y="288" width="260" height="76" rx="6" fill="var(--ink)"></rect>
+                <text x="740" y="320" text-anchor="middle" font-size="19" font-weight="800" fill="var(--paper)">{t.rgw}</text>
+                <text x="740" y="346" text-anchor="middle" font-size="13" font-weight="700" fill="var(--paper)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.rgwSub}</text>
+
+                {
+                    arrows.map((a) => (
+                        <line
+                            x1={a.x1}
+                            y1={a.y1}
+                            x2={a.x2}
+                            y2={a.y2}
+                            stroke="var(--ink)"
+                            stroke-width={a.dashed ? 2 : 2.5}
+                            stroke-dasharray={a.dashed ? "6 5" : undefined}
+                            marker-end={`url(#${id}-a)`}
+                        ></line>
+                    ))
+                }
+
+                <!-- Beschriftungen -->
+                <text x="160" y="124" font-size="14" font-weight="700">{t.lHost}</text>
+                <text x="455" y="124" font-size="14" font-weight="700">{t.lSign}</text>
+                <text x="160" y="262" font-size="14" font-weight="700">{t.lTok}</text>
+                <text x="750" y="192" font-size="14" font-weight="700">{t.lJwks}</text>
+            </g>
+        </svg>
+    </div>
+    <figcaption>{t.title}</figcaption>
+</figure>
+
+<style>
+    .diagram {
+        margin: 2.5rem 0;
+    }
+
+    .diagram-scroll {
+        overflow-x: auto;
+    }
+
+    .diagram svg {
+        display: block;
+        width: 100%;
+        min-width: 40rem;
+        height: auto;
+        max-width: 46rem;
+        margin-inline: auto;
+    }
+
+    .diagram figcaption {
+        margin-top: 0.75rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+</style>

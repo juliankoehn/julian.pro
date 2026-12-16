@@ -1,0 +1,489 @@
+---
+language: en
+translationKey: cloud-on-kubernetes-13
+series:
+  id: cloud-on-kubernetes
+  part: 13
+title: "Building a cloud on Kubernetes, part 13: Hardening – from proof of concept to professional operations"
+description: "What the series deliberately postponed: an IMDSv2-style metadata service with signed identity documents and short-lived credentials for object storage, an agent in the VM, secure boot and vTPM, a supply chain with SBOMs, etcd encryption via KMS v2 with OpenBao, isolation between tenants and the road to pentests, security.txt and audits."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+  - security
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes logo"
+date: 2026-11-24
+updated: 2026-12-16
+---
+
+import Hardening from "../../components/diagrams/hardening.astro";
+
+Over twelve parts a cloud has taken shape: control plane and controller ([part 1](/blog/kubernetes-controller-golang)), Proxmox as an adapter ([part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver)), networks, zero trust, public API, storage, access to the machine, connectivity, object storage as the first PaaS service and finally operations in [part 12](/blog/building-a-cloud-on-kubernetes-day-2-operations).
+
+Good, now we have something – and now on to professional cloud operations, to hardening. Several parts deliberately pushed things to later: part 9 had no metadata service and no answer to how a new SSH CA reaches running machines. Part 8 signs images but does not say what is inside them. Part 1 declared encryption at rest for etcd mandatory without building it. And the compliance tables show controls that only an auditor confirms.
+
+This part collects them, on the side of **prevention**: what stops something from happening. How the platform detects attacks and responds to them is the topic of [part 16](/blog/building-a-cloud-on-kubernetes-security-operations), backup and recovery that of [part 14](/blog/building-a-cloud-on-kubernetes-backup), and who in operations may do what that of [part 15](/blog/building-a-cloud-on-kubernetes-operator-access). The focus is on the metadata service, because most of the other topics hang on it: the identity of a machine, short-lived credentials and the agent in the VM. After that we go through the stack from bottom to top – firmware, images, platform, tenants – and finally to the question of who checks all of this.
+
+## What remained open
+
+| Topic | Postponed in | Here |
+| --- | --- | --- |
+| Metadata service, identity of the machine | part 9 | a service per host, tokens, signed documents |
+| CA rotation in running machines | part 9, Limits | platform agent |
+| Short-lived S3 credentials for machines | part 11 | identity token → STS |
+| What is inside images | part 8 | SBOM, scans, attestations |
+| Encryption at rest for etcd | part 1, part 12 | KMS v2 with OpenBao |
+| Trust in the gateway host, "secret zero" | part 4, Limits | measured boot, TPM |
+| Evidence for the controls | all compliance tables | pentests, disclosure, audits |
+
+<Hardening lang="en" />
+
+## The metadata service
+
+### What AWS learned in 2019
+
+AWS, Azure, GCP and OpenStack offer an **instance metadata service** at `169.254.169.254`. The machine asks it via HTTP for its identity, its keys, its user data and often for short-lived credentials for the cloud API.
+
+The original version at AWS answered every `GET` request from the machine. A web application with a **server-side request forgery** (SSRF), through which an attacker makes the server fetch a URL, thus became a path to the instance's credentials – at Capital One in 2019 with data of more than 100 million customers. IMDSv2 is the answer:
+
+- A session token via `PUT /latest/api/token`, with its lifetime in the header `X-aws-ec2-metadata-token-ttl-seconds` (up to 21,600 seconds, i.e. six hours), must accompany every further request. Most SSRF bugs only allow `GET` without custom headers. The token is only valid on the instance where it was created.
+- The response to the `PUT` has an IP TTL (hop limit) of 1 by default and does not get past another router – for instance out of a container with its own network namespace.
+- The service rejects `PUT` requests carrying `X-Forwarded-For`. A forwarding reverse proxy gives itself away.
+
+GCP and Azure solve the same problem with a mandatory header (`Metadata-Flavor: Google` and `Metadata: true` respectively), which a simple SSRF cannot set either. For a new platform the lesson is clear: **no mode without a token, from day one.**
+
+### Where it runs
+
+A metadata service has to do two things. It must be reachable for every machine at the same link-local address, and it must know **who** is asking – without believing anything the guest says.
+
+The networks from [part 3](/blog/building-a-cloud-on-kubernetes-networks) answer the first question. Every VPC is an EVPN zone with its own VRF on every host, and the anycast gateway is local to the machine's host. The metadata service therefore runs **on every hypervisor host** and listens on `169.254.169.254` in every VRF of the host, bound to the VRF device. Requests never leave the host, an outage only affects the machines on that host, and the load grows with the number of hosts. OpenStack takes the same route with the OVN metadata agent: one agent per compute host, one namespace per network.
+
+The alternative is a central service per VRF at the edge from [part 10](/blog/building-a-cloud-on-kubernetes-connectivity). It has fewer instances but a longer path, and it no longer sees which tap device a packet came from. For machines from other hypervisors attached to the same network via the fabric it is still the only option – but only if their vSwitch prevents spoofing as well as Proxmox does.
+
+### Who is asking?
+
+The metadata service recognises a machine by two values: the VRF in which the request arrives and the source address. The guest chooses the source address itself. It only becomes reliable through the firewall from part 3: with `ipfilter=1` and the MAC filter on the tap device, Proxmox drops every packet whose sender does not belong to the card. So the identity is anchored in the tap device; VRF and address are only the means to find it again in the packet. Without these filters, the metadata service would be an open door for every machine in the same network.
+
+Where does the mapping come from? **Never from the guest and never from DHCP leases.** The controller knows UID, host (in `providerID` since part 12), project and organization; the IPAM from part 3 knows address and MAC. From this a small table per host is built, with exactly the machines running there. The metadata service fetches it via an internal API of the cell, over mTLS with the host's SPIFFE ID from [part 4](/blog/building-a-cloud-on-kubernetes-zero-trust). It needs no access to the Kubernetes API and sees no machine of another host.
+
+### Tokens as in IMDSv2
+
+The protocol adopts IMDSv2 almost unchanged, because SDKs and tools know it:
+
+1. `PUT /v1/token` with `X-Metadata-Token-TTL-Seconds` returns a session token. It is an HMAC over UID and expiry time, with a key that never leaves the process. It is only valid for the machine that fetched it.
+2. Every further request carries it in `X-Metadata-Token`. Without a valid token: `401`.
+3. The response to the `PUT` has an IP TTL of 1 (IPv6: hop limit 1). The service rejects requests with `X-Forwarded-For` or `Forwarded`.
+
+One rule of our own comes on top: the service sends no headers a browser would interpret and only answers with `text/plain` or `application/json`. A page in the browser of a user inside the VM must not be able to turn a response into a page.
+
+### The identity document
+
+AWS serves a JSON with instance ID, region and image at `/latest/dynamic/instance-identity/document`, together with a signature. With it a machine can prove to third parties who it is. GCP serves a signed JWT for a specific audience at `…/service-accounts/default/identity?audience=…`.
+
+We take the second form because it fits OIDC directly. The token contains:
+
+```json
+{
+  "iss": "https://imds.cell-a.example.cloud",
+  "sub": "vm:3f1c9a2e-7b44-4c1e-9d6a-0c2b8e5f1a77",
+  "aud": "objectstorage-7f3k2m",
+  "iat": 1797436800,
+  "exp": 1797437100,
+  "org": "o-4h8q1z",
+  "project": "7f3k2m",
+  "image": "debian-13-20261201"
+}
+```
+
+`sub` is the UID – the stable key since part 1. The lifetime is five minutes. It is signed with one key per cell in OpenBao's Transit engine (`ecdsa-p256`, with `marshaling_algorithm=jws` for the JWS format). The private key never leaves OpenBao. A small OIDC issuer publishes the public keys at `/.well-known/openid-configuration` and as JWKS, with all versions still valid, so that rotating the Transit keys does not break tokens in flight.
+
+What matters is **who** may sign. If every host had direct access to `transit/sign`, a compromised host could issue tokens for every machine in the cell. So the host does not sign; an **identity signer** in the cell does. The host asks it with its SPIFFE ID, and the signer checks that, according to the control plane, the machine runs on exactly this host. A compromised host can thus create tokens for its own machines – whose memory it controls anyway – but for no other.
+
+### Short-lived credentials for object storage
+
+[Part 11](/blog/building-a-cloud-on-kubernetes-object-storage) prepared the RGW with `AssumeRoleWithWebIdentity`: a workload presents an OIDC token and receives temporary S3 credentials. There, the tokens came from the identity service for humans and service accounts. The metadata service adds a second issuer: `imds.cell-a.example.cloud`, registered as an OIDC provider in the project's account. A role's trust policy binds it to one machine or to the whole project:
+
+```json
+"Condition": {
+  "StringEquals": {
+    "imds.cell-a.example.cloud:app_id": "objectstorage-7f3k2m",
+    "imds.cell-a.example.cloud:sub": "vm:3f1c9a2e-7b44-4c1e-9d6a-0c2b8e5f1a77"
+  }
+}
+```
+
+Inside the machine, what AWS SDKs can already do is enough: `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE`. The agent (see below) or a small timer writes the token to the file every few minutes. A static S3 key in the user data – rule 1 from part 9 forbids it anyway – is no longer needed either.
+
+The allowed audiences are in the machine's spec. When they are set, the public API checks via OpenFGA that the project owns the audience; a machine from project A never gets a token for project B.
+
+### The spec
+
+```go
+// MetadataServiceSpec controls the metadata service for a machine.
+type MetadataServiceSpec struct {
+	// Disabled: the service does not answer this machine. The agent then does not work either.
+	// +kubebuilder:validation:Enum=Enabled;Disabled
+	// +kubebuilder:default=Enabled
+	Mode string `json:"mode,omitempty"`
+	// Audiences for identity tokens, e.g. "objectstorage-7f3k2m".
+	// +kubebuilder:validation:MaxItems=10
+	// +optional
+	Audiences []string `json:"audiences,omitempty"`
+	// Endpoints for the platform agent under /v1/agent.
+	// +kubebuilder:validation:Enum=Enabled;Disabled
+	// +kubebuilder:default=Enabled
+	Agent string `json:"agent,omitempty"`
+}
+```
+
+Unlike `access` from part 9, these fields are mutable: an opt-out takes effect immediately, without a restart. Whoever sets `Mode: Disabled` loses identity tokens and the agent but keeps everything from the seed.
+
+### The handler
+
+The core fits into a few functions. `Directory` is the host's table, `Signer` the client to the identity signer:
+
+```go
+package imds
+
+// Machine is what the service knows about a machine – from the control plane, never from the guest.
+type Machine struct {
+	UID, Organization, Project, Image string
+	Audiences                         []string
+	Disabled, AgentDisabled           bool
+}
+
+type Directory interface {
+	// Lookup only knows machines on this host.
+	Lookup(vrf string, src netip.Addr) (*Machine, bool)
+}
+
+type Signer interface {
+	// SignIdentity signs in the cell; the signer checks host and machine itself.
+	SignIdentity(ctx context.Context, uid, audience string) (string, error)
+}
+
+// Server serves exactly one VRF; the listener is bound to its VRF device.
+type Server struct {
+	VRF      string
+	Dir      Directory
+	Signer   Signer
+	key      []byte   // HMAC key, from crypto/rand at startup
+	limiters sync.Map // UID -> *rate.Limiter
+}
+
+type connKey struct{}
+
+// ConnContext belongs in http.Server.ConnContext: the handler needs the connection for the TTL.
+func ConnContext(ctx context.Context, c net.Conn) context.Context {
+	return context.WithValue(ctx, connKey{}, c)
+}
+
+func (s *Server) caller(w http.ResponseWriter, r *http.Request) (*Machine, bool) {
+	ap, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return nil, false
+	}
+	m, ok := s.Dir.Lookup(s.VRF, ap.Addr().Unmap())
+	if !ok || m.Disabled {
+		http.Error(w, "not found", http.StatusNotFound) // no hint as to why
+		return nil, false
+	}
+	l, _ := s.limiters.LoadOrStore(m.UID, rate.NewLimiter(10, 50))
+	if !l.(*rate.Limiter).Allow() {
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return nil, false
+	}
+	return m, true
+}
+
+// PutToken issues a session token: PUT only, never through a proxy, never across a router.
+func (s *Server) PutToken(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "" {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	m, ok := s.caller(w, r)
+	if !ok {
+		return
+	}
+	ttl, err := strconv.Atoi(r.Header.Get("X-Metadata-Token-TTL-Seconds"))
+	if err != nil || ttl < 1 || ttl > 21600 {
+		http.Error(w, "invalid ttl", http.StatusBadRequest)
+		return
+	}
+	if c, ok := r.Context().Value(connKey{}).(net.Conn); ok {
+		_ = ipv4.NewConn(c).SetTTL(1) // for IPv6: ipv6.NewConn(c).SetHopLimit(1)
+	}
+	exp := time.Now().Add(time.Duration(ttl) * time.Second)
+	w.Header().Set("Content-Type", "text/plain")
+	io.WriteString(w, s.mint(m.UID, exp))
+}
+
+// IdentityToken returns a JWT for exactly one allowed audience.
+func (s *Server) IdentityToken(w http.ResponseWriter, r *http.Request) {
+	m, ok := s.caller(w, r)
+	if !ok {
+		return
+	}
+	if !s.valid(r.Header.Get("X-Metadata-Token"), m.UID) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	aud := r.URL.Query().Get("audience")
+	if !slices.Contains(m.Audiences, aud) {
+		http.Error(w, "audience not allowed", http.StatusForbidden)
+		return
+	}
+	jwt, err := s.Signer.SignIdentity(r.Context(), m.UID, aud)
+	if err != nil {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain")
+	io.WriteString(w, jwt)
+}
+```
+
+`mint` and `valid` are an HMAC-SHA256 over UID and expiry time, with `hmac.Equal` when checking. `valid` compares the UID in the token with that of the caller – a token from another machine is useless, even if someone intercepts it. If the service restarts, a new key is created and all tokens become invalid. That is intended: clients fetch a new one, as with an expired token.
+
+Errors here are deliberately plain text instead of problem details from the `platform-kit`. The guest is not a customer of the public API, and every extra piece of information helps an attacker in the machine more than its owner. There is telemetry all the same: `telemetry.Setup(ctx, "imds")`, field names from `logfields`, tokens as `logfields.Secret`.
+
+### Rate limits
+
+A metadata service is a service every customer can reach from every machine without any further hurdle. Three limits belong to it: a token bucket per machine as above (AWS throttles per instance too), a cache for signed tokens per machine and audience until shortly before they expire, so that a loop in the guest does not load OpenBao, and a global limit at the signer per host. Throttled requests get `429`; SDKs know how to handle that.
+
+### OpenStack, VMware and Proxmox
+
+The adapters from part 3 make themselves felt again here:
+
+- **Proxmox** has no metadata service. The service from this part is the only one.
+- **OpenStack** brings one: Nova provides the data, the Neutron or OVN metadata agent forwards the request and identifies it with `X-Instance-ID` and an HMAC signature over a shared secret. But it knows no IMDSv2-style session token and no identity tokens for our issuer. For OpenStack machines there are two options: put our own service in front of Nova's with a firewall rule, or feed the identity in via Nova's dynamic vendordata (`DynamicJSON`), which asks an external service at boot.
+- **VMware** has no metadata service on the network; guestinfo from part 9 is a channel through the hypervisor. Only the central service at the edge remains here.
+
+### User data and vendor data later
+
+Part 9 set the rule for this service that it serves nothing that is not in the seed anyway. Identity tokens are the first deliberate exception; for everything else the rule still holds. Serving user data through the metadata service would have an advantage – no separate seed volume per machine – and a price: every process in the machine that speaks HTTP can then read it. cloud-init has datasources with a token protocol, for example the one for EC2; the platform would have to maintain its own. For the first stage, the seed remains the path for the first boot and the metadata service provides identity. **Dynamic vendor data** is the obvious second step: at first boot cloud-init asks for a one-time token with which the machine registers, for example, with a configuration management system – as Nova demonstrates with `DynamicJSON`.
+
+## An agent in the machine
+
+Part 9 ended with an open point: vendor data only acts on the first boot. A new SSH CA does not reach running machines, and for password resets the platform needs a Proxmox token with `VM.GuestAgent.Unrestricted` – the same privilege that runs arbitrary commands as root in the guest.
+
+A **platform agent** solves both. It is a small service in the platform's images and only talks to the metadata service at `169.254.169.254`, not to the internet. So it also works in VPCs without a NAT gateway and needs no outbound firewall rule of its own.
+
+| Task | How | What it replaces |
+| --- | --- | --- |
+| CA rotation | fetches `/v1/agent/ssh-ca`, writes `TrustedUserCAKeys` with old and new CA | long transition periods from part 9 |
+| Password reset | picks up a requested hash and sets it locally | `VM.GuestAgent.Unrestricted` for this purpose |
+| Guest metrics | memory, file systems, processes to `/v1/agent/metrics` | estimates from the outside |
+| Identity token | writes the JWT for `AWS_WEB_IDENTITY_TOKEN_FILE` | static S3 keys |
+
+The difference from the guest agent is the direction. The QEMU guest agent executes what the hypervisor sends. The platform agent **pulls** its tasks, and it knows only these four. A compromised Proxmox token therefore no longer runs commands in customer machines.
+
+**Authentication.** Like any other client, the agent fetches a session token and an identity token with the audience `platform-agent`. The metadata service checks both before forwarding a request under `/v1/agent` to the cell. The agent itself stores no secret.
+
+**Signed updates.** The agent is platform code running as root in every customer VM – the most valuable target in the whole supply chain. It therefore comes as a package from the region's mirror, signed like every distribution package, and additionally signed with cosign like the images from part 8. New versions roll out in waves: internal projects first, then one percent of machines, then all. The agent never updates itself from a metadata service response, only through the package manager.
+
+**Opt-out.** `spec.metadataService.agent: Disabled` turns the endpoints off, and the customer can remove the package. Both go into the service description: without the agent there is no CA rotation and no password reset without a restart.
+
+**Only in platform images.** The agent has to fit distribution, init system and hardening, and the platform has to test and patch it for every image. For customers' own images the package is available for self-installation, but without a commitment.
+
+## Secure boot, measured boot and confidential computing
+
+### Secure boot and vTPM for customer VMs
+
+Since part 8 the hardware of a machine comes from the template. For secure boot it needs OVMF, an EFI disk with pre-enrolled keys and, for a vTPM, a small disk of its own for its state:
+
+```bash
+qm set 9000 --bios ovmf --machine q35 \
+  --efidisk0 ceph-ssd:1,efitype=4m,pre-enrolled-keys=1 \
+  --tpmstate0 ceph-ssd:1,version=v2.0
+```
+
+`pre-enrolled-keys=1` loads the keys of the distributions and of Microsoft and turns secure boot on. One detail is acute in 2026: the original Microsoft certificates from 2011 expired in June 2026. An EFI disk that only knows them rejects bootloaders signed with the 2023 certificates. With a current `pve-edk2-firmware`, new EFI disks get both and the marker `ms-cert=2023k`. Existing machines need `qm enroll-efi-keys` – with the VM stopped. That is a case for the planned restarts with `restartPolicy` from part 12.
+
+A vTPM gives the guest measured boot, sealed keys for LUKS for instance, and a basis for Windows features such as BitLocker. But the Proxmox documentation also states clearly what it does **not** protect against: its state lives on an ordinary volume, and whoever can access that volume can change it. A vTPM protects the guest against attackers inside the guest, not against the operator.
+
+OpenStack offers the same with `os_secure_boot=required` on the image and vTPM via `hw:tpm_version`, with the secrets in Barbican. vSphere requires a key provider for a vTPM, for example the native key provider. The `MachineClass` from part 3 states what a class can do.
+
+### Measured boot for the hypervisors
+
+In its Limits, part 4 named "secret zero": all trust starts somewhere, and the gateway host is particularly delicate. The identity signer makes this sharper, because it issues tokens based on a host's SPIFFE ID. The answer is the same for all hosts of the platform – hypervisors, gateways, edge:
+
+- **UEFI secure boot on the host.** Proxmox VE has supported it since version 8.1 with a signed shim and kernel.
+- **A TPM 2.0 in the host** that measures the boot chain.
+- **Remote attestation** with [Keylime](https://keylime.dev/) or via SPIRE's TPM attestation: a host only gets its SPIFFE ID if its measurements match an approved firmware and kernel version.
+
+The token of a customer VM thus hangs on a chain: verified firmware → verified kernel → the host's SPIFFE ID → check in the signer → signature in OpenBao.
+
+### Confidential computing
+
+Secure boot and vTPM protect the guest against tampering at boot. They do not protect against the operator. That is the promise of **confidential computing**: AMD SEV-SNP and Intel TDX encrypt a VM's memory with a key the hypervisor does not know, and let the customer verify through attestation what was started.
+
+The state in December 2026, stated with care:
+
+| | AMD SEV-SNP | Intel TDX |
+| --- | --- | --- |
+| QEMU/KVM | supported | since QEMU 10.1, host kernel 6.16 or later |
+| Proxmox VE | `amd-sev` with `type=snp`, "very experimental" according to the docs: no EFI disk, no snapshots and no live migration with memory, a reboot inside the guest shuts the VM down | option `intel-tdx` in development since late 2025; attestation still work in progress according to the developer docs, no live migration |
+| OpenStack Nova | since 2026.2 (Nova 34) with `hw:mem_encryption_model=amd-sev-snp`, without live migration | not found in a release |
+
+That is not yet enough for a product. Live migration is missing everywhere – yet the maintenance from part 12 relies on it. Combining it with secure boot via an EFI disk does not work with SNP under Proxmox. And attestation, the actual evidence for the customer, has to be built by the platform as a service of its own. Then there is the threat model: in 2025 the Battering RAM, WireTap and TEE.fail attacks showed that an attacker with physical access and an interposer on the memory bus can defeat SEV-SNP and TDX. AMD and Intel declare physical attacks out of scope. For a cloud this means: confidential computing is an option for a dedicated `MachineClass` on selected hardware, with a clear statement of what it protects against – not a default.
+
+## The image supply chain
+
+Part 8 built the pipeline: Packer, tests, cosign, import with signature verification. The signature proves **who** built an image. It does not say what is inside. Three additions close the gap:
+
+```bash
+# 1. SBOM from the finished image, mounted read-only
+guestmount -a image.qcow2 -i --ro /mnt/img
+syft scan dir:/mnt/img -o spdx-json=sbom.spdx.json
+guestunmount /mnt/img
+
+# 2. Known vulnerabilities: the build fails from "high" upwards
+grype sbom:sbom.spdx.json --fail-on high
+
+# 3. Bind the SBOM to exactly this image as a signed attestation
+cosign attest-blob --predicate sbom.spdx.json --type spdxjson \
+  --bundle sbom.sigstore.json image.qcow2
+```
+
+The import job from part 8 then verifies two bundles: the image signature and the SBOM attestation, both bound to the same pipeline identity (`cosign verify-blob-attestation`). SLSA provenance is added the same way, with `--type slsaprovenance1`.
+
+The bigger gain comes after the build. Because every image version has an SBOM, it can be rechecked **daily** without rebuilding: a CronJob scans the SBOMs of all images in the catalogue against the current vulnerability database. If a critical vulnerability turns up, it sets a condition `Vulnerable` with the CVE numbers on the `Image` resource and triggers a rebuild. The public API shows customers which of their machines stem from an affected image. That is exactly what C5 requires in PSS-03: a daily updated register of known vulnerabilities in what the platform provides to customers.
+
+The **patch cadence** from part 8 thus becomes concrete: a monthly rebuild, critical vulnerabilities with a known exploit within 72 hours, "high" within 14 days. The numbers are a commitment to customers and belong in the service description – C5 requires defined deadlines in OPS-18 but does not set them. The same procedure applies to the platform's container images from part 4 and to the agent package.
+
+## Hardening the platform itself
+
+### etcd: encryption at rest with KMS v2
+
+Part 1 made encryption at rest mandatory, and part 12 showed that an etcd snapshot without it contains all secrets. Since part 9, every machine's user data is in etcd too. The way to do it is **KMS v2**, stable since Kubernetes 1.29: the API server encrypts every object with its own data encryption key derived from a seed; only the seed is encrypted via a KMS plugin with a key encryption key that never leaves the KMS. KMS v1 has been disabled by default since 1.29.
+
+```yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources:
+      - secrets
+      - virtualmachines.compute.example.cloud # user data, part 9
+    providers:
+      - kms:
+          apiVersion: v2
+          name: openbao-cell-a
+          endpoint: unix:///var/run/kmsplugin/socket.sock
+          timeout: 3s
+      - identity: {} # only for reading old, unencrypted objects
+```
+
+The plugin runs on every control plane node and maps the KMS v2 gRPC interface onto OpenBao's Transit engine. There is no official plugin from OpenBao so far, but there are community projects for it; HashiCorp's counterpart requires an Enterprise licence. Whoever uses one of them reviews it like their own code.
+
+Two consequences matter. First, the OpenBao that holds the KEK must **not** run in the cell it encrypts: without KMS the API server does not start, and without the API server there is no OpenBao in Kubernetes. Part 4 placed OpenBao in the cell; the KEK needs a separate instance outside, with its own unseal and its own emergency plan. Second, a new configuration only encrypts what is written anew. Existing objects are only covered by the storage version migration from part 12; after that, `identity` can be removed from the list.
+
+### Audit, CIS and pod security
+
+The API server's audit log from [part 7](/blog/building-a-cloud-on-kubernetes-observability) records changes to machines with the full body. Since user data is in there, the audit archive needs as much protection as etcd itself – with the same access restrictions and encryption.
+
+For the cluster configuration there is an external yardstick: the **CIS Kubernetes Benchmark**, checkable with [kube-bench](https://github.com/aquasecurity/kube-bench) as a job in every cell. It finds things like anonymous access to the kubelet or a missing audit configuration. Not every recommendation fits, but every deviation needs a documented justification – exactly what C5 requires in OPS-23 for hardening all system components.
+
+Pod Security "restricted" has applied to the platform's namespaces since part 4. What is new is the other direction: namespaces that need exceptions – SPIRE agent, CSI driver, CNI – are on a short, versioned list, and a ValidatingAdmissionPolicy prevents anyone from loosening the `pod-security.kubernetes.io/enforce` label on other namespaces.
+
+### Hypervisors, BMC and firmware
+
+The hypervisors are the platform's most valuable systems: whoever takes over a host has the memory of every machine on it.
+
+- **Minimal host.** Proxmox VE 9 is based on Debian 13. The hosts run only what Proxmox, the Ceph client, FRR, the metadata service and monitoring need. No SSH with passwords, access only via the jump host with MFA from part 4, every login in the central log. The configuration comes from Git and is checked against a baseline, for instance the CIS recommendations for Debian.
+- **KSM off.** Proxmox enables kernel samepage merging by default and points out in its own documentation that it can open side channels between VMs. In a multi-tenant cloud, `ksmtuned` should be disabled and existing merging undone with `echo 2 > /sys/kernel/mm/ksm/run`.
+- **BMC in a network of its own.** IPMI and Redfish interfaces (iDRAC, iLO, XClarity) are full remote controls with their own firmware and a long list of known vulnerabilities. They sit in a separate out-of-band network, apart from the management network from part 4, reachable only from the jump host. Factory default passwords, IPMI over LAN and unused services are switched off before commissioning.
+- **Firmware as a patching topic.** BIOS, BMC, NIC and disk firmware as well as CPU microcode get the same cadence as kernel updates. They go through the maintenance from part 12: `NodeMaintenance`, drain, update, re-approve the measurements for attestation.
+
+## Isolation between tenants
+
+Networks are separated by the VRF per VPC, storage by the pools and cephx permissions from part 8, the control plane by namespaces. What remains are the resources customers share on a host.
+
+**Noisy neighbours.** A customer running a benchmark should not be felt by others. Per machine, the adapter sets limits that the drift check monitors: `cpuunits` for weighting, `cpulimit` for classes with shared cores, the disk limits from part 8 and `rate` on the network card. RAM is neither overcommitted nor reclaimed via ballooning. CPU overcommit is a property of the `MachineClass` – "shared" with a factor, "dedicated" without – and goes into the service description with a number.
+
+**Side channels.** Spectre, MDS, L1TF and their successors depend on two tenants using the same CPU structures. The basis is current microcode, a kernel with default mitigations and no physical cores shared between tenants: two hyperthreads of one core belong to the same machine. Linux has offered core scheduling for this since 5.14; it is simpler to always allocate whole cores for classes with dedicated cores and to disable SMT for the shared classes. Both cost capacity, and the bill belongs in the pricing.
+
+**Dedicated hosts.** Some customers – public authorities, banks, healthcare – want no foreign machine on the same hardware. That is a placement topic: a `MachineClass` with `tenancy: Dedicated` that only places on a pool of hosts belonging to one organization. Placement from part 3 filters by this assignment, the controller re-checks it on every live migration, and the maintenance controller from part 12 may only move machines within the pool. A dedicated host therefore always needs a second one, or there is no maintenance without downtime.
+
+## Getting it checked
+
+Everything up to here are measures. Whether they work is not decided by the team that built them.
+
+### Penetration tests
+
+In OPS-19, C5 requires penetration tests at least once a year by qualified personnel following a documented methodology, with rated findings and deadlines for medium and high ones. For this platform that means: not having "the website" tested, but a scope that knows the architecture.
+
+- **From a customer VM:** metadata service (tokens, spoofing, foreign audiences), other VPCs, management network, BMC network, escape via virtio devices.
+- **With a customer account:** public API (other projects, quotas, idempotency keys), the console gateway from part 9, S3 policies from part 11, other customers' bucket names.
+- **With a compromised pod:** what can a pod in the public API's namespace reach? Do network policies and admission policies hold?
+
+Testing happens in a staging cell with real hardware, not in production, and findings become tests in CI or scenarios for the game days from part 12.
+
+### Vulnerability disclosure and security.txt
+
+Sooner or later someone outside finds something. Then it must be clear where to send it. [RFC 9116](https://www.rfc-editor.org/rfc/rfc9116) defines a file at `/.well-known/security.txt` for this, with `Contact` and `Expires` as mandatory fields:
+
+```text
+Contact: mailto:security@example.cloud
+Contact: https://example.cloud/security/report
+Expires: 2027-12-31T23:00:00.000Z
+Encryption: https://example.cloud/.well-known/pgp-key.txt
+Policy: https://example.cloud/security/disclosure-policy
+Preferred-Languages: de, en
+Canonical: https://example.cloud/.well-known/security.txt
+```
+
+More important than the file is the policy it points to: what may be tested and what may not (no data of other customers, no DoS), a commitment not to take legal action against good-faith research, and deadlines for response and remediation. A paid **bug bounty programme** only pays off once the process behind it handles reports within days; before that it mostly creates noise. For cloud providers in the EU, NIS2 applies as well, implemented in Germany in the new BSIG since 6 December 2025; what follows from it for reporting and response is covered in [part 16](/blog/building-a-cloud-on-kubernetes-security-operations).
+
+### Red teaming
+
+A pentest checks a scope within a time box. A **red team** plays an attacker with a goal, such as "credentials of a customer bucket", and may use every agreed route, including phishing against the operations team. Whether the defence notices is the second half of the result; detection and response are the topic of [part 16](/blog/building-a-cloud-on-kubernetes-security-operations). For a young platform, a "purple team" exercise is enough at first, in which attackers and defenders go through scenario after scenario together.
+
+### Audits: C5 and ISO 27001
+
+The compliance tables in this series show where in the system evidence is created. An attestation is only created in the audit. For a **C5 attestation**, an auditor examines according to ISAE 3000 – as type 1 the suitability at a reference date, as type 2 the effectiveness over a period, usually twelve months. **ISO/IEC 27001**, by contrast, certifies the management system: risk assessment, statement of applicability, internal audits, management review.
+
+For the architecture this results in a requirement that has to be planned early: **evidence over time.** A type 2 auditor does not want to see that tokens rotate, but proof of every rotation in the last twelve months. The audit logs, events and traces from part 7, the signatures in Rekor and the condition history of the images are exactly this evidence – provided they are retained that long and can be queried by auditors. With C5:2026 the successor catalogue now exists; whoever starts today plans for it directly.
+
+## Limits
+
+- **The metadata service is new attack surface.** It is reachable from every machine and issues identities. A mistake in mapping address to machine gives one customer the identity of another. It needs the same care as the public API: fuzzing, dedicated pentest scenarios, contract tests against the firewall filters of every Proxmox version.
+- **The identity depends on filters in the hypervisor.** Without `ipfilter` and the MAC filter the source address is worthless. A drift check on `firewall=1` and the filters therefore belongs to every machine, and a machine without them gets no tokens.
+- **The agent is platform code in other people's machines.** A bug in the agent is a bug in every customer VM. Rollout waves and the opt-out mitigate that, they do not remove it.
+- **A vTPM is no protection against the operator**, and confidential computing is only one against attackers without physical access – and today without live migration.
+- **KMS v2 shifts the problem.** etcd is encrypted, but the API server holds the decrypted DEKs in memory, and whoever takes over the API server reads everything. The gain lies with snapshots, backups and removed disks.
+- **Scans find known vulnerabilities.** An SBOM without findings is not a secure image. And an image that is clean today may not be tomorrow – hence the daily scan.
+- **Audits are snapshots.** A pentest in March says nothing about a release in April. The attestation confirms processes, not freedom from errors.
+
+## Compliance
+
+| Measure | ISO/IEC 27001:2022, Annex A | BSI C5:2020 |
+| --- | --- | --- |
+| Metadata service only with session token, identity from the control plane, signature in the cell | 8.5 Secure authentication | IDM-09 |
+| Short-lived S3 credentials via identity token and STS instead of static keys | 5.17 Authentication information | PSS-05 |
+| SBOM, daily scan, condition `Vulnerable`, register for customers | 8.8 Management of technical vulnerabilities | OPS-22, PSS-03 |
+| Patch cadence with deadlines by severity | 8.8 | OPS-18 |
+| Hardened platform images with changelog, secure boot, signature and verification on import | 8.9 Configuration management, 5.21 Managing information security in the ICT supply chain | PSS-11 |
+| CIS benchmarks, minimal hosts, KSM off, documented deviations | 8.9 | OPS-23 |
+| etcd encryption with KMS v2, KEK in OpenBao outside the cell | 8.24 Use of cryptography | CRY-03, CRY-04 |
+| BMC in its own out-of-band network | 8.22 Segregation of networks | COS-05 |
+| No cores shared between tenants, dedicated hosts | 8.22 | OPS-24 |
+| Annual pentests with an architecture-aware scope, deadlines for findings | 8.8, 8.34 Protection of information systems during audit testing | OPS-19 |
+| security.txt, disclosure policy, reporting channels | 5.5 Contact with authorities, 6.8 Information security event reporting | SIM-01 |
+| Independent review: C5 attestation, ISO certification, internal audits | 5.35 Independent review of information security | COM-03 |
+
+Two notes. In its additional criterion, PSS-11 requires an integrity check of VM images at startup and at runtime that reports manipulation to the customer. Secure boot and measured boot are the beginning of that; the report to the customer still has to be built. And OPS-22 requires automatic checks for known vulnerabilities at least monthly – the daily SBOM scan exceeds that, but only for images; the hosts need the same process. With C5:2026 the numbers change, not the measures.
+
+## What comes next
+
+The platform is now hardened: machines have a verifiable identity without static keys, images have an SBOM, etcd has a key outside the cell, and the hosts prove what runs on them. Most of this consists of building blocks that already existed. But prevention alone is not enough.
+
+- **[Part 14](/blog/building-a-cloud-on-kubernetes-backup)** covers backup and recovery: what has to be backed up, where to, in which order things are restored, how backups withstand a ransomware attack and how customers get backup as a service.
+- **[Part 15](/blog/building-a-cloud-on-kubernetes-operator-access)** settles operator access: roles, just-in-time access with approval, break-glass, and access to customer data only with the customer's consent.
+- **[Part 16](/blog/building-a-cloud-on-kubernetes-security-operations)** concludes the series with security operations: detection on hosts, in the network and at runtime, SIEM, abuse from customer VMs, response via the controller, forensics and the obligations from NIS2.

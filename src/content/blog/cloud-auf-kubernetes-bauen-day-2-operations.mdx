@@ -22,11 +22,11 @@ updated: 2026-12-16
 
 import FailureDomains from "../../components/diagrams/failure-domains.astro";
 
-In den ersten sechs Teilen ist eine Cloud entstanden: eine Control Plane mit Custom Resources und IaaS-Controller ([Teil 1](/blog/cloud-auf-kubernetes-bauen-control-plane)), ein Proxmox-Adapter mit Tokens aus OpenBao ([Teil 2](/blog/cloud-auf-kubernetes-bauen-hypervisor-driver)), Netzwerke und VPCs ([Teil 3](/blog/cloud-auf-kubernetes-bauen-netzwerke)), Zero Trust bis zum Hypervisor ([Teil 4](/blog/cloud-auf-kubernetes-bauen-zero-trust)), eine Public API mit Tenants und Metering ([Teil 5](/blog/cloud-auf-kubernetes-bauen-public-api)) und Observability vom Request bis zum Proxmox-Task ([Teil 7](/blog/cloud-auf-kubernetes-bauen-observability)).
+In den ersten elf Teilen ist eine Cloud entstanden: eine Control Plane mit Custom Resources und IaaS-Controller ([Teil 1](/blog/cloud-auf-kubernetes-bauen-control-plane)), ein Proxmox-Adapter mit Tokens aus OpenBao ([Teil 2](/blog/cloud-auf-kubernetes-bauen-hypervisor-driver)), Netzwerke und VPCs ([Teil 3](/blog/cloud-auf-kubernetes-bauen-netzwerke)), Zero Trust bis zum Hypervisor ([Teil 4](/blog/cloud-auf-kubernetes-bauen-zero-trust)), eine Public API mit Tenants und Metering ([Teil 5](/blog/cloud-auf-kubernetes-bauen-public-api)), eine Ordnung für Labels und Annotations ([Teil 6](/blog/cloud-auf-kubernetes-bauen-labels-annotations)), Observability vom Request bis zum Proxmox-Task ([Teil 7](/blog/cloud-auf-kubernetes-bauen-observability)), Block Storage ([Teil 8](/blog/cloud-auf-kubernetes-bauen-block-storage)), Zugang zur Maschine ([Teil 9](/blog/cloud-auf-kubernetes-bauen-machine-access)), die Verbindung nach außen ([Teil 10](/blog/cloud-auf-kubernetes-bauen-connectivity)) und Object Storage als erster PaaS-Dienst ([Teil 11](/blog/cloud-auf-kubernetes-bauen-object-storage)).
 
 Das alles ist Day 1: bauen, ausrollen, in Betrieb nehmen. Day 2 ist alles danach – und dauert Jahre. Der Controller bekommt neue Versionen, die Custom Resources neue Felder, die Proxmox-Nodes Kernel-Updates. Nodes fallen aus, etcd geht verloren, und irgendwann reicht eine Zelle nicht mehr.
 
-Dieser letzte Teil zeigt, wie die Architektur damit umgeht. Der rote Faden ist unbequem: Ein Controller, der den Desired State durchsetzt, ist im Normalbetrieb ein Segen und im Störfall eine Gefahr. Wer Day 2 ernst nimmt, bringt ihm vor allem eines bei – sich zurückzuhalten, wenn er nicht sicher weiß, was ist.
+Dieser Teil zeigt, wie die Architektur damit umgeht. Der rote Faden ist unbequem: Ein Controller, der den Desired State durchsetzt, ist im Normalbetrieb ein Segen und im Störfall eine Gefahr. Wer Day 2 ernst nimmt, bringt ihm vor allem eines bei – sich zurückzuhalten, wenn er nicht sicher weiß, was ist.
 
 <FailureDomains lang="de" />
 
@@ -736,7 +736,7 @@ Und schließlich: Der Code in dieser Serie zeigt, wie die Teile zusammenpassen. 
 
 ## Was die Serie zusammenhält
 
-Zwölf Teile, ein Gedanke: **Der Desired State liegt in Kubernetes, die Welt wird ihm nachgezogen – und alles, was dabei passiert, ist sicher und nachweisbar.**
+Zwölf Teile bis hierher, ein Gedanke: **Der Desired State liegt in Kubernetes, die Welt wird ihm nachgezogen – und alles, was dabei passiert, ist sicher und nachweisbar.**
 
 - **[Teil 1](/blog/cloud-auf-kubernetes-bauen-control-plane)** hat das Muster gelegt: Public API, Custom Resources, ein IaaS-Controller, der level-based abgleicht, Finalizer, Drift-Erkennung und Zellen als Einheit der Skalierung.
 - **[Teil 2](/blog/cloud-auf-kubernetes-bauen-hypervisor-driver)** hat den Hypervisor hinter einen Port gestellt: Proxmox als Adapter, asynchrone Tasks, der stabile Key im VM-Namen und Tokens, die in OpenBao liegen und rotieren.
@@ -754,3 +754,12 @@ Zwölf Teile, ein Gedanke: **Der Desired State liegt in Kubernetes, die Welt wir
 Drei Entscheidungen tragen das Ganze. Erstens: **Desired State in Kubernetes.** Was laufen soll, steht an genau einer Stelle, versioniert, berechtigt und auditiert; ein Controller, der Events verpasst, verliert trotzdem nichts. Zweitens: **Adapter zu den Hypervisoren.** Der Domänenkern kennt keinen Proxmox, und deshalb lassen sich Proxmox, OpenStack oder libvirt austauschen, in Tests durch einen Fake ersetzen und in Game Days gezielt stören. Drittens: **Sicherheit und Nachweise eingebaut.** Minimale Rechte, rotierende Tokens, mTLS, Audit-Logs, die Kette vom Request bis zur UPID – nichts davon wurde für ein Audit nachgerüstet, alles entsteht im normalen Betrieb.
 
 Keine dieser Ideen ist neu. Neu ist höchstens, sie konsequent zusammenzusetzen. Wer eine eigene Cloud baut, muss den Hypervisor nicht neu erfinden. Er muss die Schicht darüber so bauen, dass sie auch an Tag 2 noch weiß, was sie tut – und an Tag 1.000.
+
+## Wie es weitergeht
+
+Die Cloud läuft und bleibt im Betrieb. Vier Teile machen daraus einen Dienst, dem Kunden ihre Daten anvertrauen können:
+
+- **[Teil 13](/blog/cloud-auf-kubernetes-bauen-hardening)** härtet die Plattform: ein Metadata Service nach dem Vorbild von IMDSv2, ein Plattform-Agent in der VM, Secure Boot, eine abgesicherte Image-Lieferkette und die Isolation zwischen Tenants.
+- **[Teil 14](/blog/cloud-auf-kubernetes-bauen-backup)** klärt, was gesichert werden muss – deutlich mehr als die Kubernetes-Cluster – und in welcher Reihenfolge es zurückkommt.
+- **[Teil 15](/blog/cloud-auf-kubernetes-bauen-operator-access)** regelt den Betriebszugriff: Rollen, Just-in-Time-Zugriff mit Freigabe, Break-Glass und Zugriff auf Kundendaten nur mit Zustimmung des Kunden.
+- **[Teil 16](/blog/cloud-auf-kubernetes-bauen-security-operations)** schließt die Serie mit Security Operations: Angriffe und Missbrauch erkennen, über den Controller reagieren, KI sinnvoll einsetzen.

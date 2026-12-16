@@ -1,0 +1,297 @@
+---
+/**
+ * Deployment-Bild der Serie „Eine Cloud auf Kubernetes bauen“ für Teil 1:
+ * welche Systeme es in einer Region gibt, was auf ihnen läuft und an welchen Netzen sie hängen.
+ * Netze sind waagerechte Leitungen mit eigenem Linienstil; jede Spalte zeigt mit Abgängen,
+ * an welchen Netzen ein System hängt. Kästen mit Teilnummer verlinken auf den passenden Teil.
+ */
+import ZoomFrame from "./zoom-frame.astro";
+import { partHref } from "./series-slugs";
+
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+type Style = "normal" | "core" | "dark" | "future";
+type Net = 0 | 1 | 2 | 3 | 4; // public, tenant, management, storage, oob
+
+const t = {
+    de: {
+        title: "Deployment-Übersicht: Systeme und Netze einer Region",
+        desc: "Ganz oben das Internet mit den Upstream-Providern und die öffentlichen Nameserver per Anycast. Darunter die EVPN-Fabric als Spine-Leaf-Netz mit BGP-EVPN und VXLAN; sie trägt das öffentliche Netz, die Tenant-VRFs der VPCs und das Management-Netz. Storage-Netz und Out-of-Band-Netz für BMCs laufen auf eigenen Switches. Darunter sieben Systeme mit ihren Netzanschlüssen: Edge-Gateways mit FRR und nftables für NAT und öffentliche IPs (öffentliches Netz, Tenant-VRFs, Management, OOB). Der Management-Cluster mit Public API, Controllern, etcd und Konsolen-Gateway (öffentlich über die Edge, Management, OOB). Die Proxmox-Hosts mit den VMs der Kunden, dem Metadata Service, den Load-Balancer-Instanzen und Falco (Tenant-VRFs, Management, Storage, OOB). Der Ceph-Cluster mit RBD für Volumes und RGW für S3 (öffentlich für S3, Management, Storage, OOB). Der Service-Cluster für PaaS-Dienste wie PostgreSQL mit CloudNativePG (Tenant-VRFs für private Endpunkte, Management, Storage, OOB). Die Plattform-Dienste OpenBao, NetBox, PowerDNS als Hidden Primary, Identity und OpenFGA (Management, OOB). Security und Audit mit SIEM und WORM-Archiv, eigenständig administriert (Management, OOB). Darunter der Admin-Zugang über Arbeitsplätze mit FIDO2 und Just-in-Time-Freigabe ins Management- und OOB-Netz, und Region Ost mit dem Backup-Tresor, der Backups aus dem Ceph-Cluster abholt, einer Restore-Zelle und als Ausbau einer eigenen Control Plane.",
+        hint: "Ziehen zum Verschieben · Strg/⌘ + Mausrad, Buttons oder Plus/Minus zum Zoomen · Kästen öffnen den passenden Teil",
+        toolbar: "Deployment-Bild steuern",
+        region: "Deployment-Bild, zoombar. Pfeiltasten verschieben, Plus und Minus zoomen, Null passt ein.",
+        part: "Teil",
+        nets: [
+            "Öffentliches Netz · Internet-VRF",
+            "Tenant-VRFs · eine pro VPC, VXLAN",
+            "Management-Netz · nur mTLS",
+            "Storage-Netz · Ceph public und cluster",
+            "Out-of-Band · BMC, isoliert",
+        ],
+        ownSwitches: "eigene Switches",
+        bgp: "BGP · Transit",
+        anycast: "Anycast",
+        jit: "Just-in-Time",
+        pull: "Pull · export-diff",
+        regionEast: "Region Ost",
+        legend: "Netze",
+        legNote: "Ein Punkt auf einer Leitung heißt: Das System hängt an diesem Netz.",
+        boxes: {
+            internet: ["Internet", ["Upstream-Provider · IXPs", "Kunden und Angreifer"]],
+            dns: ["Öffentliche Nameserver", ["Knot DNS · dnsdist", "Anycast-PoPs"]],
+            fabric: ["EVPN-Fabric · Spine-Leaf", ["BGP-EVPN · VXLAN · trägt Öffentliches Netz, Tenant-VRFs und Management"]],
+            edge: ["Edge-Gateways", ["FRR · nftables", "1:1-NAT · NAT-Gateway", "IPv6 · Rate Limits"]],
+            mgmt: ["Management-Cluster", ["Public API · Controller", "etcd · Konsolen-Gateway", "Observability"]],
+            pve: ["Proxmox-Hosts", ["VMs der Kunden", "Metadata Service", "LB-Instanzen · Falco"]],
+            ceph: ["Ceph-Cluster", ["MON · MGR · OSD", "RBD für Volumes", "RGW für S3"]],
+            svc: ["Service-Cluster", ["Kubernetes für PaaS", "PostgreSQL mit CNPG", "private Endpunkte"]],
+            plat: ["Plattform-Dienste", ["OpenBao · NetBox", "PowerDNS (Hidden)", "Identity · OpenFGA"]],
+            sec: ["Security & Audit", ["SIEM · Sigma-Regeln", "WORM-Audit-Archiv", "eigene Admins"]],
+            admin: ["Admin-Zugang", ["Arbeitsplätze mit FIDO2", "Antrag · Vier Augen · Ablauf"]],
+            vault: ["Backup-Tresor", ["Ceph · RGW · Object Lock", "eigene Admins"]],
+            restore: ["Restore-Zelle", ["wöchentlicher Restore-Test", "ohne Route nach West"]],
+            cpEast: ["Control Plane Ost", ["eigener Management-Cluster", "Ausbau"]],
+        },
+    },
+    en: {
+        title: "Deployment overview: systems and networks of a region",
+        desc: "At the top the internet with the upstream providers and the public name servers via anycast. Below it the EVPN fabric as a spine-leaf network with BGP EVPN and VXLAN; it carries the public network, the tenant VRFs of the VPCs and the management network. The storage network and the out-of-band network for BMCs run on switches of their own. Below that seven systems with their network attachments: edge gateways with FRR and nftables for NAT and public IPs (public network, tenant VRFs, management, OOB). The management cluster with the public API, controllers, etcd and console gateway (public via the edge, management, OOB). The Proxmox hosts with the customers' VMs, the metadata service, the load balancer instances and Falco (tenant VRFs, management, storage, OOB). The Ceph cluster with RBD for volumes and RGW for S3 (public for S3, management, storage, OOB). The service cluster for PaaS services such as PostgreSQL with CloudNativePG (tenant VRFs for private endpoints, management, storage, OOB). The platform services OpenBao, NetBox, PowerDNS as hidden primary, identity and OpenFGA (management, OOB). Security and audit with SIEM and WORM archive, administered separately (management, OOB). Below that admin access from workstations with FIDO2 and just-in-time approval into the management and OOB networks, and region East with the backup vault, which pulls backups from the Ceph cluster, a restore cell and, as an extension, a control plane of its own.",
+        hint: "Drag to pan · Ctrl/⌘ + wheel, buttons or plus/minus to zoom · boxes open the matching part",
+        toolbar: "Deployment view controls",
+        region: "Deployment view, zoomable. Arrow keys pan, plus and minus zoom, zero fits.",
+        part: "Part",
+        nets: [
+            "Public network · internet VRF",
+            "Tenant VRFs · one per VPC, VXLAN",
+            "Management network · mTLS only",
+            "Storage network · Ceph public and cluster",
+            "Out-of-band · BMC, isolated",
+        ],
+        ownSwitches: "own switches",
+        bgp: "BGP · transit",
+        anycast: "Anycast",
+        jit: "Just-in-time",
+        pull: "Pull · export-diff",
+        regionEast: "Region East",
+        legend: "Networks",
+        legNote: "A dot on a line means: the system is attached to this network.",
+        boxes: {
+            internet: ["Internet", ["Upstream providers · IXPs", "Customers and attackers"]],
+            dns: ["Public name servers", ["Knot DNS · dnsdist", "Anycast PoPs"]],
+            fabric: ["EVPN fabric · spine-leaf", ["BGP EVPN · VXLAN · carries public network, tenant VRFs and management"]],
+            edge: ["Edge gateways", ["FRR · nftables", "1:1 NAT · NAT gateway", "IPv6 · rate limits"]],
+            mgmt: ["Management cluster", ["Public API · controllers", "etcd · console gateway", "Observability"]],
+            pve: ["Proxmox hosts", ["Customers' VMs", "Metadata service", "LB instances · Falco"]],
+            ceph: ["Ceph cluster", ["MON · MGR · OSD", "RBD for volumes", "RGW for S3"]],
+            svc: ["Service cluster", ["Kubernetes for PaaS", "PostgreSQL with CNPG", "Private endpoints"]],
+            plat: ["Platform services", ["OpenBao · NetBox", "PowerDNS (hidden)", "Identity · OpenFGA"]],
+            sec: ["Security & audit", ["SIEM · Sigma rules", "WORM audit archive", "Own admins"]],
+            admin: ["Admin access", ["Workstations with FIDO2", "Request · four eyes · expiry"]],
+            vault: ["Backup vault", ["Ceph · RGW · Object Lock", "Own admins"]],
+            restore: ["Restore cell", ["Weekly restore test", "No route to West"]],
+            cpEast: ["Control plane East", ["Own management cluster", "Extension"]],
+        },
+    },
+}[lang];
+
+type Key = keyof typeof t.boxes;
+interface Box {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    key: Key;
+    part?: number;
+    style?: Style;
+    nets?: Net[];
+    stack?: boolean;
+}
+
+// Netze: waagerechte Leitungen
+const busX0 = 60;
+const busX1 = 1560;
+const busY = [340, 380, 420, 460, 500];
+const netStyle: { width: number; dash?: string; cap?: "round" }[] = [
+    { width: 5 },
+    { width: 3, dash: "14 7" },
+    { width: 2.5, dash: "5 5" },
+    { width: 5, dash: "0.1 9", cap: "round" },
+    { width: 2.5, dash: "18 5 3 5" },
+];
+
+// Systeme: sieben Spalten
+const colW = 198;
+const colX = (i: number) => 80 + i * 213;
+const sysY = 588;
+const sysH = 186;
+
+const boxes: Box[] = [
+    { x: 60, y: 40, w: 700, h: 116, key: "internet" },
+    { x: 860, y: 40, w: 700, h: 116, key: "dns", part: 10 },
+    { x: 60, y: 204, w: 1500, h: 96, key: "fabric", part: 3, style: "dark" },
+    { x: colX(0), y: sysY, w: colW, h: sysH, key: "edge", part: 10, nets: [0, 1, 2, 4] },
+    { x: colX(1), y: sysY, w: colW, h: sysH, key: "mgmt", part: 1, nets: [0, 2, 4] },
+    { x: colX(2), y: sysY, w: colW, h: sysH, key: "pve", part: 2, style: "core", nets: [1, 2, 3, 4], stack: true },
+    { x: colX(3), y: sysY, w: colW, h: sysH, key: "ceph", part: 8, nets: [0, 2, 3, 4], stack: true },
+    { x: colX(4), y: sysY, w: colW, h: sysH, key: "svc", part: 11, nets: [1, 2, 3, 4] },
+    { x: colX(5), y: sysY, w: colW, h: sysH, key: "plat", part: 5, nets: [2, 4] },
+    { x: colX(6), y: sysY, w: colW, h: sysH, key: "sec", part: 16, nets: [2, 4] },
+    { x: 80, y: 876, w: 410, h: 126, key: "admin", part: 15 },
+    { x: 700, y: 898, w: 250, h: 126, key: "vault", part: 14 },
+    { x: 970, y: 898, w: 270, h: 126, key: "restore", part: 14 },
+    { x: 1260, y: 898, w: 280, h: 126, key: "cpEast", style: "future" },
+];
+
+// Abgänge: von der Netzleitung senkrecht zum Kasten, je Netz ein fester Versatz in der Spalte
+const drops = boxes.flatMap((bx) => (bx.nets ?? []).map((n) => ({ x: bx.x + bx.w / 2 + (n - 2) * 32, y1: busY[n], y2: bx.y - (bx.stack ? 8 : 0), n })));
+
+const href = (part: number) => partHref(lang, part);
+const id = `dp-${lang}`;
+const fill = (s: Style) => ({ normal: "var(--paper)", core: "var(--signal)", dark: "var(--ink)", future: "var(--paper)" })[s];
+const textFill = (s: Style, secondary = false) => (s === "dark" ? "var(--paper)" : secondary && s !== "core" ? "var(--slate)" : "var(--ink)");
+---
+
+<ZoomFrame lang={lang} caption={t.title} hint={t.hint} region={t.region} toolbar={t.toolbar}>
+    <svg viewBox="0 0 1600 1190" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+        <title id={`${id}-t`}>{t.title}</title>
+        <desc id={`${id}-d`}>{t.desc}</desc>
+        <defs>
+            <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+            </marker>
+        </defs>
+
+        <g font-family="inherit" fill="var(--ink)">
+            <!-- Verbindungen oben -->
+            <line x1="410" y1="158" x2="410" y2="200" stroke="var(--ink)" stroke-width="2.5" marker-start={`url(#${id}-a)`} marker-end={`url(#${id}-a)`}></line>
+            <text x="422" y="186" font-size="14" font-weight="700">{t.bgp}</text>
+            <line x1="1210" y1="158" x2="1210" y2="200" stroke="var(--ink)" stroke-width="2.5" marker-start={`url(#${id}-a)`} marker-end={`url(#${id}-a)`}></line>
+            <text x="1222" y="186" font-size="14" font-weight="700">{t.anycast}</text>
+
+            <!-- Netzleitungen -->
+            {
+                busY.map((y, n) => (
+                    <line
+                        x1={busX0}
+                        y1={y}
+                        x2={busX1}
+                        y2={y}
+                        stroke="var(--ink)"
+                        stroke-width={netStyle[n].width}
+                        stroke-dasharray={netStyle[n].dash}
+                        stroke-linecap={netStyle[n].cap ?? "butt"}
+                    ></line>
+                ))
+            }
+
+            <!-- Abgänge -->
+            {
+                drops.map((d) => (
+                    <g>
+                        <line
+                            x1={d.x}
+                            y1={d.y1}
+                            x2={d.x}
+                            y2={d.y2}
+                            stroke="var(--ink)"
+                            stroke-width={Math.min(netStyle[d.n].width, 4)}
+                            stroke-dasharray={netStyle[d.n].dash}
+                            stroke-linecap={netStyle[d.n].cap ?? "butt"}
+                        ></line>
+                        <circle cx={d.x} cy={d.y1} r="7" fill="var(--ink)" stroke="var(--paper)" stroke-width="2"></circle>
+                    </g>
+                ))
+            }
+
+            <!-- Admin-Zugang: links an der Seite hoch ins Management- und OOB-Netz -->
+            <polyline points={`80,940 40,940 40,${busY[2]} ${busX0},${busY[2]}`} fill="none" stroke="var(--ink)" stroke-width="2.5" stroke-dasharray="5 5"></polyline>
+            <circle cx="40" cy={busY[2]} r="7" fill="var(--ink)" stroke="var(--paper)" stroke-width="2"></circle>
+            <circle cx="40" cy={busY[4]} r="7" fill="var(--ink)" stroke="var(--paper)" stroke-width="2"></circle>
+            <line x1="40" y1={busY[4]} x2={busX0} y2={busY[4]} stroke="var(--ink)" stroke-width="2.5" stroke-dasharray="18 5 3 5"></line>
+            <text x="48" y="864" font-size="14" font-weight="700" paint-order="stroke" stroke="var(--paper)" stroke-width="6">{t.jit}</text>
+
+            <!-- Netznamen über den Leitungen, mit Rand, damit Abgänge sie nicht stören -->
+            {
+                busY.map((y, n) => (
+                    <text x="72" y={y - 9} font-size="14.5" font-weight="700" paint-order="stroke" stroke="var(--paper)" stroke-width="7" stroke-linejoin="round">
+                        {t.nets[n]}
+                    </text>
+                ))
+            }
+            {[3, 4].map((n) => (
+                <text x="1548" y={busY[n] - 9} text-anchor="end" font-size="13.5" font-weight="700" fill="var(--slate)" paint-order="stroke" stroke="var(--paper)" stroke-width="7">
+                    {t.ownSwitches}
+                </text>
+            ))}
+
+            <!-- Region Ost -->
+            <rect x="680" y="840" width="880" height="204" rx="8" fill="none" stroke="var(--ink)" stroke-width="2.5" stroke-dasharray="10 7"></rect>
+            <text x="700" y="874" font-size="18" font-weight="800">{t.regionEast}</text>
+            <line x1={colX(3) + colW / 2} y1={sysY + sysH + 2} x2={colX(3) + colW / 2} y2="894" stroke="var(--ink)" stroke-width="2.5" stroke-dasharray="6 5" marker-end={`url(#${id}-a)`}></line>
+            <text x={colX(3) + colW / 2 + 10} y="818" font-size="14" font-weight="700" paint-order="stroke" stroke="var(--paper)" stroke-width="6">{t.pull}</text>
+
+            <!-- Kästen -->
+            {
+                boxes.map((bx) => {
+                    const s = bx.style ?? "normal";
+                    const [label, lines] = t.boxes[bx.key];
+                    const inner = (
+                        <>
+                            {bx.stack && <rect x={bx.x + 8} y={bx.y - 8} width={bx.w} height={bx.h} rx="6" fill={fill(s)} stroke="var(--ink)" stroke-width="2.5" />}
+                            <rect
+                                class="bp-box"
+                                x={bx.x}
+                                y={bx.y}
+                                width={bx.w}
+                                height={bx.h}
+                                rx="6"
+                                fill={fill(s)}
+                                stroke={s === "dark" ? "none" : "var(--ink)"}
+                                stroke-width={s === "core" ? 3 : 2.5}
+                                stroke-dasharray={s === "future" ? "8 6" : undefined}
+                            />
+                            <text x={bx.x + bx.w / 2} y={bx.y + 32} text-anchor="middle" font-size="18" font-weight="800" fill={textFill(s)}>
+                                {label}
+                            </text>
+                            {lines.map((line, i) => (
+                                <text x={bx.x + bx.w / 2} y={bx.y + 58 + i * 22} text-anchor="middle" font-size="14" fill={textFill(s, true)}>
+                                    {line}
+                                </text>
+                            ))}
+                            {bx.part && (
+                                <text x={bx.x + bx.w / 2} y={bx.y + bx.h - 14} text-anchor="middle" font-size="13" font-weight="800" fill={textFill(s)} class="bp-chip">
+                                    {`${t.part} ${bx.part} →`}
+                                </text>
+                            )}
+                        </>
+                    );
+                    return bx.part ? (
+                        <a class="bp-link" href={href(bx.part)} aria-label={`${t.part} ${bx.part}: ${label} – ${lines.join(", ")}`}>
+                            {inner}
+                        </a>
+                    ) : (
+                        <g>{inner}</g>
+                    );
+                })
+            }
+
+            <!-- Legende -->
+            <g transform="translate(60 1080)">
+                <text x="0" y="0" font-size="16" font-weight="800">{t.legend}</text>
+                {
+                    netStyle.map((ns, n) => (
+                        <g transform={`translate(${n * 300} 0)`}>
+                            <line x1="0" y1="30" x2="56" y2="30" stroke="var(--ink)" stroke-width={ns.width} stroke-dasharray={ns.dash} stroke-linecap={ns.cap ?? "butt"}></line>
+                            <text x="66" y="35" font-size="13.5">{t.nets[n].split(" · ")[0]}</text>
+                        </g>
+                    ))
+                }
+                <text x="0" y="72" font-size="14" fill="var(--slate)">{t.legNote}</text>
+            </g>
+        </g>
+    </svg>
+</ZoomFrame>

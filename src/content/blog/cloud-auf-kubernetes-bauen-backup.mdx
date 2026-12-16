@@ -1,0 +1,475 @@
+---
+language: de
+translationKey: cloud-on-kubernetes-14
+series:
+  id: cloud-on-kubernetes
+  part: 14
+title: "Eine Cloud auf Kubernetes bauen, Teil 14: Backup und Wiederherstellung"
+description: "Was eine Cloud sichern muss, wenn etcd nur den Desired State kennt: ein Inventar von etcd bis zu den Unseal-Keys, Backups statt Replikation in einem Tresor in Region Ost mit Object Lock, eine Restore-Reihenfolge mit Recovery-Epoche im Controller, automatische Restore-Tests und Backup als Dienst für Kunden."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+  - operations
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes-Logo"
+date: 2026-12-08
+updated: 2026-12-16
+---
+
+import Backup from "../../components/diagrams/backup.astro";
+
+[Teil 13](/blog/cloud-auf-kubernetes-bauen-hardening) hat die Plattform gehärtet: Metadatendienst, Secure Boot, Image-Supply-Chain, abgeschottete Hypervisoren und BMCs. Das ist Prävention. Sie senkt die Wahrscheinlichkeit, dass etwas schiefgeht, aber nicht auf null. Irgendwann löscht ein Skript das Falsche, ein Ceph-Pool geht verloren, ein Angreifer mit Admin-Rechten verschlüsselt, was er erreicht.
+
+Dieser Teil beantwortet die Fragen, die danach kommen: Was muss überhaupt gesichert werden? Reicht es, die Kubernetes-Cluster zu sichern? Was muss wie gesichert werden, und wie sieht eine gute Strategie aus?
+
+Die kurze Antwort auf die zweite Frage lautet: **Nein.** Die Kubernetes-Cluster zu sichern, reicht bei weitem nicht. etcd enthält den Desired State – welche Maschinen, Netze, Volumes und Buckets es geben soll. Die Daten der Kunden liegen nicht dort, die Adressen im IPAM nicht, die Schlüssel in OpenBao nicht, die Berechtigungen in OpenFGA nicht. Wer nur etcd zurückholt, hat eine Liste von Wünschen und eine Welt, die nicht mehr dazu passt.
+
+[Teil 12](/blog/cloud-auf-kubernetes-bauen-day-2-operations) hat zwei Bausteine schon gelegt: etcd-Snapshots mit `etcdctl` und `etcdutl` und einen Recovery-Modus, in dem der Controller verlorene Maschinen über `FindByOwner` wiederfindet und adoptiert. Hier wird daraus ein Gesamtbild: was gesichert wird, wohin, in welcher Reihenfolge es zurückkommt und wie der Controller verhindert, dass ein Restore von gestern die Welt von heute beschädigt.
+
+## Was gesichert werden muss
+
+### Das Inventar
+
+Ein Backup-Konzept beginnt nicht mit einem Werkzeug, sondern mit einer Liste. Jede Zeile beantwortet fünf Fragen: Was ist es, wo liegt es, wie wird es gesichert, wie viel Datenverlust ist tolerierbar (Recovery Point Objective, RPO) und wie lange darf die Wiederherstellung dauern (Recovery Time Objective, RTO)? Dazu kommt die Aufbewahrung.
+
+| Datenklasse | Wo sie liegt | Methode | RPO / RTO | Aufbewahrung |
+| --- | --- | --- | --- | --- |
+| Custom Resources (Desired State) | etcd pro Zelle | `etcdctl snapshot save`, zusätzlich Objekt-Export pro Namespace | 30 min / 2 h | 14 Tage täglich, 8 Wochen wöchentlich |
+| Kunden-Volumes | Ceph RBD (Teil 8) | Snapshots, `rbd export-diff` in den Tresor, optional `rbd-mirror` | nach Produkt, z. B. 24 h / 4 h | nach `BackupPolicy` des Kunden |
+| Kunden-Buckets | Ceph RGW (Teil 11) | Versionierung und Object Lock beim Kunden, optional Replikation | nach Produkt | nach Bucket-Konfiguration |
+| Secrets, Tokens, SSH-CA, Transit-Schlüssel | OpenBao (Raft) | `bao operator raft snapshot save`, verschlüsselt | 1 h / 1 h | 30 Tage |
+| Projekt-Registry, Quota-Store, Identity-Service | PostgreSQL | Base Backup und WAL-Archiv (Point-in-Time Recovery) | 5 min / 1 h | 30 Tage |
+| IPAM (NetBox) | PostgreSQL und Medien | WAL-Archiv, Medien als Dateisicherung | 5 min / 1 h | 30 Tage |
+| PowerDNS (Zonen, DNSSEC-Schlüssel) | PostgreSQL | WAL-Archiv, als geheim eingestuft | 5 min / 1 h | 30 Tage |
+| OpenFGA (Tupel, Modelle) | PostgreSQL | WAL-Archiv | 5 min / 1 h | 30 Tage |
+| Metering und Billing | Kafka, ClickHouse (Teil 5) | ClickHouse-Backups in S3, Kafka-Retention als Puffer | 15 min / 8 h | nach Handels- und Steuerrecht |
+| Audit-Logs | Archiv mit Object Lock (Teil 7) | zweite Kopie im Tresor | 0 / 1 Tag | nach ISMS, oft ≥ 1 Jahr |
+| Git, GitOps, IaC | Git-Server | Spiegel in Region Ost, signierte Commits | 0 / 1 h | unbegrenzt |
+| Container- und VM-Images | Registry, Object Storage | Spiegel in Region Ost | 0 / 1 h | solange referenziert |
+| Kronjuwelen: Unseal-/Recovery-Keys, Backup-Schlüssel, DNSSEC-KSKs | offline | Shamir-Teile, Tresor, Papier | – / 4 h | unbegrenzt |
+| Proxmox-, Ceph- und Switch-Konfiguration | Hosts | nicht sichern, sondern aus IaC neu aufbauen; Konfiguration nur für Forensik archivieren | – / 1 Tag pro Cluster | 90 Tage |
+
+Die Zahlen sind Startwerte, keine Empfehlung. Sie gehören in die Business Impact Analysis, und sie unterscheiden sich vor allem in einem Punkt: Für Daten der Plattform legt der Betreiber RPO und RTO fest. Für Daten der Kunden ist es ein Produktversprechen, das im Vertrag steht.
+
+### Was nicht gesichert wird
+
+Genauso wichtig ist die Liste dessen, was bewusst **nicht** gesichert wird, weil es aus anderen Quellen neu entsteht:
+
+- **Gerenderte SDN-Konfiguration.** VNets, Zonen und Subnets in Proxmox erzeugt der Controller aus den `Network`-Ressourcen (Teil 3). Ein Restore der Datei `/etc/pve/sdn` würde einen Zustand zurückbringen, der nicht zum IPAM passt.
+- **Knot-Secondaries.** Sie bekommen ihre Zonen per AXFR vom PowerDNS-Primary (Teil 10). Wer sie sichert, sichert eine Kopie einer Kopie.
+- **Resolver pro VPC, cloud-init-Seeds, Load-Balancer-Konfiguration.** Alles abgeleitet aus Custom Resources.
+- **Caches, Informer, Work Queues.** Sie entstehen beim Start.
+- **Metriken und Traces.** Nützlich, aber für einen Restore nicht nötig.
+
+Die Regel dahinter: **Gesichert wird die Quelle, nicht das Abgeleitete.** Abgeleitetes zu sichern, kostet nicht nur Platz. Es erzeugt beim Restore einen zweiten, älteren Wahrheitsanspruch, gegen den der Controller dann arbeiten muss.
+
+Bei den Hypervisoren gilt das konsequent. Ein Proxmox-Cluster wird nicht aus einem Backup zurückgespielt, sondern neu installiert – mit derselben Automatisierung, mit der er entstanden ist. Was dann fehlt, sind die VM-Konfigurationen. Hier zahlt sich eine Entscheidung aus Teil 8 aus: Volumes gehören keiner VM, sondern der reservierten VMID 999999999, und liegen auf einem eigenen Ceph-Cluster. Fällt ein Proxmox-Cluster komplett aus, überleben die Disks. Der Controller kann die Maschinen aus ihrer Spec neu anlegen und die vorhandenen Volumes wieder anhängen – sobald ein Mensch das freigegeben hat, dazu unten mehr.
+
+### etcd-Snapshot oder Objekt-Export
+
+Für den Desired State gibt es zwei Wege, die Teil 12 schon gegenübergestellt hat. Im Überblick:
+
+| | etcd-Snapshot | Objekt-Export über die API (z. B. Velero) |
+| --- | --- | --- |
+| Umfang | ganze Zelle, alle Ressourcen | wählbar: Namespace, Ressource, Label |
+| Konsistenz | ein Zeitpunkt für alles | Objekt für Objekt, kein gemeinsamer Zeitpunkt |
+| UIDs | bleiben erhalten | neu vergeben |
+| Status | bleibt erhalten | standardmäßig nicht; bei Velero pro Ressource über `restoreStatus` |
+| Secrets | enthalten, nur mit Encryption at Rest unkritisch | wählbar |
+| Ziel | dieselbe Zelle, gleiche Kubernetes-Version | auch andere Cluster und Versionen |
+| Typischer Fall | Verlust von etcd | ein Projekt versehentlich gelöscht |
+
+Beide werden gebraucht. Der etcd-Snapshot ist das Mittel für den Ernstfall, weil er die UIDs erhält – und die UID ist seit Teil 2 der stabile Key im VM-Namen `k8s-<uid>`. Nach einem etcd-Restore findet `Lookup` jede Maschine wieder, die es zum Zeitpunkt des Snapshots gab. Der Objekt-Export ist das Mittel für den Einzelfall. Hier ist eine Präzisierung zu Teil 12 fällig: Velero setzt den Status nur standardmäßig zurück. Mit `restoreStatus` lässt er sich für ausgewählte Ressourcen mitnehmen. Für unsere Custom Resources sollte das immer gesetzt sein, denn dann überlebt `status.providerID`, und die Regel aus Teil 12 greift: Eine Maschine mit `providerID` wird nie neu angelegt. Neue UIDs bleiben trotzdem, und damit der Umweg über `FindByOwner`.
+
+## Snapshots und Replikation sind keine Backups
+
+### Dieselbe Fehlerdomäne
+
+Der C5-Katalog sagt es in einem Satz: „Snapshots ersetzen kein Backup“. Ein RBD-Snapshot liegt im selben Ceph-Cluster, auf denselben OSDs, unter derselben Administration wie das Volume. Er schützt gegen ein `rm -rf` im Gast, nicht gegen den Verlust des Pools, einen Bug in Ceph oder einen Angreifer mit `client.admin`.
+
+Replikation hat das umgekehrte Problem. Sie bringt die Daten in eine andere Fehlerdomäne, aber sie bringt **alles** dorthin: auch die Löschung, auch den Fehler, auch die Blöcke, die Ransomware im Gast gerade verschlüsselt hat. Replikation senkt das RTO bei Hardwareausfällen. Gegen logische Fehler hilft sie nur, wenn sie Zeitpunkte aufbewahrt, die älter sind als der Fehler.
+
+Ein Backup braucht deshalb drei Eigenschaften zugleich: **eine andere Fehlerdomäne, mehrere Zeitpunkte und einen Schutz gegen Löschen**, der nicht von denselben Zugangsdaten abhängt wie die Produktion.
+
+### Ceph RBD: export-diff und rbd-mirror
+
+Für Volumes bringt Ceph zwei Werkzeuge mit, die sich ergänzen.
+
+**`rbd-mirror` im Snapshot-Modus** spiegelt Images in einen zweiten Ceph-Cluster. Statt jedes Schreibzugriffs wie im Journal-Modus überträgt er nur die Differenz zwischen zwei Mirror-Snapshots, die ein Zeitplan erzeugt (`rbd mirror snapshot schedule add --pool ssd-rbd 1h`). Das kostet die Produktion kaum Latenz und gibt einen Zielcluster, auf dem Volumes nach einem Failover innerhalb einer Stunde Datenstand bereitstehen. Eine Eigenschaft muss man kennen: Wird das primäre Image gelöscht, verschiebt der `rbd-mirror`-Daemon die Kopie im Ziel in den Papierkorb und löscht sie nach `rbd_mirroring_delete_delay` Sekunden – Default 0. Wer mit Mirroring auch gegen versehentliches Löschen geschützt sein will, setzt diesen Wert auf einige Tage. Ein Backup ist Mirroring trotzdem nicht: Es hält nur den letzten Stand.
+
+**`rbd export-diff`** schreibt die Differenz zwischen zwei Snapshots als Datenstrom; `rbd import-diff` spielt ihn auf ein Image zurück. Daraus entsteht eine Kette von Diffs, die sich in einem Object Storage mit Object Lock ablegen lässt – mehrere Zeitpunkte, unveränderlich, in einer anderen Region:
+
+```bash
+# Region West, Storage-Controller: Snapshot als Sicherungspunkt
+rbd snap create ssd-rbd/vm-999999999-k8s-${UID}@bk-20261216T0200
+
+# Region Ost, Backup-Worker mit nur lesendem cephx-Client auf West:
+# Diff seit dem letzten Sicherungspunkt ziehen, verschlüsseln, ablegen.
+rbd --cluster west --id backup-pull export-diff \
+    --from-snap bk-20261215T0200 \
+    ssd-rbd/vm-999999999-k8s-${UID}@bk-20261216T0200 - \
+  | age -r "${BACKUP_RECIPIENT}" \
+  | aws s3 cp - "s3://vault-volumes/${UID}/20261216T0200.diff.age" \
+      --endpoint-url https://s3.vault.ost.example.cloud
+```
+
+```bash
+# Auf dem Ceph-Cluster in West: Der Backup-Worker darf lesen, sonst nichts.
+ceph auth get-or-create client.backup-pull \
+  mon 'profile rbd' \
+  osd 'profile rbd-read-only pool=ssd-rbd, profile rbd-read-only pool=hdd-rbd'
+```
+
+Drei Entscheidungen stecken darin. Erstens **zieht** die Ost-Seite die Daten (Pull), statt dass West sie schiebt. Ein kompromittierter Controller in West hat keine Zugangsdaten zum Tresor und kann dort nichts löschen. Zweitens verschlüsselt der Worker **asymmetrisch** mit [age](https://github.com/FiloSottile/age): Zum Schreiben reicht der öffentliche Schlüssel, lesen kann nur, wer den privaten hat. Drittens bleiben die Sicherungspunkte in West als normale RBD-Snapshots stehen, bis der nächste Diff gesichert ist; der Storage-Controller räumt sie danach ab.
+
+Eine Kette von Diffs wächst. Der Restore spielt den letzten vollständigen Export und alle Diffs danach nacheinander ein. Deshalb gehört alle ein bis vier Wochen ein voller Export dazu (`export-diff` ohne `--from-snap`), und die Aufbewahrung muss so bemessen sein, dass keine Kette in der Mitte abreißt. Volumes, die als Clone aus einem Image entstanden sind (Teil 8), brauchen beim Restore zuerst ihr Image oder einen Export, der den Inhalt des Parents enthält. Welche Variante die eigenen Exporte liefern, zeigt nur der Restore-Test.
+
+Beide Wege schließen auch die Lücke, die Teil 8 offen gelassen hat: Abgehängte Volumes sichert der Proxmox Backup Server nicht, `export-diff` schon, weil er auf der Storage-Ebene arbeitet. Hier präzisiert dieser Teil Teil 12. Dort war der Proxmox Backup Server der Weg für Kundendaten. Er bleibt eine gute Wahl für reine Proxmox-Umgebungen – deduplizierend, mit Verify-Jobs und Wiederherstellung einzelner Dateien. Für eine Plattform mit mehreren Hypervisoren (Teil 3) und Volumes, die ohne Maschine existieren, ist die Sicherung auf Ebene von Ceph der allgemeinere Weg.
+
+### Ceph RGW: Multisite, Versionierung, Object Lock
+
+Für Buckets sieht die Lage ähnlich aus. **Multisite** repliziert Buckets zwischen Zonen, etwa von West nach Ost. Gelöschte Objekte werden mitgelöscht. Ceph kennt dafür eine **Archivzone** (`--tier-type=archive`): Sie nutzt Versionierung, um aufeinanderfolgende Versionen von Objekten festzuhalten, die in anderen Zonen geändert werden, und Objekte darin lassen sich nur über die Gateways der Archivzone entfernen. Wie sie sich bei Löschungen genau verhält, beschreibt die Dokumentation knapp – das gehört in den eigenen Test, bevor man darauf ein Produkt baut.
+
+**Versionierung mit Object Lock** schützt dagegen im selben Bucket: Überschreiben erzeugt eine neue Version, und im Compliance-Modus kann bis zum Ablauf der Frist niemand eine geschützte Version löschen, auch kein RGW-Admin. Teil 11 hat die Grenze genannt: Wer den Ceph-Cluster selbst administriert, kann den Pool löschen. Object Lock im selben Cluster ist deshalb eine Schutzschicht, aber kein Backup.
+
+## Die Strategie
+
+### 3-2-1-1-0
+
+Die klassische Regel 3-2-1 – drei Kopien, zwei Medien, eine außer Haus – hat Veeam zu **3-2-1-1-0** erweitert. Das ist kein Standard, aber eine nützliche Checkliste:
+
+- **3 Kopien:** das Original und zwei Sicherungen.
+- **2 Medien oder Systeme:** nicht zweimal derselbe Ceph-Cluster.
+- **1 Kopie außer Haus:** in einer anderen Region.
+- **1 Kopie offline oder unveränderlich:** air-gapped, auf Band oder mit Object Lock im Compliance-Modus.
+- **0 Fehler:** jede Sicherung ist geprüft, im Idealfall durch einen echten Restore.
+
+Für diese Plattform heißt das konkret: Original in Region West. Erste Kopie in einem **Backup-Tresor in Region Ost** – ein eigener Ceph-Cluster mit RGW und Object Lock im Compliance-Modus. Die Region Ost aus dem Gesamtbild in [Teil 1](/blog/cloud-auf-kubernetes-bauen-control-plane) ist dafür der natürliche Ort, lange bevor sie Kunden bedient. Zweite Kopie für die Kronjuwelen und die Daten der Plattform: offline oder bei einem externen Anbieter mit eigenem Vertrag. Kundendaten gehen nicht zu einem Dritten, ohne dass der Vertrag es vorsieht.
+
+<Backup lang="de" />
+
+### Ein Tresor, den die Plattform nicht löschen kann
+
+Ransomware-Gruppen suchen gezielt nach Backups, bevor sie verschlüsseln. Ein Backup, das dieselben Admins mit denselben Zugangsdaten löschen können, überlebt einen solchen Angriff nicht. Dasselbe gilt für einen Innentäter. Der Tresor folgt deshalb fünf Regeln:
+
+1. **Eigene Administration.** Der Ceph-Cluster in Ost hat eigene Admins, einen eigenen Identity-Realm und eigene Hardware-Zugänge. Niemand ist zugleich Admin der Produktion und des Tresors.
+2. **Nur schreiben, nie löschen.** Wo die Produktion schreiben muss – etcd-Snapshots, OpenBao-Snapshots –, bekommt sie einen Account-User mit `s3:PutObject` und sonst nichts: kein `DeleteObject`, kein `PutBucketPolicy`, kein `PutLifecycleConfiguration`, kein `PutObjectRetention`.
+3. **Object Lock im Compliance-Modus** mit Default-Retention am Bucket. Gelöscht wird nur durch Ablauf, nie durch einen Befehl.
+4. **Pull, wo es geht.** Volume-Diffs und Datenbank-Backups holt der Tresor ab. Die Produktion kennt seine Zugangsdaten dann gar nicht.
+5. **Lesen nur mit Freigabe.** Restores laufen über eine eigene Rolle mit Vier-Augen-Prinzip. Ein Backup enthält Kundendaten und Secrets; wer es lesen kann, kann alles.
+
+Object Lock im Compliance-Modus hat eine Nebenwirkung, die man vorher bedenken muss: Eine falsch gesetzte Frist lässt sich nicht verkürzen. Zehn Jahre statt zehn Tage bezahlt man zehn Jahre lang. Neue Buckets im Tresor beginnen deshalb im Governance-Modus und wechseln erst nach einem Review in den Compliance-Modus.
+
+### Verschlüsselung und ihre Schlüssel
+
+C5 verlangt Backups in verschlüsselter Form nach dem Stand der Technik. Das ist leicht. Schwer ist die Frage, wo der Schlüssel liegt, mit dem man sie nach einer Katastrophe wieder öffnet. Liegt er nur in OpenBao in West, und ist West verloren, sind die Backups wertlos.
+
+Die Plattform nutzt deshalb ein Schlüsselpaar pro Datenklasse. Den öffentlichen Teil kennen die Backup-Jobs. Der private Teil liegt zweimal: im OpenBao des Tresors, damit regelmäßige Restore-Tests ohne Zeremonie laufen, und offline, nach Shamir in Teile zerlegt, verteilt auf mehrere Personen und Orte.
+
+Dazu kommen die eigentlichen **Kronjuwelen** – Schlüssel, ohne die kein Backup etwas nützt:
+
+- **Unseal- oder Recovery-Keys von OpenBao.** `bao operator init` zerlegt den Root Key standardmäßig in fünf Teile, von denen drei zum Entsiegeln reichen; die Teile lassen sich bei der Initialisierung mit PGP-Schlüsseln einzelner Personen verschlüsseln. Mit Auto-Unseal über einen KMS oder ein HSM wird der Schlüssel dort zum Kronjuwel, und die Recovery-Keys bleiben nötig.
+- **Die Schlüssel der Backups selbst**, wie oben.
+- **Der Schlüssel für Encryption at Rest in etcd.** Teil 12 hat es gesagt: Ein etcd-Snapshot ist nur mit diesem Schlüssel wiederherstellbar – und gehört deshalb nicht ins selbe Backup.
+- **DNSSEC-Schlüssel.** PowerDNS hält die privaten Schlüssel bei den SQL-Backends in derselben Datenbank wie die Zonen. Ein Backup dieser Datenbank ist damit geheimes Material. Ein verlorener KSK heißt: neue DS-Einträge bei jedem Registrar jedes Kunden.
+
+Die SSH-CA aus Teil 9 und die Transit-Schlüssel für SSE-S3 aus Teil 11 liegen in OpenBao und sind damit Teil des Raft-Snapshots. Das ist bequem – aber nur so viel wert wie die Unseal-Keys, denn ein Snapshot lässt sich nur mit den Schlüsseln der Instanz entsiegeln, aus der er stammt.
+
+Für die Offline-Teile gilt dasselbe wie für jedes Backup: Sie werden geprüft. Einmal im Jahr setzt eine Zeremonie mit den Trägern der Teile einen OpenBao aus einem Snapshot zusammen. Wer erst im Ernstfall merkt, dass ein Träger das Unternehmen verlassen hat und ein zweiter seinen Umschlag nicht findet, hat kein Backup.
+
+### Kosten
+
+Backups kosten Platz, Bandbreite und Betrieb, und das in einer Größenordnung, die man früh planen muss:
+
+- **Speicher.** Der Tresor braucht keine dreifache Replikation. Erasure Coding wie 8+3 auf großen HDDs senkt den Overhead auf unter 40 Prozent. Diffs sind klein, volle Exporte nicht. Mit monatlichen Voll-Exporten und täglichen Diffs liegt der Bedarf bei Volumes leicht beim Ein- bis Dreifachen der belegten Kapazität – abhängig von Änderungsrate und Aufbewahrung.
+- **Bandbreite.** Jede Nacht wandert die Änderungsrate aller gesicherten Volumes zwischen den Regionen. Bei 2 Prozent täglicher Änderung auf 500 TiB sind das 10 TiB – rund eine Stunde auf einer voll ausgelasteten 25-Gbit/s-Strecke, die man sich mit der Replikation teilt.
+- **Rechenzeit.** `export-diff` liest, `age` verschlüsselt, der Tresor schreibt. Mit dem Feature `fast-diff` (Teil 8) muss Ceph dafür nicht das ganze Image durchsuchen.
+
+Kundendaten bezahlt der Kunde, über die `BackupPolicy` weiter unten. Die Daten der Plattform sind im Vergleich klein: etcd, Datenbanken und OpenBao zusammen sind Gigabyte, nicht Petabyte.
+
+## Restore: Reihenfolge und Konsistenz
+
+### Gestern in die Welt von heute
+
+Ein Backup zurückzuspielen, ist der einfache Teil. Der schwierige ist, dass die Welt inzwischen weitergelaufen ist. Ein etcd-Snapshot von 02:00 Uhr kommt um 14:00 Uhr zurück. In diesen zwölf Stunden haben Kunden Maschinen angelegt, gelöscht und geändert, das IPAM hat Adressen vergeben, PowerDNS hat Einträge geschrieben, und die Maschinen in Proxmox laufen im Stand von 14:00 Uhr.
+
+Teil 12 hat für diese Lage eine Regel aufgestellt: Der Controller korrigiert nichts, er beobachtet, meldet und adoptiert. Diese Regel hat aber eine Lücke. Der Recovery-Modus aus Teil 12 ist ein Flag am Controller. Das Flag steht im Deployment, das Deployment steht in etcd – und nach einem Restore steht dort der Stand von gestern, ohne Flag. Sobald der API-Server wieder antwortet, starten die Controller in ihrer gespeicherten Konfiguration und tun, was ein Controller tut: Er gleicht ab. Orphans werden nach der Grace Period gelöscht, Maschinen ohne Custom Resource gehören niemandem mehr. Der Restore wird zum zweiten Vorfall.
+
+### Eine Recovery-Epoche außerhalb von etcd
+
+Die Lösung: Der Recovery-Modus darf nicht nur in etcd stehen. Er braucht einen Anker außerhalb dessen, was zurückgespielt wird. Dafür gibt es eine **Recovery-Epoche** – eine Zahl pro Zelle, die in OpenBao liegt, unter `secret/iaas/cells/<zelle>/epoch`. In etcd liegt eine clusterweite Ressource `CellRecovery`, die dieselbe Zahl trägt und die Phase, in der sich die Zelle befindet:
+
+```go
+package v1alpha1 // ops.example.cloud/v1alpha1
+
+// CellRecoverySpec steuert, was die Controller einer Zelle dürfen.
+// Clusterweit, genau ein Objekt pro Zelle, gepflegt nur vom Betrieb.
+type CellRecoverySpec struct {
+	// Muss mit der Epoche in OpenBao übereinstimmen, sonst gilt Observe.
+	Epoch int64 `json:"epoch"`
+	// +kubebuilder:validation:Enum=Observe;Adopt;Normal
+	Phase string `json:"phase"`
+	// Zeitpunkt des zurückgespielten Snapshots, für den Bericht.
+	// +optional
+	RestoredFrom *metav1.Time `json:"restoredFrom,omitempty"`
+	// +optional
+	Reason string `json:"reason,omitempty"`
+}
+```
+
+Der erste Schritt jedes Restores ist, die Epoche in OpenBao zu erhöhen. Danach passt das `CellRecovery`-Objekt aus dem Snapshot nicht mehr – es trägt die Epoche von gestern –, und jeder Controller fällt von selbst in den Beobachtungsmodus, noch bevor ein Mensch ein Flag setzen kann. Die Prüfung liegt in einem kleinen Paket `recovery` im `platform-kit`, damit alle Controller sie gleich machen:
+
+```go
+package recovery
+
+var ErrHold = errors.New("recovery: action held")
+
+type Phase string
+
+const (
+	PhaseObserve Phase = "Observe" // lesen, vergleichen, melden
+	PhaseAdopt   Phase = "Adopt"   // zusätzlich: Vorhandenes übernehmen
+	PhaseNormal  Phase = "Normal"
+)
+
+type Action string
+
+const (
+	ActionCreate  Action = "create"  // im Backend anlegen
+	ActionCorrect Action = "correct" // Drift korrigieren
+	ActionDelete  Action = "delete"  // Teardown, Orphan-Bereinigung
+	ActionAdopt   Action = "adopt"   // Vorhandenes einer Ressource zuordnen
+)
+
+// EpochSource liest die Epoche aus OpenBao und cacht sie kurz.
+type EpochSource interface {
+	Current(ctx context.Context) (int64, error)
+}
+
+// Gate entscheidet, was ein Controller in der aktuellen Phase darf.
+type Gate struct {
+	Reader client.Reader // Cache des Managers
+	Epoch  EpochSource
+	Cell   string
+}
+
+func (g *Gate) Phase(ctx context.Context) Phase {
+	var cr opsv1alpha1.CellRecovery
+	if err := g.Reader.Get(ctx, client.ObjectKey{Name: g.Cell}, &cr); err != nil {
+		return PhaseObserve // kein Objekt lesbar: im Zweifel nur beobachten
+	}
+	want, err := g.Epoch.Current(ctx)
+	if err != nil || cr.Spec.Epoch != want {
+		return PhaseObserve // etcd stammt aus einer anderen Epoche: Restore
+	}
+	return Phase(cr.Spec.Phase)
+}
+
+func (g *Gate) Allow(ctx context.Context, a Action) error {
+	p := g.Phase(ctx)
+	switch {
+	case p == PhaseNormal:
+		return nil
+	case p == PhaseAdopt && a == ActionAdopt:
+		return nil
+	default:
+		return fmt.Errorf("%w: %s in phase %s", ErrHold, a, p)
+	}
+}
+```
+
+Das Gate ist **fail-closed**: Fehlt das Objekt, ist OpenBao nicht erreichbar oder passt die Epoche nicht, gilt `Observe`. Im Normalbetrieb wäre das bei einem kurzen Ausfall von OpenBao zu streng; die `EpochSource` hält deshalb den letzten gelesenen Wert für 15 Minuten. Beim Start eines Controllers gibt es keinen letzten Wert – ein Controller, der nach einem Restore hochfährt, beginnt also immer im Beobachtungsmodus.
+
+Im generischen Reconciler aus [Teil 11](/blog/cloud-auf-kubernetes-bauen-object-storage) kommt die Prüfung an genau zwei Stellen dazu:
+
+```go
+if !obj.GetDeletionTimestamp().IsZero() {
+	// Ein Objekt, das im Snapshot gerade gelöscht wurde, ist nach dem Restore
+	// vielleicht längst neu bestellt. Abbauen erst nach Freigabe.
+	if err := r.Gate.Allow(ctx, recovery.ActionDelete); err != nil {
+		return r.hold(ctx, obj, err)
+	}
+	// … Teardown wie in Teil 11 …
+}
+
+if err := r.Gate.Allow(ctx, recovery.ActionCorrect); err != nil {
+	// Dienste, die ihren Actual State nur lesen können, liefern einen Vergleich.
+	if o, ok := r.Service.(servicekit.Observer[T]); ok {
+		diff, oerr := o.Observe(ctx, obj)
+		if oerr != nil {
+			return ctrl.Result{}, r.fail(ctx, obj, "ObserveFailed", oerr)
+		}
+		r.report(ctx, obj, diff) // Condition RecoveryDiff, Event, Metrik
+	}
+	return r.hold(ctx, obj, err)
+}
+res, err := r.Service.Ensure(ctx, obj)
+```
+
+`hold` setzt eine Condition `RecoveryHold` mit der Phase als Grund und plant einen neuen Versuch in einer Minute. `Observer` ist ein optionales Interface neben `Service`: Ein Dienst, der seinen Actual State lesen kann, ohne zu schreiben, liefert einen Vergleich. Der IaaS-Controller aus Teil 12 ersetzt sein Flag `r.Recovery` durch dasselbe Gate; der Zweig mit `FindByOwner` und `Adopt` läuft nur, wenn `Allow(ctx, recovery.ActionAdopt)` nichts einzuwenden hat. Der Circuit Breaker aus Teil 12 bleibt das Netz darunter.
+
+### Die Reihenfolge
+
+Ein Restore der ganzen Plattform läuft von innen nach außen – von dem, was alles andere entsperrt, zu dem, was alles andere nutzt:
+
+1. **Ausrufen und Epoche erhöhen.** Ein Incident wird eröffnet, Änderungen über die Public API werden gesperrt (`503` mit `Retry-After` statt stiller Annahme), die Epoche in OpenBao steigt. Ist OpenBao selbst verloren, wird die Epoche nach Schritt 2 erhöht, bevor ein Controller startet.
+2. **Schlüssel und OpenBao.** Raft-Snapshot zurückspielen, mit den Teilen der Kronjuwelen entsiegeln. Ohne OpenBao gibt es keine Tokens für Proxmox, Ceph und RGW, keine SSH-CA, keine Transit-Schlüssel.
+3. **Identität und globale Datenbanken.** Identity-Service, OpenFGA, Projekt-Registry, Quota-Store, IPAM, PowerDNS – jeweils per Point-in-Time Recovery.
+4. **etcd der Zelle.** Snapshot zurückspielen, wie in Teil 12. Die Controller starten und landen im Beobachtungsmodus.
+5. **Beobachten und berichten.** Jeder Controller schreibt seinen Vergleich. Ein Bericht fasst zusammen: Objekte ohne Gegenstück im Backend, Backend-Objekte ohne Custom Resource, abweichende Specs.
+6. **Adoptieren.** Phase `Adopt`. Der IaaS-Controller ordnet Maschinen über `FindByOwner` zu, der Object-Storage-Controller Buckets über ihren Tag. Fälle ohne eindeutigen Kandidaten entscheidet ein Mensch.
+7. **Wieder normal, Controller für Controller.** Phase `Normal` zuerst für Dienste mit wenig Risiko (DNS, Object Storage), zuletzt für den IaaS-Controller. Dann öffnet die Public API wieder.
+8. **Kundendaten nach Bedarf.** Volumes aus dem Tresor zurückzuholen, ist nur nötig, wo der Ceph-Cluster selbst verloren ist. Das ist der langsamste Schritt und läuft priorisiert nach Vertrag.
+
+Die Schritte 1 bis 4 liegen in einem Runbook, das auch ohne die Plattform funktioniert: ausgedruckt oder in einem Wiki außerhalb von Region West. Ein Runbook, das im ausgefallenen System liegt, hilft niemandem.
+
+### Zeitpunkte, die nicht zusammenpassen
+
+Nach Schritt 4 stehen Systeme mit verschiedenen Zeitpunkten nebeneinander: etcd von 02:00 Uhr, das IPAM von 13:55 Uhr, die Maschinen in Proxmox im Stand von jetzt. Die naheliegende Idee wäre, alles auf denselben Zeitpunkt zurückzusetzen – also auch das IPAM auf 02:00 Uhr.
+
+Das ist falsch. Die physische Welt lässt sich nicht zurücksetzen. Eine Maschine, die um 10:00 Uhr angelegt wurde, läuft und benutzt ihre Adresse. Setzt man das IPAM auf 02:00 Uhr zurück, ist diese Adresse wieder frei, und die nächste Bestellung bekommt sie ein zweites Mal. Die Regel lautet deshalb: **Jede Quelle so aktuell wie möglich, dann abgleichen.** Datenbanken mit WAL-Archiv kommen bis kurz vor den Vorfall zurück. etcd ist der Ausreißer mit dem gröbsten RPO, und der Abgleich findet die Abweichungen:
+
+- **Maschine läuft, aber keine Custom Resource.** Ihre Beschreibung zeigt auf Namespace, Name, Organisation und Projekt (Teil 6). Das ist kein Orphan, der gelöscht wird, sondern ein Kandidat für die Wiederaufnahme.
+- **Adresse im IPAM vergeben, aber kein Objekt dazu.** Nicht freigeben, solange irgendetwas sie benutzt. Freigaben im Recovery fallen unter `ActionDelete`.
+- **Custom Resource vorhanden, Maschine gelöscht.** Teil 12: `MachineMissing`, kein neues Anlegen ohne Entscheidung.
+- **DNS-Eintrag ohne Objekt.** Im Bericht melden, nicht löschen – der Eintrag zeigt vielleicht auf eine Maschine, deren Ressource erst wiederkommt.
+
+Für Ressourcen, die nach dem Snapshot angelegt wurden, gibt es einen Weg nach vorn: das Audit-Log der Public API aus Teil 5 und 7. Es liegt unveränderlich im Archiv und enthält jede Bestellung mit Idempotency-Key. Die Bestellungen seit dem Snapshot lassen sich daraus erneut einspielen. Die Idempotenz aus Teil 5 sorgt dafür, dass bereits bekannte Requests keine zweite Ressource erzeugen, und der Adoptionsschritt verbindet die neuen Ressourcen mit den Maschinen, die es schon gibt. Das ist kein fertiges Werkzeug, sondern ein Ansatz mit Grenzen: Er setzt voraus, dass das Audit-Log den vollständigen Request-Body enthält, und alles, was der Kunde danach über S3 oder SSH direkt getan hat, steht nicht darin.
+
+### Ensure muss idempotent sein – auch beim Restore
+
+Alles in diesem Kapitel funktioniert nur, weil jeder Schritt der Controller idempotent ist: `EnsureVolume` findet ein Image über seinen Namen, `EnsureBucket` einen Bucket über seinen Tag, `Lookup` eine Maschine über `k8s-<uid>`. Für den Controller ist ein Restore nur ein sehr langer Ausfall mit vielen Änderungen dazwischen.
+
+Wo eine Entscheidung nötig ist, trifft sie der Betrieb über eine Annotation, die nur das Admin-Werkzeug setzen darf: `ops.example.cloud/recovery-decision`. Die Werte sind `recreate` (Maschine fehlt, mit den vorhandenen Volumes neu anlegen – der Fall des verlorenen Proxmox-Clusters von oben), `discard` (Ressource ist veraltet, Abbau trotz Recovery erlaubt) und `ignore` (Abweichung ist bekannt, nicht mehr melden). Die Admission Policy aus Teil 6 erlaubt die Annotation nur dem ServiceAccount des Admin-Werkzeugs, und jede Entscheidung steht im Audit-Log.
+
+## Restore-Tests
+
+### Automatisch, isoliert, gemessen
+
+Die „0“ in 3-2-1-1-0 ist die Ziffer, an der die meisten Strategien scheitern. Ein Backup-Job, der grün meldet, sagt nur, dass etwas geschrieben wurde. Ob es sich zurückspielen lässt, zeigt nur der Restore. C5 verlangt Tests mindestens jährlich. Für die Daten der Plattform ist wöchentlich realistisch, weil es automatisch geht.
+
+Der Test läuft in einer **Restore-Zelle** in Region Ost: eine leere Zelle mit eigenem Management-Cluster, die jede Woche neu entsteht und am Ende wieder verschwindet. Die Pipeline spielt die Schritte 2 bis 6 durch – OpenBao aus dem Snapshot, Datenbanken per Point-in-Time Recovery, etcd, Controller im Beobachtungsmodus – und misst jeden Schritt.
+
+Die wichtigste Eigenschaft der Restore-Zelle ist ihre **Isolation**. Der zurückgespielte OpenBao enthält echte Tokens für die Proxmox- und Ceph-Cluster in West. Ein Controller in der Restore-Zelle, der West erreicht, würde dort adoptieren, Beschreibungen umschreiben und im schlimmsten Fall korrigieren. Die Restore-Zelle hat deshalb keine Route in das Management-Netz von West, und ihre Controller bekommen einen Fake-Adapter aus Teil 12, der den Bestand von West nur aus einem Inventar-Export liest. Dass die Tokens nach 14 Tagen ablaufen (Teil 2), ist die zweite Linie, nicht die erste.
+
+Gemessen wird, was im Ernstfall zählt:
+
+```go
+var (
+	restoreDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "backup_restore_step_duration_seconds",
+		Help:    "Duration of each step of the weekly restore test.",
+		Buckets: prometheus.ExponentialBuckets(30, 2, 10), // 30 s bis gut 4 h
+	}, []string{"step"}) // openbao, databases, etcd, observe, adopt
+	restoreLastSuccess = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "backup_restore_last_success_timestamp_seconds",
+		Help: "Time of the last successful restore test per data class.",
+	}, []string{"class"})
+)
+```
+
+Zwei Alerts gehören dazu: einer, wenn der letzte erfolgreiche Restore einer Datenklasse älter als 8 Tage ist, und einer, wenn die Summe der Schritte das RTO aus dem Inventar überschreitet. Dazu kommt ein inhaltlicher Test: Der Abweichungsbericht der Restore-Zelle wird mit dem Inventar von West verglichen. Fehlen Maschinen, die es zum Zeitpunkt des Snapshots gab, ist das Backup unvollständig – auch wenn jeder Job grün war.
+
+Für Volumes ist ein vollständiger wöchentlicher Restore zu teuer. Hier reicht eine Stichprobe: jede Woche ein zufälliges Prozent der gesicherten Volumes, zurückgespielt aus der Kette, geprüft mit einer Prüfsumme gegen den Sicherungspunkt in West und, wo ein Dateisystem erkennbar ist, mit `fsck` im Nur-Lese-Modus. Über ein Jahr kommt so jede Kette mehrfach an die Reihe.
+
+### Game Days
+
+Automatische Tests prüfen die Technik. Ob das Team im Ernstfall die Reihenfolge kennt, die Kronjuwelen findet und das Runbook versteht, zeigt nur eine Übung. Die Game Days aus Teil 12 bekommen deshalb zwei Szenarien dazu:
+
+- **Totalverlust einer Zelle.** Ausgangslage: Management-Cluster und Ceph in West sind weg. Ziel: Control Plane in Ost aus dem Tresor, Messung gegen das RTO.
+- **Ransomware mit Admin-Rechten.** Annahme: Alle Zugangsdaten der Plattform-Admins sind kompromittiert. Frage: Was kann der Angreifer im Tresor tun? Die erwartete Antwort ist „nichts außer neue Objekte schreiben“. Jede andere Antwort ist ein Befund.
+
+Einmal im Jahr gehört die Schlüsselzeremonie dazu: OpenBao aus einem Snapshot, entsiegelt mit den Offline-Teilen, von den Menschen, die sie verwahren.
+
+## Wer sichert was: geteilte Verantwortung
+
+### Was die Plattform sichert und was nicht
+
+Jede Cloud zieht eine Linie zwischen dem, was sie für sich sichert, und dem, was der Kunde sichern muss. Diese Linie muss im Vertrag stehen, sonst zieht sie der Kunde im Ernstfall selbst – an einer anderen Stelle.
+
+| | Die Plattform | Der Kunde |
+| --- | --- | --- |
+| Control Plane, Datenbanken, Schlüssel, Audit-Logs | sichert, testet, stellt wieder her | – |
+| Custom Resources seiner Projekte | sichert als Teil der Zelle | – |
+| Volumes | Haltbarkeit durch Replikation in Ceph, Papierkorb 24 h (Teil 8) | Snapshots und Backups, selbst oder per `BackupPolicy` |
+| Daten im Gast | – | Backups auf Anwendungsebene |
+| Buckets | Haltbarkeit durch Replikation oder Erasure Coding | Versionierung, Object Lock, Replikation als Option |
+| Verwaltete PostgreSQL-Datenbanken (Teil 11) | Base Backups und WAL, Point-in-Time Recovery, in einer anderen Zelle | Frist wählen, Restores testen |
+
+Die Zeile zu den Volumes ist die, die Kunden am häufigsten falsch verstehen. Dreifache Replikation in Ceph schützt gegen Plattenausfälle, nicht gegen ein `DROP TABLE` und nicht gegen Ransomware im Gast. Bei den großen Anbietern ist es ähnlich: Ein EBS-Volume etwa ist bei AWS nur gesichert, wenn der Kunde Snapshots oder einen Backup-Dienst einrichtet.
+
+### Backup als Dienst
+
+Für Kunden, die ihre Volumes nicht selbst sichern wollen, gibt es einen eigenen Dienst. Er entsteht mit dem Gerüst aus Teil 11 und nutzt, was die Plattform für sich schon gebaut hat: Snapshots aus Teil 8, `export-diff`, den Tresor in Ost. Eine Skizze, kein fertiges Design:
+
+```go
+package v1alpha1 // backup.example.cloud/v1alpha1
+
+// BackupPolicySpec sichert Volumes eines Projekts nach Plan in eine andere Region.
+type BackupPolicySpec struct {
+	// Volumes im selben Namespace.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	VolumeRefs []string `json:"volumeRefs"`
+	// Cron-Ausdruck in UTC, z. B. "0 2 * * *".
+	Schedule string `json:"schedule"`
+	Retention RetentionSpec `json:"retention"`
+	// Zielregion, nie die Region der Volumes.
+	TargetRegion string `json:"targetRegion"`
+	// Dateisysteme vorher einfrieren, wie bei Snapshots in Teil 8.
+	// +optional
+	Quiesce bool `json:"quiesce,omitempty"`
+	// Mindestfrist, in der niemand die Sicherung löschen kann, auch der Kunde nicht.
+	// +optional
+	ImmutableDays int32 `json:"immutableDays,omitempty"`
+}
+
+type RetentionSpec struct {
+	Daily   int32 `json:"daily"`             // z. B. 7
+	Weekly  int32 `json:"weekly,omitempty"`  // z. B. 4
+	Monthly int32 `json:"monthly,omitempty"` // z. B. 12
+}
+```
+
+Der Controller ist ein `servicekit.Service`. `Ensure` legt zum geplanten Zeitpunkt einen `Snapshot` pro Volume an, wartet auf `Ready` und stößt den Transfer an. Jede fertige Sicherung wird eine Ressource `VolumeBackup` mit Größe, Zeitpunkt und Kette im Status; ein Restore ist ein neues `Volume` mit `source.backupRef`, wie `snapshotRef` in Teil 8. `Teardown` einer Policy löscht keine Sicherungen. Sie laufen nach ihrer Aufbewahrung ab, denn eine gelöschte Policy ist kein Auftrag, Daten zu vernichten.
+
+Getrennt vom Tresor der Plattform liegen die Kunden-Backups in eigenen Buckets pro Projekt und Zielregion, verschlüsselt mit einem Schlüssel pro Projekt. Das hat einen Grund jenseits der Ordnung: Endet ein Vertrag, lässt sich der Schlüssel löschen, und alle Sicherungen dieses Kunden sind unlesbar, auch wenn Object Lock sie noch ein paar Wochen hält. Ohne Schlüssel pro Projekt stünde die Plattform vor dem Konflikt zwischen unveränderlichen Backups und dem Recht auf Löschung.
+
+Neu für die Registry aus Teil 6: der Finalizer `backup.example.cloud/cleanup` an `BackupPolicy` und `VolumeBackup`, und `metering.example.cloud/flush` hängt auch an `VolumeBackup`. Abgerechnet wird gespeicherter Platz im Ziel als `cloud.example.backup.volume.storage.v1` in GiB-Stunden, wie Volumes in Teil 8.
+
+## Grenzen
+
+- **RPO von etcd.** Ein Snapshot alle 30 Minuten heißt bis zu 30 Minuten verlorener Desired State. Das Einspielen aus dem Audit-Log mildert das, ist aber ein eigenes Projekt mit eigenen Fehlerquellen.
+- **Die Epoche ist ein weiterer Zustand.** Wer sie vergisst zu erhöhen, verliert den Schutz. Deshalb steht sie als erster Schritt im Runbook, und die Restore-Pipeline erhöht sie selbst.
+- **Crash-konsistent ist nicht anwendungskonsistent.** `export-diff` sichert, was auf der Disk steht. Ohne Freeze im Gast (Teil 8) ist ein Datenbank-Volume so konsistent wie nach einem Stromausfall.
+- **Kopien über Regionen kosten.** Bandbreite, Speicher und der Betrieb eines zweiten Ceph-Clusters sind keine Kleinigkeit. Für eine kleine Plattform kann ein externer Anbieter als Tresor günstiger sein – mit einem Vertrag, der Object Lock und getrennte Administration zusichert.
+- **Unveränderlich heißt auch: nicht korrigierbar.** Eine zu lange Frist im Compliance-Modus lässt sich nicht verkürzen, und Daten, die gelöscht werden müssten, liegen bis zum Ablauf im Tresor. Nur Schlüssel pro Kunde lösen den Konflikt.
+- **Die Archivzone des RGW** und das Verhalten von Object Lock über Multisite sind vor einem Produkt im eigenen Test zu prüfen. Die Dokumentation ist an diesen Stellen knapp.
+- **Restore-Tests sind nur so gut wie die Isolation.** Eine Restore-Zelle mit Route in die Produktion ist gefährlicher als gar kein Test.
+
+## Compliance
+
+| Maßnahme | ISO/IEC 27001:2022, Anhang A | BSI C5:2020 |
+| --- | --- | --- |
+| Inventar mit RPO, RTO und Aufbewahrung je Datenklasse, Verschlüsselung, Restores nur mit Freigabe, geteilte Verantwortung dokumentiert | 8.13 Sicherung von Information | OPS-06 |
+| Alerts auf fehlende oder fehlerhafte Sicherungen, Metriken pro Datenklasse | 8.13, 8.16 Überwachung von Aktivitäten | OPS-07 |
+| Wöchentliche automatische Restore-Tests in einer isolierten Zelle, gemessenes RTO | 8.13 | OPS-08 |
+| Backup-Tresor in Region Ost, Übertragung verschlüsselt, Pull statt Push | 8.13, 8.14 Redundanz von informationsverarbeitenden Einrichtungen | OPS-09 |
+| Getrennte Administration des Tresors, Produktion darf nur schreiben, Object Lock im Compliance-Modus | 8.2 Privilegierte Zugangsrechte, 8.13 | OPS-06 |
+| Backup-Schlüssel asymmetrisch, Kronjuwelen nach Shamir offline, jährliche Schlüsselzeremonie, Schlüssel pro Kunde | 8.24 Verwendung von Kryptographie | CRY-04 |
+| Restore-Reihenfolge als Runbook außerhalb der Plattform, Recovery-Epoche, Game Days | 5.30 IKT-Bereitschaft für Business Continuity | BCM-04 |
+
+OPS-06 verlangt ausdrücklich, dass Datensicherungen verschlüsselt erfolgen und dass bei unterschiedlichen Verfahren für Daten des Anbieters und der Kunden beide geprüft werden. OPS-08 fordert Tests mindestens jährlich, OPS-09 einen Remote-Standort mit vergleichbarer physischer Sicherheit. BCM-04 verlangt, Notfallpläne mindestens jährlich zu testen. C5:2026 ordnet die Kriterien neu; die Maßnahmen bleiben dieselben.
+
+## Wie es weitergeht
+
+Die Plattform weiß jetzt, was sie sichern muss, wohin die Kopien gehen und in welcher Reihenfolge sie zurückkommen. Ein Restore beschädigt die Welt nicht mehr, weil die Controller nach einem Rückspielen von selbst nur beobachten. Und die Kopien liegen dort, wo ein Angreifer mit Admin-Rechten sie nicht löschen kann.
+
+Ein Backup hilft aber erst, wenn jemand merkt, dass es gebraucht wird. Ransomware, die drei Wochen unbemerkt im Netz war, hat auch drei Wochen Backups gesehen.
+
+- **[Teil 15](/blog/cloud-auf-kubernetes-bauen-operator-access)** regelt den Betriebszugriff: Rollen, Just-in-Time-Zugriff mit Freigabe, Break-Glass und Zugriff auf Kundendaten nur mit Zustimmung des Kunden.
+- **[Teil 16](/blog/cloud-auf-kubernetes-bauen-security-operations)** schließt die Serie mit Security Operations: Erkennung auf Hosts, zur Laufzeit und im Netz, ein SIEM, Missbrauch aus Kunden-VMs, Reaktion über den Controller, Forensik, KI für Erkennung und Triage – und die Pflichten aus NIS2.

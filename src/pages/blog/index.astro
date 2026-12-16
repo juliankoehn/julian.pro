@@ -9,6 +9,9 @@ import { sortByDate } from "@/lib/utils/sort";
 import { toPostRows, withoutTranslations } from "@/lib/utils/posts";
 import { countTopics } from "@/lib/utils/topics";
 import { person } from "@/config";
+import { series } from "@/data/series";
+
+const cloud = series.find((s) => s.id === "cloud-on-kubernetes")!;
 
 const allPosts = await getSinglePage("blog");
 const posts = sortByDate(withoutTranslations(allPosts));
@@ -29,10 +32,13 @@ for (const row of rows) {
     <PageSign
         title="Texte"
         icon="texts"
-        lead={`Notizen aus Architektur, Führung und Code. ${posts.length} Artikel auf Deutsch und Englisch.`}
+        lead={`Längere Texte über das, woran ich gerade baue. Im Moment ist das vor allem die Serie „${cloud.title.de}“ in ${cloud.parts.length} Teilen, jeweils auf Deutsch und Englisch. Ältere Texte zu React, UX und Webprojekten stehen weiter unten.`}
     >
         <a href={person.rss} class="mt-6 inline-flex items-center gap-2 font-bold underline decoration-2 underline-offset-[0.25em]">
             <Pictogram name="rss" size={20} /> RSS-Feed abonnieren
+        </a>
+        <a href="/blog/cloud-auf-kubernetes-bauen-control-plane" class="mt-6 ml-6 inline-flex items-center gap-2 font-bold underline decoration-2 underline-offset-[0.25em]">
+            Mit Teil 1 der Serie anfangen <Pictogram name="arrow" size={20} />
         </a>
     </PageSign>
 

@@ -21,12 +21,13 @@ updated: 2026-12-16
 ---
 
 import ZeroTrustArchitecture from "../../components/diagrams/zero-trust-architecture.astro";
+import SecurityZones from "../../components/diagrams/security-zones.astro";
 
 In [part 1](/blog/kubernetes-controller-golang) we built the control plane, in [part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver) the Proxmox adapter including credentials in OpenBao, in [part 3](/blog/building-a-cloud-on-kubernetes-networks) the customers' networks. The platform can now create, adjust and tear down machines and networks.
 
 One question we left open along the way: whom does the platform itself trust? The controller talks to the Kubernetes API, to OpenBao and to Proxmox. The rotation job creates tokens and deletes them. So far these paths are protected mainly by one thing: they run inside the cluster network and the data centre. Whoever takes over a pod there sits in the same network – and can at least try.
 
-This part closes that gap. It is about zero trust for the **provisioning path**, that is, machines talking to machines. Zero trust for customers and admins – login, tokens, permissions – is the topic of part 5. Here it is about workload identities, mTLS, network policies, RBAC and admission control, and about how these building blocks form a chain in which every connection carries a verified identity.
+This part closes that gap. It is about zero trust for the **provisioning path**, that is, machines talking to machines. Zero trust for customers – login, tokens, permissions – is the topic of [part 5](/blog/building-a-cloud-on-kubernetes-public-api), for admins that of [part 15](/blog/building-a-cloud-on-kubernetes-operator-access). Here it is about workload identities, mTLS, network policies, RBAC and admission control, and about how these building blocks form a chain in which every connection carries a verified identity.
 
 ## What zero trust means here
 
@@ -345,6 +346,75 @@ spec:
 Two stumbling blocks with Istio ambient: between pods in the mesh, traffic runs over port 15008, and policies on the application port alone block it. And with ambient, kubelet health probes come from the link-local addresses `169.254.7.127` and `fd16:9254:7127:1337:ffff:ffff:ffff:ffff`; an ingress policy has to allow them via `ipBlock`. Istio never bypasses network policies; it just needs matching rules.
 
 On the other side, every egress rule needs its matching ingress rule: OpenBao only accepts traffic from `iaas-system`, the gateway only from the cell's pod network, Proxmox only from the gateway. And the management network is more than a subnet – a dedicated VLAN with a firewall at its boundary that is not routed from the customer network of part 3.
+
+## Zones and data flows
+
+Network policies govern who reaches whom inside the cluster. But the platform consists of more than one cluster: edge gateways, hypervisors, Ceph, BMCs, a SIEM, a backup vault in another region. Anyone describing network security for such a system does not do it as a loose collection of firewall rules, but with two tools: **trust zones** with clear boundaries and a **flow matrix** that lists every permitted connection across a boundary.
+
+The rule is the same as in the previous section, one level up: whatever is not in the matrix is denied. Default deny applies between all zones, not just between pods.
+
+### The zones
+
+A zone is a set of systems with the same protection needs and the same administrators. The addresses come from the network plan of [part 3](/blog/building-a-cloud-on-kubernetes-networks):
+
+| Zone | What lives there | Network / VRF | Range | Administered by |
+| --- | --- | --- | --- | --- |
+| Internet | customers, attackers, upstreams AS64501 and AS64502, route servers at the IXP (AS64510) | – | everything outside AS64500 | none of us |
+| Edge | edge gateways (FRR, nftables, NAT), ingress for public API, S3 and console, Knot secondaries with dnsdist | VRF `public` (L3VNI 900001); the gateways are also members of every tenant VRF | 203.0.113.0/24, 198.51.100.0/24, 2001:db8:100::/40; loopbacks 10.255.0.201–.202 | network team, principal `net-operator` just-in-time only |
+| Tenant | customer VMs, their networks and load balancer backends | one VRF `vpc-<key>` per VPC, L3VNI 910000–999999, L2VNI 100000–899999 | chosen freely, e.g. 10.20.0.0/16 – overlapping with `mgmt` is harmless because the routing tables are separate | the customer inside their VM; the platform only through controllers |
+| Management | management cluster (public API, controllers, console gateway), mTLS gateway, Proxmox API (`pveproxy`) | VRF `mgmt` (L3VNI 900002), no route leaking into tenant VRFs | 10.20.0.0/24, mTLS gateway .10/.11, Proxmox nodes .21–.29 | platform team, write access just-in-time only |
+| Platform core | OpenBao, etcd, identity service and OpenFGA, identity signer, SPIRE server, PowerDNS hidden primary, NetBox | inside `mgmt`, but on dedicated nodes and namespaces with their own default deny | part of 10.20.0.0/24 | platform team with separate roles, e.g. OpenBao admins are not cluster admins |
+| Storage | Ceph MON, OSD, MGR and RGW | dedicated switch pair, MTU 9000, not in the fabric | Ceph public 10.30.0.0/24 (VLAN 30), Ceph cluster 10.31.0.0/24 (VLAN 31) | storage team |
+| OOB | BMCs of all servers, management ports of the switches | dedicated 1G switches per rack, not routed to any other network | 10.99.0.0/22 | platform team, only through the jump host |
+| Admin | admin workstations, admin IdP, jump host as JIT access | outside the fabric; only the jump host has legs in `mgmt` and OOB | not part of the cell's network plan | IT and security |
+| Security | SIEM (OpenSearch with Security Analytics), WORM archive for audit logs | dedicated nodes in rack A, own segment | not part of the cell's network plan | own admins, not the platform team |
+| Backup vault | Ceph cluster and backup workers in Region East | another region, own hardware | not part of the Region West network plan | own admins, own IdP realm |
+
+Two rows need explaining. The **platform core** sits in the same VRF as management, but it is a zone of its own: whoever takes over the console gateway is inside `mgmt`, but that should not let them talk to etcd or to OpenBao's unseal. And **security** and **backup vault** are mainly organisational zones. Their value lies in the fact that production admins cannot delete anything there – neither alerts nor backups.
+
+<SecurityZones lang="en" />
+
+The picture shows the central property: the **edge is the only place** where the internet and tenants meet the platform. There is no routing between the VRFs `public`, `vpc-<key>` and `mgmt` except at the edge gateways, and there only for customer traffic. Requests to the public API, S3 and the console are terminated by the ingress, which opens a new connection into management. A packet from a customer VM never arrives in `mgmt` unchecked.
+
+### The flow matrix
+
+Each row is a permitted connection: from where, to where, over which port, with which proof, and where the rule is enforced technically. The "Part" column points to the place in the series that explains the flow.
+
+| Source | Destination | Port / protocol | Authentication | Enforced in | Part |
+| --- | --- | --- | --- | --- | --- |
+| Internet | edge ingress (public API, S3) | 443/TCP | TLS; OIDC token (API), SigV4 (S3) | nftables at the edge | [5](/blog/building-a-cloud-on-kubernetes-public-api), [11](/blog/building-a-cloud-on-kubernetes-object-storage) |
+| Internet | Knot secondaries (anycast) | 53/UDP, 53/TCP | none (public); rate limits in dnsdist | nftables at the edge | [10](/blog/building-a-cloud-on-kubernetes-connectivity) |
+| Customer browser | console gateway, via the edge ingress | 443/TCP, websocket (`wss`) | one-time token in the subprotocol, `Origin` check, `can_console` in OpenFGA | nftables at the edge, Cilium network policy | [9](/blog/building-a-cloud-on-kubernetes-machine-access) |
+| Internet | public IP of a customer VM | opened by the customer | the customer's business | 1:1 NAT at the edge, Proxmox firewall on the tap device | [3](/blog/building-a-cloud-on-kubernetes-networks), [10](/blog/building-a-cloud-on-kubernetes-connectivity) |
+| Customer VM without public IP | Internet | any | – | SNAT in the NAT gateway at the edge | [10](/blog/building-a-cloud-on-kubernetes-connectivity) |
+| Edge ingress | public API, console gateway, RGW instances without `admin` | 443/TCP | mTLS with the ingress's SPIFFE ID | Cilium network policy, nftables on the Ceph nodes | [5](/blog/building-a-cloud-on-kubernetes-public-api), [11](/blog/building-a-cloud-on-kubernetes-object-storage) |
+| Public API | Kubernetes API of the cells | 6443/TCP | service account token, TLS | Cilium (`kube-apiserver`), firewall in front of the control plane nodes | [1](/blog/kubernetes-controller-golang), [5](/blog/building-a-cloud-on-kubernetes-public-api) |
+| Public API | identity service (JWKS), OpenFGA | 443/TCP, 8080/TCP (OpenFGA HTTP API) | mTLS in the mesh (Istio principal) | Istio AuthorizationPolicy, Cilium network policy | [5](/blog/building-a-cloud-on-kubernetes-public-api) |
+| IaaS controller, rotation job | OpenBao | 8200/TCP, in the mesh via 15008/TCP | service account token with `aud: openbao`, mTLS in the mesh | CiliumNetworkPolicy, Istio AuthorizationPolicy | 4 (above) |
+| IaaS controller, rotation job, console gateway | mTLS gateway 10.20.0.10/.11 | 8443/TCP | mTLS, X.509-SVID with SPIFFE ID | CiliumNetworkPolicy (`toCIDR`), Envoy RBAC filter | 4 (above), [9](/blog/building-a-cloud-on-kubernetes-machine-access) |
+| mTLS gateway | Proxmox API (`pveproxy`) 10.20.0.21–.29 | 8006/TCP | Proxmox API token, TLS against the Proxmox CA | `ALLOW_FROM` in `pveproxy`, Proxmox firewall | 4 (above), [2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver) |
+| DNS controller | PowerDNS hidden primary (HTTP API) | 8081/TCP | API key from OpenBao, mTLS in the mesh | Cilium network policy | [10](/blog/building-a-cloud-on-kubernetes-connectivity) |
+| PowerDNS hidden primary | Knot secondaries | NOTIFY 53/UDP; AXFR/IXFR 53/TCP in the opposite direction | TSIG | nftables at the edge, firewall in front of the primary | [10](/blog/building-a-cloud-on-kubernetes-connectivity) |
+| Customer VM | metadata service on its own host, `169.254.169.254` | 80/TCP | session token as with IMDSv2, identity via the tap device | Proxmox firewall (`ipfilter`, MAC filter), service bound to the VRF device; the traffic never leaves the host | [13](/blog/building-a-cloud-on-kubernetes-hardening) |
+| Metadata service (host) | identity signer, internal cell API | 443/TCP | mTLS with the host's SPIFFE ID | nftables on the host, Cilium network policy | [13](/blog/building-a-cloud-on-kubernetes-hardening) |
+| Proxmox hosts | Ceph MON and OSDs on Ceph public | MON 3300/TCP (msgr2), 6789/TCP (v1); OSDs 6800–7568/TCP | cephx, one client per purpose | dedicated storage switches, VLAN 30; hosts have no leg in the cluster network | [8](/blog/building-a-cloud-on-kubernetes-block-storage) |
+| Ceph OSDs | Ceph OSDs on Ceph cluster | 6800–7568/TCP | cephx | dedicated switches, VLAN 31, Ceph nodes only | [8](/blog/building-a-cloud-on-kubernetes-block-storage) |
+| all zones | log collector, on to the SIEM | 4317/TCP (OTLP/gRPC), 4318/TCP (OTLP/HTTP) | mTLS with SPIFFE ID | Cilium network policy, nftables; towards the SIEM only | [7](/blog/building-a-cloud-on-kubernetes-observability), [16](/blog/building-a-cloud-on-kubernetes-security-operations) |
+| Platform core (snapshots of etcd and OpenBao) | S3 in the backup vault, Region East | 443/TCP | SigV4, account user with `s3:PutObject` only | the vault's firewall | [14](/blog/building-a-cloud-on-kubernetes-backup) |
+| Backup worker in Region East | Ceph in Region West (MON, OSDs) | 3300/TCP, 6800–7568/TCP | read-only cephx client `client.backup-pull`, msgr2 in `secure` mode | firewall at the storage boundary, worker addresses only | [14](/blog/building-a-cloud-on-kubernetes-backup) |
+| Admin workstation | jump host | 22/TCP | SSH certificate from the operations CA, just-in-time only, login at the admin IdP with MFA | firewall in front of the jump host | [15](/blog/building-a-cloud-on-kubernetes-operator-access) |
+| Jump host | BMCs in the OOB network | 443/TCP (Redfish over HTTPS) | principal `bmc-operator` only with an approved `AccessRequest`, then a personal account or a function account from OpenBao | dedicated OOB switches, ACL from the jump host only | [13](/blog/building-a-cloud-on-kubernetes-hardening), [15](/blog/building-a-cloud-on-kubernetes-operator-access) |
+| Jump host | Proxmox hosts, edge gateways | 22/TCP | SSH certificate with a principal such as `net-operator`, just-in-time only | Proxmox firewall, nftables | [15](/blog/building-a-cloud-on-kubernetes-operator-access) |
+| Tenant (VPC A) | Tenant (VPC B) | – | – | **never directly**: separate VRFs; only via public addresses at the edge, like any traffic from the internet | [3](/blog/building-a-cloud-on-kubernetes-networks) |
+| Tenant | management, platform core, storage, OOB | – | – | **never**: no route leaking out of tenant VRFs; the only exception is the metadata service, which does not leave the host | [3](/blog/building-a-cloud-on-kubernetes-networks) |
+
+On Ceph's ports: monitors listen on 3300 for msgr2 – the port is registered with IANA – and on 6789 for the old v1 protocol. OSDs bind to a port between `ms_bind_port_min` and `ms_bind_port_max`, 6800 to 7568 according to the current documentation. Older guides still name 7300 as the upper bound. A firewall built from those guides can lock out an OSD after a restart if it happens to pick a higher port.
+
+Ports alone do not describe a flow. That is why almost every row has two columns that have nothing to do with addresses: the authentication and the place of enforcement. As in the table at the start of this part: network and identity, never just one of the two.
+
+### Keeping the matrix current
+
+A flow matrix in a wiki is out of date by the third release. It therefore lives as YAML in Git, in the same repository as the policies, with the same reviews. CiliumNetworkPolicies, the nftables sets of the edge and the hosts and the switch ACLs are generated from it or checked against it in CI. And operations compares continuously: flows from the edge via IPFIX and from the cluster via Hubble end up in the SIEM, and every flow across a zone boundary that matches no row raises an alert – [part 16](/blog/building-a-cloud-on-kubernetes-security-operations) describes how that works.
 
 ## Least privilege in Kubernetes
 

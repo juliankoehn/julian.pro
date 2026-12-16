@@ -1,0 +1,573 @@
+---
+language: de
+translationKey: cloud-on-kubernetes-15
+series:
+  id: cloud-on-kubernetes
+  part: 15
+title: "Eine Cloud auf Kubernetes bauen, Teil 15: Betriebszugriff – was Admins dürfen und was nicht"
+description: "Was der Betrieb einer Cloud darf und was nicht: Rollen mit Aufgabentrennung, keine dauerhaften Rechte in der Produktion, Just-in-Time-Zugriff über eine AccessRequest-Ressource mit Vier-Augen-Freigabe, kurzlebige Zugänge für Kubernetes, OpenBao, Proxmox, Ceph und BMC, Kundendaten nur mit Zustimmung des Kunden und ein Break-Glass, das niemand unbemerkt benutzt."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+  - security
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes-Logo"
+date: 2026-12-11
+updated: 2026-12-16
+---
+
+import OperatorAccess from "../../components/diagrams/operator-access.astro";
+
+[Teil 14](/blog/cloud-auf-kubernetes-bauen-backup) hat einen Backup-Tresor gebaut, den die Admins der Produktion nicht löschen können. Der Satz dahinter war unbequem: Die Plattform muss sich auch vor ihren eigenen Leuten schützen – vor Fehlern, vor gestohlenen Zugangsdaten, vor einem Innentäter.
+
+Die Serie hat bisher zwei Gruppen von Identitäten abgesichert. [Teil 4](/blog/cloud-auf-kubernetes-bauen-zero-trust) hat Maschinen und Services eine Workload-Identität gegeben: SPIFFE, mTLS, RBAC nach Least Privilege, Admission Policies. [Teil 5](/blog/cloud-auf-kubernetes-bauen-public-api) hat Kunden abgesichert: OIDC, OpenFGA, Quotas. Eine dritte Gruppe blieb offen, und es ist die mächtigste: die Menschen, die die Plattform betreiben. Teil 4 hat für sie einen Satz übrig gehabt – ein Jump-Host mit MFA. Das reicht nicht.
+
+Dieser Teil beantwortet eine einfache Frage: Was darf unser Betrieb überhaupt? Wo dürfen Admins rein, wo nicht, wie lange, und wer merkt es?
+
+## Die mächtigsten Identitäten
+
+Ein Platform Engineer mit `cluster-admin` in einer Zelle, `root@pam` auf den Proxmox-Hosts und dem Admin-Keyring von Ceph kann alles, was die Serie mühsam eingeschränkt hat. Er kann die Admission Policy aus Teil 4 löschen, ein Volume eines Kunden exportieren, die Konsole jeder Maschine öffnen und das Proxmox-Token des Controllers lesen. Kein Angreifer muss eine Schwachstelle finden, wenn er die Zugangsdaten dieser Person hat.
+
+Drei Dinge machen solche Rechte gefährlich: Fehler wie ein `kubectl delete` im falschen Kontext, gestohlene Zugangsdaten – Phishing gegen das Betriebsteam ist der billigste Weg in eine Cloud – und Innentäter, die legitime Rechte für etwas nutzen, das nicht ihre Aufgabe ist. Gegen alle drei hilft dasselbe: Rechte, die es im Normalfall nicht gibt, die nur für eine Aufgabe und eine begrenzte Zeit entstehen, und die jemand anderes freigegeben hat.
+
+## Grundsätze
+
+Fünf Regeln tragen diesen Teil:
+
+1. **Least Privilege.** Jede Rolle bekommt die Rechte für ihre Aufgabe, nicht für die Aufgabe des Nachbarteams.
+2. **Kein Standing Access in der Produktion.** Im Normalfall dürfen Menschen lesen: Metriken, Logs, Status. Schreiben, `exec`, Konsole und Root gibt es nur Just-in-Time.
+3. **Separation of Duties.** Wer anfragt, gibt nicht frei. Wer die Produktion verwaltet, verwaltet nicht den Tresor und nicht das Audit-Archiv.
+4. **Änderungen über Git, API und Controller, nicht über Shells.** Der Desired State steht in Git oder in Custom Resources. Eine Shell auf einem Host ist ein Werkzeug für die Diagnose und für den Notfall, nicht für den Alltag.
+5. **Jeder Zugriff ist zurechenbar.** Persönliche Konten, kein geteiltes `admin`, und zu jedem Zugriff ein Wer, Was, Warum und ein Ticket im Audit-Archiv aus [Teil 7](/blog/cloud-auf-kubernetes-bauen-observability).
+
+Regel 4 ist die unbequemste. Sie folgt aus der Serie: Ein Controller korrigiert Drift, GitOps überschreibt Handänderungen. Wer im Normalbetrieb keine Shell braucht, kann sie auch nicht verlieren.
+
+## Rollen und Aufgabentrennung
+
+### Wer was darf
+
+Rollen beschreiben Aufgaben, keine Personen. Eine Person kann mehrere Rollen haben, solange sie nicht unvereinbar sind.
+
+| Rolle | Ohne Freigabe | Mit Just-in-Time-Freigabe | Nie |
+| --- | --- | --- | --- |
+| Plattform-Betrieb / SRE | Metriken, Logs, Status aller Plattform-Namespaces, Custom Resources lesen | `exec` in Plattform-Pods, Rollouts, `NodeMaintenance`, Proxmox-Wartung, SSH auf Hosts | Kundendaten ohne Zustimmung, Tresor, Audit-Archiv löschen |
+| Netzwerk | Fabric- und Edge-Konfiguration lesen, Flows | SSH auf Switches und Edge-Gateways, Änderungen außerhalb von Git im Notfall | Kunden-VMs, OpenBao |
+| Storage | Ceph-Status, Dashboard lesend | Wartung von OSDs und Hosts | Volumes oder Objekte von Kunden lesen, Tresor |
+| Secrets / PKI | Audit-Log von OpenBao lesen | Policies, Auth-Rollen, CAs ändern | Root-Token allein erzeugen, Kundendaten |
+| Security / SOC | alle Logs, SIEM, Funde | Quarantäne über `soc-responder` (Teil 16) | Plattform-Konfiguration ändern, Audit-Archiv löschen |
+| Kunden-Support | Metadaten eines Kunden über das Admin-Werkzeug, Tickets | – | Kubernetes, Proxmox, Konsolen |
+| Forensik | – | Beweis-Bucket aus Teil 16, mit Vier-Augen-Freigabe | Produktion ändern, Fälle gegen sich selbst |
+| Tresor-Admins | Tresor in Region Ost | Restores mit Vier-Augen-Freigabe (Teil 14) | Admin der Produktion |
+| Break-Glass-Verwahrer | – | Teile versiegelter Zugänge, nur im Quorum | einen Zugang allein öffnen |
+
+Der Kunden-Support hat keine technischen Rechte; er sieht, was das Admin-Werkzeug aus Teil 6 zeigt, und eskaliert an den Betrieb. Und Konsolen von Kunden-VMs fehlen beim Betrieb in der Spalte „Mit Freigabe“, weil dafür eine zweite Freigabe nötig ist: die des Kunden.
+
+### Unvereinbare Kombinationen
+
+Manche Rollen schließen sich aus, weil eine Person mit beiden eine Kontrolle umgehen könnte:
+
+- **Admin der Produktion und Admin des Tresors.** Sonst löscht dieselbe Person Original und Kopie – die Regel aus Teil 14.
+- **Admin der Produktion und Admin des Audit-Archivs oder SIEM.** Sonst verwaltet jemand seine eigenen Spuren – die Regel aus Teil 7.
+- **Antragsteller und Freigeber.** Technisch durchgesetzt, siehe unten.
+- **Autor und Reviewer** einer Änderung an Rollen, Policies oder am Access-Controller selbst.
+- **Forensik und Gegenstand des Falls.** Wer untersucht wird, sieht die Beweise nicht.
+- **Zwei Teile desselben Break-Glass-Geheimnisses.** Ein Quorum, das eine Person allein erreicht, ist keines.
+
+Wo eine Trennung organisatorisch nicht geht – ein kleines Team, eine Nacht mit nur einer Person in Bereitschaft –, verlangt C5 in OIS-04 Überwachung als Ausgleich. Genau dafür gibt es die Regeln aus [Teil 16](/blog/cloud-auf-kubernetes-bauen-security-operations).
+
+Die Zuordnung von Personen zu Rollen steht im Identity Provider als Gruppe, die unvereinbaren Paare als Regel daneben. Ein Job prüft jede Nacht, ob eine Person in zwei Gruppen steht, die sich ausschließen, und meldet das als Fund. Für den Tresor gilt mehr: Er hat einen eigenen Identity-Realm. Wer dort kein Konto hat, kann keines bekommen, indem er in Region West eine Gruppe ändert.
+
+## Just-in-Time statt Standing Access
+
+Ein Recht, das es nicht gibt, kann niemand stehlen. Just-in-Time heißt: Ein Mensch fragt für eine Aufgabe und eine begrenzte Zeit ein Recht an, ein zweiter gibt frei, ein Controller stellt kurzlebige Zugänge aus und nimmt sie zum Ablauf wieder weg. Die Plattform kennt dieses Muster seit Teil 1 – nur hieß das Objekt bisher `VirtualMachine`.
+
+<OperatorAccess lang="de" />
+
+### Die Ressource AccessRequest
+
+Eine Anfrage ist eine Custom Resource in einer eigenen Gruppe, `access.example.cloud/v1alpha1`. Sie liegt in jeder Zelle im Namespace `access-system`:
+
+```go
+package v1alpha1 // access.example.cloud/v1alpha1
+
+// AccessRequestSpec beschreibt, wer was wo wie lange und warum tun will.
+// Nach dem Anlegen unveränderlich: Eine andere Anfrage ist eine neue Anfrage.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(self.breakGlass) || !self.breakGlass || duration(self.duration) <= duration('1h')",message="break-glass for at most 1h"
+type AccessRequestSpec struct {
+	// Benutzername, wie ihn der API-Server sieht, etwa "oidc:jdoe".
+	// Die Admission Policy prüft, dass es der Ersteller ist.
+	Requester string `json:"requester"`
+
+	// Rolle aus dem Katalog, etwa k8s-debug, pve-operator, customer-console.
+	Role string `json:"role"`
+
+	Scope AccessScope `json:"scope"`
+
+	// +kubebuilder:validation:MinLength=20
+	Reason string `json:"reason"`
+
+	// Keine Freigabe ohne Ticket.
+	// +kubebuilder:validation:Pattern=`^(OPS|INC|SEC)-[0-9]{4}-[0-9]{4,6}$`
+	Ticket string `json:"ticket"`
+
+	// +kubebuilder:validation:XValidation:rule="duration(self) <= duration('4h')",message="at most 4h"
+	Duration metav1.Duration `json:"duration"`
+
+	// Notfall ohne vorherige Freigabe, siehe Break-Glass.
+	// +optional
+	BreakGlass bool `json:"breakGlass,omitempty"`
+}
+
+type AccessScope struct {
+	Cell string `json:"cell"`
+	// +kubebuilder:validation:Enum=Kubernetes;OpenBao;Proxmox;Ceph;BMC;Network;Tenant
+	System string `json:"system"`
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+	// Projekt-ID, sobald Kundendaten betroffen sind.
+	// +optional
+	Project string `json:"project,omitempty"`
+	// UID einer Maschine, eines Volumes oder Buckets.
+	// +optional
+	Target string `json:"target,omitempty"`
+}
+
+// AccessApprovalSpec ist eine Entscheidung über genau eine Anfrage.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
+type AccessApprovalSpec struct {
+	RequestRef string `json:"requestRef"`
+	// Wer entscheidet. Bei Peer der Ersteller, bei Customer der Benutzer des Kunden.
+	Approver string `json:"approver"`
+	// Gruppen des Freigebers, von der Admission Policy gegen den Request geprüft.
+	// +optional
+	ApproverGroups []string `json:"approverGroups,omitempty"`
+	// +kubebuilder:validation:Enum=Peer;Customer
+	Source string `json:"source"`
+	// +kubebuilder:validation:Enum=Approve;Deny
+	Decision string `json:"decision"`
+}
+```
+
+Die Freigabe ist ein eigenes Objekt und kein Feld im Status. Das hat einen einfachen Grund: Kubernetes-RBAC kennt keine Felder. Wer den Status einer Anfrage ändern darf, dürfte sich selbst freigeben. Eine eigene Ressource `AccessApproval` lässt sich dagegen per RBAC einer Gruppe von Freigebern geben, und ihr Ersteller steht im Audit-Log.
+
+Die Dauer ist auf vier Stunden begrenzt. Wer länger braucht, stellt eine neue Anfrage, und jemand schaut erneut hin. Der Status hält fest, was passiert ist: `Phase` (`Pending`, `AwaitingCustomer`, `Active`, `Expired`, `Denied`, `Revoked`), `expiresAt`, die Freigeber und eine Liste der ausgestellten Zugänge.
+
+### Wer anfragen und wer freigeben darf
+
+Drei Regeln setzt eine ValidatingAdmissionPolicy im API-Server durch, ohne Webhook, nach dem Muster aus Teil 4: Der Antragsteller ist der Ersteller. Eine Rolle darf nur anfragen, wer in einer passenden Gruppe ist. Und Freigaben unterschreibt ihr Ersteller – Freigaben von Kunden kommen nur von der Public API.
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: access-requests
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["access.example.cloud"]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources: ["accessrequests", "accessapprovals"]
+  variables:
+    - name: isRequest
+      expression: "request.resource.resource == 'accessrequests'"
+    - name: isPublicAPI
+      expression: "request.userInfo.username == 'system:serviceaccount:iaas-api:public-api'"
+    - name: groups
+      expression: "request.userInfo.?groups.orValue([])"
+    # Rolle → Gruppen im Identity Provider, die sie anfragen dürfen
+    - name: requestable
+      expression: >-
+        {'k8s-debug': ['oidc:sre'], 'pve-operator': ['oidc:sre'],
+         'ceph-operator': ['oidc:storage'], 'net-operator': ['oidc:network'],
+         'bao-operator': ['oidc:secrets'], 'customer-console': ['oidc:sre']}
+  validations:
+    - expression: "!variables.isRequest || object.spec.requester == request.userInfo.username"
+      message: "the requester must be the creator"
+    - expression: >-
+        !variables.isRequest || (object.spec.role in variables.requestable &&
+        variables.requestable[object.spec.role].exists(g, g in variables.groups))
+      messageExpression: "'role ' + object.spec.role + ' cannot be requested by ' + request.userInfo.username"
+    - expression: >-
+        variables.isRequest ||
+        (object.spec.source == 'Customer' ? variables.isPublicAPI :
+          object.spec.approver == request.userInfo.username &&
+          object.spec.?approverGroups.orValue([]).all(g, g in variables.groups))
+      message: "peer approvals are signed by their creator, customer approvals come from the public API"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: access-requests
+spec:
+  policyName: access-requests
+  validationActions: [Deny, Audit]
+```
+
+Die Policy sieht nur das eine Objekt, nicht die Anfrage, auf die eine Freigabe zeigt. Ob Freigeber und Antragsteller verschiedene Personen sind und ob die Gruppen des Freigebers zur Rolle passen, prüft deshalb der Controller. Die Policy sorgt dafür, dass er sich auf `approver` und `approverGroups` verlassen kann. `update` auf beide Ressourcen bekommt kein Mensch; Unveränderlichkeit regelt zusätzlich die CEL-Regel im CRD.
+
+### Der Controller
+
+Der Access-Controller ist ein gewöhnlicher Reconciler im Stil der Serie. Er wertet Freigaben aus, stellt Zugänge aus und plant seinen nächsten Durchlauf auf den Ablaufzeitpunkt:
+
+```go
+func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var ar accessv1alpha1.AccessRequest
+	if err := r.Get(ctx, req.NamespacedName, &ar); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	// Löschen heißt: vorzeitig entziehen. Der Finalizer hält das Objekt, bis alles weg ist.
+	if !ar.DeletionTimestamp.IsZero() {
+		return r.revokeAll(ctx, &ar)
+	}
+	if controllerutil.AddFinalizer(&ar, meta.FinalizerAccessRevoke) {
+		return ctrl.Result{}, r.Update(ctx, &ar)
+	}
+	if ar.Status.Terminal() {
+		return ctrl.Result{}, nil // Expired, Denied, Revoked: nie wieder ausstellen
+	}
+	role, ok := r.Catalog[ar.Spec.Role]
+	if !ok {
+		return r.finish(ctx, &ar, accessv1alpha1.PhaseDenied, "UnknownRole")
+	}
+
+	// Abgelaufen? Dann zuerst entziehen, alles andere ist egal.
+	now := r.Clock.Now()
+	if ar.Status.ExpiresAt != nil && !now.Before(ar.Status.ExpiresAt.Time) {
+		if err := r.revokeGrants(ctx, &ar); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.finish(ctx, &ar, accessv1alpha1.PhaseExpired, "DurationElapsed")
+	}
+
+	approvals, err := r.approvalsFor(ctx, &ar)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	d := decide(&ar, role, approvals)
+	switch {
+	case d.Denied:
+		return r.finish(ctx, &ar, accessv1alpha1.PhaseDenied, "Denied")
+	case !d.PeerApproved && !ar.Spec.BreakGlass:
+		return r.setPhase(ctx, &ar, accessv1alpha1.PhasePending, "AwaitingPeer")
+	case role.CustomerData && !d.CustomerApproved && !ar.Spec.BreakGlass:
+		// Genau einmal beim Kunden anfragen; die Public API zeigt es ihm an.
+		if err := r.Customers.RequestApproval(ctx, &ar); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, &ar, accessv1alpha1.PhaseAwaitingCustomer, "AwaitingCustomer")
+	}
+
+	// Die Uhr startet bei der Aktivierung, nicht beim Antrag.
+	if ar.Status.ExpiresAt == nil {
+		until := metav1.NewTime(now.Add(ar.Spec.Duration.Duration))
+		ar.Status.ActiveFrom, ar.Status.ExpiresAt = &metav1.Time{Time: now}, &until
+		ar.Status.ApprovedBy = d.Approvers
+	}
+	for _, sys := range role.Systems {
+		rec, err := r.Granters[sys].Grant(ctx, &ar, role, ar.Status.ExpiresAt.Time)
+		if err != nil {
+			return ctrl.Result{}, r.fail(ctx, &ar, "GrantFailed", err)
+		}
+		ar.Status.RecordGrant(rec) // idempotent: gleicher Zugang, gleicher Eintrag
+	}
+	r.Recorder.Eventf(&ar, nil, corev1.EventTypeNormal, "AccessActive", "Grant",
+		"%s for %s until %s (%s)", ar.Spec.Role, ar.Spec.Requester,
+		ar.Status.ExpiresAt.UTC().Format(time.RFC3339), ar.Spec.Ticket)
+	ar.Status.Phase = accessv1alpha1.PhaseActive
+	return ctrl.Result{RequeueAfter: time.Until(ar.Status.ExpiresAt.Time)}, r.Status().Update(ctx, &ar)
+}
+```
+
+Die eigentliche Regel steckt in `decide`. Sie ist klein und deshalb leicht zu testen:
+
+```go
+// decide wertet Freigaben aus. Selbstfreigaben zählen nie, ein Deny gewinnt immer.
+func decide(ar *accessv1alpha1.AccessRequest, role Role, approvals []accessv1alpha1.AccessApproval) decision {
+	var d decision
+	peers := map[string]bool{}
+	for _, a := range approvals {
+		if a.Spec.Approver == ar.Spec.Requester {
+			continue
+		}
+		if a.Spec.Decision == accessv1alpha1.DecisionDeny {
+			d.Denied = true
+			continue
+		}
+		switch a.Spec.Source {
+		case accessv1alpha1.SourcePeer:
+			if role.MayApprove(a.Spec.ApproverGroups) {
+				peers[a.Spec.Approver] = true
+			}
+		case accessv1alpha1.SourceCustomer:
+			d.CustomerApproved = true
+		}
+	}
+	d.PeerApproved = len(peers) >= role.Approvals // meist 1, für OpenBao-Policies 2
+	d.Approvers = slices.Sorted(maps.Keys(peers))
+	return d
+}
+```
+
+Drei Eigenschaften machen den Controller vertrauenswürdig – oder eben nicht:
+
+- **Er ist selbst das mächtigste Konto.** Er darf RoleBindings anlegen, OpenBao-Gruppen ändern, Proxmox-ACLs setzen. Seine Rechte sind deshalb so eng wie möglich: In Kubernetes bekommt er `bind` nur mit `resourceNames` auf die ClusterRoles des Katalogs. Kubernetes lässt das Anlegen einer Bindung nur zu, wenn der Anleger die Rechte der Rolle selbst hat oder `bind` auf genau diese Rolle – mehr als der Katalog geht also nicht.
+- **Katalog und Code ändern sich nur über Git**, mit zwei Reviews und Security als CODEOWNER. Der Katalog ist eine Datei, aus der die ClusterRoles, die Map in der Admission Policy und die OpenBao-Policies erzeugt werden.
+- **Ablauf hängt nicht allein an ihm.** Steht der Controller, laufen Zugänge trotzdem ab: OpenBao-Tokens und SSH-Zertifikate durch ihre TTL, Proxmox-Benutzer durch `expire`. Für RBAC-Bindungen, die kein Ablaufdatum kennen, räumt ein unabhängiger Reaper alle fünf Minuten auf: Er löscht jede Bindung mit dem Label `access.example.cloud/request`, deren Annotation `access.example.cloud/expires-at` in der Vergangenheit liegt.
+
+### Ein Granter pro System
+
+Wie die Hypervisoren in Teil 2 stehen die Zielsysteme hinter einem Port. Jeder Adapter stellt Zugänge in genau einem System aus und nimmt sie wieder weg:
+
+```go
+// Granter stellt Zugänge in genau einem System aus. Grant ist idempotent:
+// Dieselbe Anfrage ergibt denselben Zugang, auch nach einem Neustart.
+type Granter interface {
+	Grant(ctx context.Context, ar *accessv1alpha1.AccessRequest, role Role, until time.Time) (accessv1alpha1.GrantRecord, error)
+	Revoke(ctx context.Context, g accessv1alpha1.GrantRecord) error
+}
+```
+
+Für Kubernetes ist das eine RoleBinding `jit-<name der Anfrage>` im Ziel-Namespace, auf die ClusterRole der Rolle und den Benutzer des Antragstellers, mit dem Label `access.example.cloud/request` und der Annotation `access.example.cloud/expires-at`. Die RoleBinding gehört bewusst nicht per `ownerReference` zur Anfrage: Die liegt in `access-system`, die Bindung im Ziel-Namespace, und Kubernetes erlaubt keine Owner über Namespace-Grenzen. Den Abbau übernehmen deshalb Finalizer `access.example.cloud/revoke` und Reaper. Die anderen Adapter folgen in den Abschnitten zu den Schichten.
+
+### Was es schon gibt
+
+Eigenbau ist nicht der einzige Weg:
+
+- **[Teleport](https://goteleport.com/)** bringt Access Requests mit Freigabe, kurzlebige Zertifikate für SSH und Kubernetes und Sitzungsaufzeichnung als Produkt. Seit Version 16 steht die Community Edition unter einer kommerziellen Lizenz, die die freie Nutzung auf Unternehmen mit weniger als 100 Mitarbeitern und unter zehn Millionen Dollar Jahresumsatz beschränkt; der Quellcode des Kerns steht unter AGPLv3.
+- **HashiCorp Boundary** vermittelt Sitzungen zu Zielen, ohne dass Nutzer Zugangsdaten sehen. Wie die übrigen HashiCorp-Produkte steht es seit 2023 unter der Business Source License.
+- **OpenBao** hat mit Version 2.7 (September 2026) **Control Groups** bekommen: Ein Block `control_group` in einer ACL-Policy verlangt für bestimmte Pfade die Freigabe durch Mitglieder einer Identity-Gruppe, Selbstfreigabe ist standardmäßig aus. Benachrichtigungen verschickt OpenBao dabei nicht. Für einzelne, besonders heikle Pfade ist das eine gute Ergänzung – für Proxmox, Ceph und BMCs reicht es nicht.
+- **Kubernetes** selbst kennt keine Bindungen mit Ablaufdatum. **Constrained Impersonation**, seit 1.36 Beta und standardmäßig aktiv, begrenzt aber, was ein Dienst im Namen eines Nutzers tun darf. Das passt zu einem Admin-Portal, das für Menschen handelt.
+
+Wir bauen den Controller selbst, weil eine Anfrage hier vier Welten verbindet – Kubernetes, OpenBao, Proxmox und die Zustimmung eines Kunden über die Public API – und weil die Serie für genau dieses Muster ohnehin alle Werkzeuge hat. Für SSH-Sitzungen und ihre Aufzeichnung kann ein Zugangsproxy wie Teleport trotzdem die bessere Wahl sein.
+
+## Schicht für Schicht
+
+### Kubernetes
+
+**Menschen melden sich per OIDC an, nie mit Zertifikaten.** Client-Zertifikate lassen sich in Kubernetes nicht widerrufen. Seit Kubernetes 1.34 ist die strukturierte Authentication-Konfiguration GA; mit ihr prüft der API-Server Tokens des Admin-IdP und kann zusätzliche Bedingungen an Claims stellen:
+
+```yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthenticationConfiguration
+jwt:
+  - issuer:
+      url: https://id.ops.example.cloud/realms/ops
+      audiences: ["kubernetes-cell-a"]
+    claimValidationRules:
+      # Nur Anmeldungen mit phishing-resistentem, hardwaregebundenem Faktor
+      - expression: "claims.acr == 'phrh'"
+        message: "phishing-resistant hardware authenticator required"
+    claimMappings:
+      username:
+        expression: "'oidc:' + claims.preferred_username"
+      groups:
+        expression: "claims.groups.map(g, 'oidc:' + g)"
+```
+
+`phrh` stammt aus der Spezifikation OpenID Connect EAP ACR Values und steht für eine phishing-resistente Anmeldung mit hardwaregeschütztem Schlüssel. Der IdP muss den Wert nur nach einer Anmeldung mit FIDO2-Sicherheitsschlüssel setzen; ob und wie, ist eine Frage seiner Konfiguration.
+
+**Kein `cluster-admin` für Menschen.** Die Gruppe `oidc:sre` bekommt dauerhaft eine ClusterRole `platform-read`: lesen in den Plattform-Namespaces, keine Secrets, kein `pods/exec`, kein `nodes/proxy`. `nodes/proxy` fehlt mit Absicht, weil der Pfad über das kubelet ebenfalls in Container führen kann. Seit Kubernetes 1.35 verlangt `exec` über Websockets zudem `create` auf `pods/exec` und nicht mehr nur `get` – alte Rollen, die sich auf das Gegenteil verlassen haben, sollten geprüft werden.
+
+Just-in-Time kommen drei ClusterRoles hinzu, immer als RoleBinding in einen Namespace: `platform-operate` (Deployments neu starten, `NodeMaintenance` anlegen), `platform-debug` (`create` auf `pods/exec` und `pods/portforward`) und `platform-secrets` (Secrets lesen, mit eigener Freigabe durch Security). Eine ClusterRoleBinding entsteht nur für Rollen, die keinen Namespace haben, etwa das Lesen von Nodes.
+
+Die Admission Policies aus Teil 4 und 6 gelten weiter für alle: Auch eine JIT-Rolle kann keine Tenant-Labels ändern und keine `VirtualMachine` anlegen. Teil 6 sagte, ein Admin könne die Bindung der Policy löschen, korrigieren und neu anlegen. Präziser ist: Das darf nur Flux, über einen Commit in Git, oder ein Break-Glass-Zugang – und beides fällt auf.
+
+Die Admin-Kubeconfig von kubeadm ist kein Werkzeug für den Alltag. Seit Kubernetes 1.29 trennt kubeadm `admin.conf` von `super-admin.conf`, das in `system:masters` steht und damit an RBAC vorbeigeht. Beide gehören nach der Installation weg von den Nodes und in den Break-Glass-Umschlag.
+
+### OpenBao
+
+Menschen melden sich über die OIDC-Auth-Methode an. Die Rolle verlangt mit `bound_claims` denselben `acr`-Wert, Tokens leben 15 Minuten (`token_ttl=15m`, `token_max_ttl=1h`), und die einzige Policy ist `ops-default`. `ops-default` erlaubt fast nichts: das eigene Token, die eigene Entity. Rechte kommen über interne Identity-Gruppen wie `jit-bao-operator` oder `jit-pve-operator`. Der OpenBao-Granter schreibt deren Mitgliederliste – und zwar vollständig aus allen aktiven Anfragen dieser Rolle abgeleitet, nicht als Hinzufügen und Entfernen einzelner Einträge. Das ist level-based wie jeder Reconciler der Serie: Verliert der Controller ein Event, stimmt die Liste beim nächsten Durchlauf trotzdem. Policies an Identity-Gruppen wertet OpenBao bei jedem Request aus; wer aus der Gruppe fällt, verliert die Rechte sofort, nicht erst mit Ablauf seines Tokens.
+
+Drei Regeln für die heikelsten Dinge:
+
+- **Root-Token nie im Alltag.** Das Token aus `bao operator init` wird nach der Einrichtung widerrufen. Ein neues entsteht nur mit `bao operator generate-root` und einem Quorum der Unseal- oder Recovery-Keys aus Teil 14 – mehrere Personen, an mehreren Orten. Schon der Start dieser Operation ist ein Alarm.
+- **Secrets der Plattform liest kein Mensch.** Den Proxmox-Token unter `secret/iaas/proxmox/*` liest nur `iaas-system/iaas-controller`. Muss ihn doch jemand sehen, verlangt eine Control Group die Freigabe eines zweiten Mitglieds von `secrets`, zusätzlich zur JIT-Anfrage.
+- **Änderungen an Policies und Auth-Rollen** laufen über Git und einen Job mit eigener Workload-Identität. Die Rolle `bao-operator` ist für Diagnose und Notfall, mit zwei Freigaben.
+
+**SSH auf Plattform-Hosts** kommt aus derselben SSH Secrets Engine wie in Teil 9 – aber aus einer **eigenen CA**. Die CA für Kunden aus Teil 9 (`ssh-cell-a`) und die CA für den Betrieb (`ssh-ops-cell-a`) teilen nichts. Kunden-VMs vertrauen nie der Betriebs-CA, Plattform-Hosts nie der Kunden-CA.
+
+```bash
+bao write ssh-ops-cell-a/roles/pve-operator - <<'EOF'
+{
+  "key_type": "ca",
+  "allow_user_certificates": true,
+  "allowed_users": "pve-operator",
+  "default_user": "pve-operator",
+  "key_id_format": "{{token_display_name}}-{{role_name}}",
+  "default_extensions": { "permit-pty": "" },
+  "ttl": "15m",
+  "max_ttl": "1h"
+}
+EOF
+```
+
+Den Pfad `ssh-ops-cell-a/sign/pve-operator` erlaubt nur die Policy der Gruppe `jit-pve-operator`. Auf den Hosts steht der Principal in `/etc/ssh/principals/ops`, `PermitRootLogin` ist für Menschen zu, und `sudo` erlaubt dem Benutzer `ops` eine kurze Liste von Befehlen. Die Key-ID im Log von sshd nennt die Person, das Audit-Log von OpenBao die Signatur.
+
+### Proxmox
+
+Proxmox bekommt einen OpenID-Connect-Realm gegen den Admin-IdP. Benutzer entstehen beim ersten Login (`autocreate`) und haben keine Rechte. Was der Proxmox-Granter bei einer Freigabe tut, sähe auf der Kommandozeile so aus:
+
+```bash
+# Einmalig: eigene Rolle für Wartung – migrieren, ein- und ausschalten, keine Konsole
+pveum role add OpsOperator -privs "VM.Audit VM.Migrate VM.PowerMgmt Sys.Audit"
+
+# Pro Freigabe
+pveum user modify jdoe@ops --expire 1797001200    # Ende der Freigabe, Unix-Sekunden
+pveum acl modify /pool/iaas -user jdoe@ops -role OpsOperator
+```
+
+Zwei Riegel also: Die ACL entfernt der Controller beim Ablauf, und `expire` sperrt den Benutzer auch dann, wenn der Controller das nicht mehr schafft. Die Gruppen-Zuordnung des Realms (`groups-claim`) nutzen wir bewusst nicht für Rechte – sie wäre dauerhaft, also Standing Access.
+
+`OpsOperator` hat kein `VM.Console`: Die Konsole einer Kunden-VM ist Zugriff auf Kundendaten und läuft nur über das Console-Gateway aus Teil 9. Ebenso fehlen `VM.GuestAgent.*`, `VM.Backup` und alles unter `Datastore`.
+
+`root@pam` lässt sich in Proxmox nicht löschen und kann sich laut Dokumentation immer über den PAM-Realm anmelden. Sein Passwort ist lang, zufällig und liegt im Break-Glass-Umschlag. Zwischen den Nodes eines Clusters nutzt Proxmox SSH als root, etwa für Migrationen. Ein `Match Address` in der Konfiguration von sshd beschränkt Logins als root deshalb auf die Adressen der Cluster-Nodes und erlaubt dort nur Schlüssel. Jeder Login von `root@pam` an der Oberfläche oder am API ist ein Alarm in Teil 16.
+
+### Ceph
+
+Der Keyring `client.admin` liegt auf den Monitor-Hosts und nirgends sonst. Menschen bekommen Just-in-Time einen eigenen cephx-Schlüssel, den der Controller anlegt und beim Ablauf mit `ceph auth rm` wieder entfernt:
+
+```bash
+# ceph-auditor: nur lesen
+ceph auth get-or-create client.jit-ar-7k2m mon 'allow r' mgr 'allow r'
+
+# ceph-operator: Wartung von OSDs, ohne Zugriff auf Daten und ohne Benutzerverwaltung
+ceph auth get-or-create client.jit-ar-9q4x \
+    mon 'allow r, allow command "osd set", allow command "osd unset", allow command "osd out", allow command "osd in"' \
+    mgr 'allow r'
+```
+
+Zwei Dinge fehlen absichtlich. Erstens `osd`-Caps: Wer OSDs aus- und einhängt, muss keine Objekte lesen, und ohne `osd`-Caps kann niemand ein RBD-Image eines Kunden exportieren. Zweitens `mon 'allow *'` und alles, was `auth`-Befehle erlaubt. Wer Benutzer anlegen darf, gibt sich jede Cap selbst – das wäre `cluster-admin` durch die Hintertür. Für Arbeiten, die mehr brauchen, etwa das Löschen eines Pools, gibt es die Rolle nicht; das ist ein Change mit eigenem Ablauf.
+
+Der Tresor in Region Ost hat davon nichts: eigener Ceph-Cluster, eigener IdP-Realm, eigener Access-Controller, eigene Freigeber (Teil 14).
+
+### BMC, Switches und Edge
+
+**BMCs** hängen seit Teil 13 in einem eigenen Out-of-Band-Netz, erreichbar nur vom Jump-Host. Der Jump-Host lässt nur SSH-Zertifikate mit dem Principal `bmc-operator` herein, und den gibt es nur Just-in-Time. Auf dem BMC selbst gibt es die üblichen Redfish-Rollen Administrator, Operator und ReadOnly. Wo ein BMC LDAP oder Active Directory unterstützt, melden sich Menschen persönlich an, mit Operator als Höchstem. Wo nicht, gibt es ein Funktionskonto pro Rolle, dessen Passwort in OpenBao liegt, nur über die JIT-Gruppe lesbar ist und nach jeder Freigabe rotiert. Administrator auf dem BMC ist Break-Glass.
+
+**Switches** authentisieren Menschen per TACACS+ (RFC 8907) gegen einen zentralen Server. TACACS+ trennt Authentisierung, Autorisierung einzelner Befehle und Accounting: Jeder Befehl auf einem Switch steht mit Person und Zeit im Log. Die Konfiguration kommt aus Git; Menschen lesen im Alltag. Die **Edge-Gateways** aus Teil 10 sind Linux mit FRR und nftables; ihr Agent holt die Konfiguration per mTLS. Für Menschen gilt dasselbe wie für Proxmox-Hosts: SSH-Zertifikat der Betriebs-CA, Principal `net-operator`, Just-in-Time.
+
+### Git
+
+Wenn Änderungen über Git laufen, ist Git die eigentliche Admin-Konsole. Deshalb: geschützte Branches ohne Force-Push und ohne direkte Commits auf `main`; `CODEOWNERS`, die Security für Rollen-Katalog, Admission Policies und Access-Controller verlangen, dort mit zwei Reviews ohne den Autor; signierte Commits mit Schlüsseln der Admin-Identität. In die Cluster schreibt nur Flux – genau die Ausnahme, die die Sigma-Regel aus Teil 16 kennt. Eine Notfall-Änderung von Hand verlangt, die Kustomization anzuhalten, sonst überschreibt Flux sie. Das Anhalten ist ein Event, auf das das SIEM wartet.
+
+## Kundendaten
+
+### Metadaten ja, Inhalte nein
+
+Der Betrieb braucht Metadaten, um zu arbeiten: Namen, Größen, Zustände, Platzierung, Metriken, Flows, Audit-Einträge. Er braucht im Normalfall keine **Inhalte**: Blöcke eines Volumes, Objekte in einem Bucket, die Ausgabe einer Konsole, den Arbeitsspeicher einer Maschine, die User Data. Die Rollen oben bilden genau diese Grenze ab. Kein Standardrecht öffnet einen Inhalt.
+
+### Zugriff nur mit Zustimmung
+
+Manchmal ist ein Blick hinein nötig: Ein Kunde meldet, seine Maschine bootet nicht, und die Konsole zeigt warum. C5 regelt das in IDM-07. Das Basiskriterium verlangt, den Kunden zu informieren, wenn Mitarbeiter des Anbieters auf seine Daten zugreifen – mit Grund, Zeitpunkt, Dauer, Art und Umfang, spätestens nach 72 Stunden. Das Zusatzkriterium verlangt die **vorherige Zustimmung** einer berechtigten Stelle des Kunden.
+
+Wir bauen das Zusatzkriterium. Große Anbieter haben dasselbe Muster: Microsoft nennt es Customer Lockbox, Google Cloud Access Approval, ergänzt um Access Transparency für die Protokolle.
+
+Der Ablauf hat sechs Schritte:
+
+1. **Anfrage.** Ein SRE stellt eine `AccessRequest` mit Rolle `customer-console`, `scope.project` und `scope.target` gleich der UID der Maschine, Ticket und Grund.
+2. **Vier Augen.** Ein Kollege gibt frei. Die Anfrage geht in `AwaitingCustomer`.
+3. **Der Kunde entscheidet.** Die Public API zeigt die Anfrage unter `GET /v1/organizations/{org}/operator-access-requests`, mit Grund, Ticket, Rolle, Maschine und Dauer. Entscheiden darf, wer in OpenFGA die Relation `can_approve_operator_access` hat – im Modell aus Teil 5 `define can_approve_operator_access: admin`. Die API legt daraufhin eine `AccessApproval` mit `source: Customer` an; die Admission Policy erlaubt das nur ihr.
+4. **Zugang.** Der Controller aktiviert die Freigabe. Der Zugang selbst ist kein Proxmox-Recht, sondern eine Sitzung über das Console-Gateway aus Teil 9, das vor dem Öffnen prüft, ob eine aktive Anfrage für genau diese Maschine und diese Person existiert.
+5. **Aufzeichnung.** Das Gateway zeichnet Sitzungen von Mitarbeitern immer auf, wie in Teil 9 festgelegt.
+6. **Bericht.** Jeder Schritt landet als Event im Audit-Log des Kunden, abrufbar über die Audit-Log-API aus Teil 16 (`GET /v1/organizations/{org}/audit-events`), mit Typen wie `operator.access.requested`, `operator.access.approved`, `operator.session.started` und `operator.session.ended`.
+
+Volumes und Buckets bekommen keinen eigenen Weg für Menschen. Wer den Inhalt eines Volumes braucht, braucht ihn als Beweis, und das ist der Weg über die Quarantäne und den Forensik-Bucket aus Teil 16 – ebenfalls mit Freigabe und Bericht.
+
+### Notfälle
+
+Ist der Kunde nicht erreichbar, während seine Maschine andere angreift, gibt es keine Zustimmung, aber eine Pflicht zu handeln. Dann gilt Break-Glass aus dem nächsten Abschnitt: Alarm im selben Moment, Bericht an den Kunden innerhalb der 72 Stunden aus IDM-07. Oft reicht ohnehin eine Quarantäne aus Teil 16, die keinen Blick in die Maschine braucht.
+
+### Wo das Personal sitzt
+
+Kunden fragen auch, wer von wo auf ihre Daten zugreifen kann. C5 verlangt in PSS-12, dass Kunden die Orte der Verarbeitung und Speicherung vertraglich festlegen können, und nach Auffassung der europäischen Datenschutzbehörden kann schon ein Fernzugriff aus einem Drittland eine Übermittlung im Sinne der DSGVO sein. Rollen, die Kundendaten berühren, bekommen deshalb eine Bedingung an den Standort: Der Admin-IdP setzt einen Claim wie `staff_region` aus dem Arbeitsvertrag, nicht aus der IP-Adresse, und der Katalog erlaubt `customer-console` nur mit `eu`. Ob das für einen Kunden genügt, entscheiden Vertrag und Rechtsabteilung.
+
+## Break-Glass
+
+Es gibt Lagen, in denen Just-in-Time nicht funktioniert: Der IdP ist ausgefallen, der Access-Controller steht, die Zelle ist nach einem Restore im Beobachtungsmodus. Für diese Lagen gibt es zwei Stufen.
+
+**Stufe 1: Break-Glass im System.** Die IdP-Anmeldung funktioniert, aber kein zweiter Mensch ist erreichbar, und es brennt. Eine `AccessRequest` mit `breakGlass: true` aktiviert sofort, ohne Freigabe, für höchstens eine Stunde, und überspringt auch die Zustimmung des Kunden. Sie löst im selben Moment einen `critical`-Alert aus, wie Teil 16 es für jede Nutzung vorsieht, auch für berechtigte. Eine nachträgliche Freigabe durch Security innerhalb von 24 Stunden ist Pflicht.
+
+**Stufe 2: Versiegelte Zugänge.** Wenn die Plattform selbst nicht mehr antwortet, helfen nur Zugänge, die nicht von ihr abhängen:
+
+- `super-admin.conf` jeder Zelle,
+- das Passwort von `root@pam` jedes Proxmox-Clusters,
+- die Administrator-Konten der BMCs,
+- ein lokales Konto auf jedem Switch,
+- die Unseal- oder Recovery-Keys von OpenBao.
+
+Diese Zugänge liegen verschlüsselt und offline, nach Shamir zerlegt und auf mehrere Verwahrer in verschiedenen Teams verteilt – nach demselben Muster wie die Kronjuwelen in Teil 14. Kein Verwahrer erreicht das Quorum allein.
+
+Für beide Stufen gelten dieselben Regeln:
+
+- **Alarm bei Nutzung.** Logins als `root@pam`, Anfragen mit dem Zertifikat aus `super-admin.conf` (Benutzer `kubernetes-super-admin`), Administrator-Logins auf BMCs: Jedes davon ist eine Sigma-Regel mit `level: critical`.
+- **Postmortem.** Jede Nutzung bekommt ein Postmortem: warum, was wurde getan, warum reichte Just-in-Time nicht.
+- **Rotation.** Ein geöffneter Umschlag ist verbraucht. Danach wird der Zugang erneuert, neu zerlegt und neu verteilt.
+- **Übungen.** Zweimal im Jahr in der Staging-Zelle, als Game Day wie in Teil 12. Ein Verwahrer, der seinen Teil nicht findet, fällt bei der Übung auf und nicht im Ernstfall.
+
+## Admin-Identitäten
+
+Alles oben setzt voraus, dass hinter `oidc:jdoe` wirklich jdoe sitzt.
+
+- **Getrennte Admin-Konten** in einem eigenen Realm des IdP (`ops`), ohne Föderation mit dem Firmenverzeichnis. Das Konto für E-Mail und Chat ist nicht das Konto für die Plattform.
+- **Phishing-resistente MFA.** FIDO2/WebAuthn mit Hardware-Schlüssel, zwei Schlüssel pro Person, kein TOTP, keine SMS, kein Push. NIST SP 800-63B-4 verlangt für AAL3 phishing-resistente Authenticators mit nicht exportierbarem Schlüssel; C5 verlangt in IDM-09 mindestens zwei Faktoren für den Zugang zur Produktion. Über den `acr`-Wert prüfen API-Server und OpenBao das selbst.
+- **Privileged Access Workstations.** Admin-Zugriffe kommen von eigenen, verwalteten Geräten ohne private Nutzung und ohne Mail-Client. Der Jump-Host verlangt per mTLS ein Gerätezertifikat, das nur diese Geräte haben.
+- **Kurze Sitzungen.** OIDC-Tokens und SSH-Zertifikate leben 15 Minuten, ein Refresh höchstens einen Arbeitstag.
+- **Access Reviews.** Vierteljährlich bestätigen Teamleitungen jede Gruppenmitgliedschaft im Realm `ops`. C5 verlangt in IDM-05 jährliche Reviews, für privilegierte Rechte halbjährliche. Die abgeschlossenen `AccessRequest`-Objekte zeigen, wer eine Rolle wie oft gebraucht hat. Wer sie nie braucht, braucht sie nicht.
+- **Joiner, Mover, Leaver.** Das HR-System ist die Quelle, der IdP folgt per SCIM. Wer geht oder wechselt, verliert Gruppen am selben Tag; C5 lässt für privilegierte Rechte höchstens 48 Stunden zu. Bei Verwahrern heißt ein Leaver auch: das Break-Glass-Geheimnis neu zerlegen.
+- **Hintergrundprüfungen** verlangt C5 in HR-01 im Rahmen des geltenden Rechts. Was in Deutschland zulässig ist und wie weit Aufzeichnungen von Mitarbeitern mitbestimmungspflichtig sind, klären Rechtsabteilung und Betriebsrat.
+
+## Audit
+
+Jeder Schritt hinterlässt Spuren, und alle landen im Audit-Archiv aus Teil 7, auf einem Cluster mit getrennter Administration: das Kubernetes-Audit-Log mit dem Ersteller jeder `AccessRequest` und `AccessApproval` und jeder Aktion unter `oidc:…`, Events und Status der Anfragen, das Audit-Log von OpenBao mit Logins, Gruppenänderungen und SSH-Signaturen, sshd und auditd auf den Hosts, das Proxmox-Journal, das Accounting von TACACS+ und die Sitzungen des Console-Gateways.
+
+Der Schlüssel über alle Systeme ist das Paar aus Person und Zeitfenster: Jede Aktion eines Menschen muss in ein aktives Fenster einer `AccessRequest` mit Ticket fallen. Was [Teil 16](/blog/cloud-auf-kubernetes-bauen-security-operations) daraus erkennt, folgt direkt:
+
+- eine schreibende Aktion eines Menschen ohne passende aktive Anfrage,
+- eine RoleBinding oder ClusterRoleBinding auf einen Menschen ohne das Label `access.example.cloud/request`,
+- eine Bindung, die ihr `expires-at` um mehr als zehn Minuten überlebt hat – dann steht der Reaper,
+- jede Nutzung von Break-Glass, `generate-root`, `root@pam` oder `kubernetes-super-admin`,
+- ein Login ohne `acr` gleich `phrh`, etwa über einen vergessenen zweiten Weg,
+- eine angehaltene Flux-Kustomization.
+
+Für Kunden ist derselbe Datenstrom die Grundlage des Berichts nach IDM-07: Gefiltert auf ihre Organisation, erscheinen Anfrage, Zustimmung, Sitzung und Ende in ihrer Audit-Log-API.
+
+## Grenzen
+
+- **Root bleibt Root.** Wer mit Break-Glass Root auf einem Hypervisor ist, kann den Speicher jeder Maschine dort lesen und die Logs des Hosts fälschen, bevor sie ihn verlassen. Kontrollen machen das sichtbar und unwahrscheinlicher, nicht unmöglich. Gegen den Betreiber selbst schützt nur Confidential Computing, mit den Grenzen aus Teil 13.
+- **Offene Sitzungen überdauern Freigaben.** Ein SSH-Zertifikat wird nur beim Login geprüft, ein abgelaufener Proxmox-Benutzer beendet laut Dokumentation laufende Terminal-Sitzungen nicht. Beim Ablauf beendet der Controller deshalb aktiv Sitzungen: Er beendet die Sitzungen des Benutzers auf den Hosts, etwa mit `loginctl terminate-user`, und schließt sie im Console-Gateway. Das ist Code, der getestet werden muss.
+- **User Data sind Inhalt.** Teil 9 legt die User Data in `spec.access.userData` der `VirtualMachine`. Wer Maschinen lesen darf, liest damit auch sie – RBAC kennt keine Felder. Sauber wird es erst, wenn User Data in eine eigene Ressource wandern, die `platform-read` nicht umfasst. Bis dahin ist der Lesezugriff auf `virtualmachines` eine Ausnahme vom Grundsatz „Metadaten ja, Inhalte nein“, und sie gehört so dokumentiert.
+- **Der Access-Controller ist ein Kronjuwel.** Wer ihn übernimmt, stellt sich selbst Zugänge aus. Seine Rechte sind eng, sein Code geht durch zwei Reviews, aber er bleibt ein Ziel. Er bekommt dieselbe Behandlung wie OpenBao: eigener Namespace, keine Menschen mit `exec`, eigene Regeln im SIEM.
+- **Freigaben ermüden.** Wer am Tag zwanzig Anfragen freigibt, liest irgendwann nicht mehr. Gut geschnittene Rollen und automatisierte Routinefälle helfen mehr als eine dritte Freigabe.
+- **Kleine Teams.** Vier Augen setzen zwei Menschen voraus. In einer Nacht mit einer Person in Bereitschaft bleibt Break-Glass Stufe 1 – mit Alarm, nachträglicher Freigabe und der Überwachung, die OIS-04 für diesen Fall vorsieht.
+- **Organisation schlägt Technik.** Ein Controller kann keine Hintergrundprüfung ersetzen, keinen Betriebsrat einbinden und keine Kultur schaffen, in der jemand eine Freigabe verweigert.
+
+## Compliance
+
+| Maßnahme | ISO/IEC 27001:2022, Anhang A | BSI C5:2020 |
+| --- | --- | --- |
+| Rollen mit unvereinbaren Kombinationen, Freigeber ≠ Antragsteller, getrennte Administration von Tresor und Archiv | 5.3 Aufgabentrennung | OIS-04, IDM-01 |
+| Persönliche Admin-Konten in eigenem Realm, Lebenszyklus aus dem HR-System | 5.16 Identitätsmanagement | IDM-02, IDM-04 |
+| Standardmäßig nur lesen, Rollen-Katalog in Git, Admission Policies auch für Admins | 5.15 Zugangssteuerung, 8.3 Informationszugangsbeschränkung | IDM-01 |
+| Just-in-Time mit Vier-Augen-Freigabe, höchstens vier Stunden, Ablauf in jedem System | 8.2 Privilegierte Zugangsrechte, 5.18 Zugangsrechte | IDM-06 |
+| Vierteljährliche Access Reviews aus IdP und abgeschlossenen Anfragen | 5.18 | IDM-05 |
+| FIDO2 mit `acr` gleich `phrh`, kurze Sitzungen, Privileged Access Workstations | 8.5 Sichere Authentifizierung, 8.1 Endpunktgeräte des Benutzers | IDM-09 |
+| Kundendaten nur mit Zustimmung des Kunden, Aufzeichnung, Bericht über die Audit-Log-API | 8.3, 8.15 Protokollierung | IDM-07, PSS-04 |
+| Break-Glass versiegelt, Quorum, Rotation nach Nutzung, Übungen | 8.2, 5.17 Informationen zur Authentifizierung | IDM-06, IDM-08 |
+| Jede Aktion eines Menschen einer Anfrage mit Ticket zugeordnet, Erkennung im SIEM | 8.15, 8.16 Überwachung von Aktivitäten | IDM-06, OPS-15 |
+| Standort des Personals als Bedingung im Rollen-Katalog | – | PSS-12 |
+| Hintergrundprüfung und Ende der Beschäftigung | 6.1 Sicherheitsüberprüfung, 6.5 Verantwortlichkeiten bei Beendigung oder Änderung der Beschäftigung | HR-01, HR-05 |
+
+Drei Anmerkungen zu C5:2020. IDM-06 verlangt, dass privilegierte Rechte personalisiert und zeitlich begrenzt sind und dass ihre Nutzung protokolliert und automatisch auf Missbrauch überwacht wird – Just-in-Time deckt den ersten Teil, Teil 16 den zweiten. IDM-07 erfüllt dieser Entwurf im Zusatzkriterium, der vorherigen Zustimmung; das Basiskriterium, die Information innerhalb von 72 Stunden, bleibt für Break-Glass nötig. Und OIS-04 verlangt dort, wo Trennung nicht geht, Überwachung als Ausgleich. Mit C5:2026 ändern sich die Nummern, nicht die Maßnahmen.
+
+## Wie es weitergeht
+
+Der Betrieb hat jetzt Regeln, die die Technik durchsetzt: Im Alltag wird gelesen, geschrieben wird über Git und Controller, und jedes Recht darüber hinaus entsteht für eine Aufgabe, eine Zeit und mit einer zweiten Unterschrift. Kundendaten öffnet nur, wem der Kunde zugestimmt hat. Bleibt die Frage, wer merkt, wenn jemand diese Regeln umgeht – oder wenn ein Angreifer sie gar nicht erst braucht.
+
+- **[Teil 16](/blog/cloud-auf-kubernetes-bauen-security-operations)** schließt die Serie mit Security Operations: Erkennung auf Hosts, im Netz und zur Laufzeit, ein SIEM mit Regeln in Git – darunter die Regeln für die Zugänge aus diesem Teil –, Missbrauch aus Kunden-VMs, Reaktion über den Controller, Forensik, KI und die Pflichten aus NIS2.

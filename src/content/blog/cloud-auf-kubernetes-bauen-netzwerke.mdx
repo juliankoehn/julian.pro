@@ -20,6 +20,8 @@ updated: 2026-12-16
 ---
 
 import SdnMapping from "../../components/diagrams/sdn-mapping.astro";
+import NetworkPhysical from "../../components/diagrams/network-physical.astro";
+import NetworkLogical from "../../components/diagrams/network-logical.astro";
 
 In [Teil 1](/blog/cloud-auf-kubernetes-bauen-control-plane) haben wir die Control Plane gebaut, in [Teil 2](/blog/cloud-auf-kubernetes-bauen-hypervisor-driver) einen Proxmox-Adapter, der Maschinen klont, anpasst und abbaut. Eine Frage blieb dabei offen: In welchem Netz hängen diese Maschinen? Die Spec aus Teil 1 hat zwar ein Feld `networkRef`, aber nichts dahinter. Und die Rolle des Controllers enthält schon `SDN.Use` und `VM.Config.Network` – benutzt hat sie bisher niemand.
 
@@ -633,6 +635,49 @@ Dieser Teil nutzt Proxmox SDN mit EVPN-Zonen – für einen Proof of Concept gen
 Der Umzug selbst geschieht dann pro VPC. Die Fabric legt VRF und VNIs mit denselben Werten an, die Proxmox schon verwendet. Weil Proxmox EVPN über BGP mit FRR spricht, kann die Fabric für die Dauer des Umzugs per BGP mit den Proxmox-Hosts peeren: Beide Seiten kennen dieselben VNIs und dieselben MAC-Adressen. Dann wechseln die Proxmox-Hosts für dieses Netz von der EVPN-Zone auf die VLAN-Übergabe an den Leaf, und der Proxmox-SDN-Adapter baut die alte Zone ab. Die Maschinen behalten Adresse, MAC und Gateway. Ob das Peering mit der eigenen Fabric so funktioniert, hängt vom Hersteller ab und gehört in einen Test, bevor man es für Kunden plant.
 
 Für Maschinen gilt das nicht in gleicher Weise: Zwischen Hypervisoren gibt es keine Live-Migration. Eine Maschine von Proxmox nach VMware zu bewegen heißt, ihre Disks zu konvertieren und sie neu zu starten. Das Netz kann plattformübergreifend sein – die Maschine bleibt auf ihrer Plattform, bis jemand sie bewusst umzieht.
+
+## Der Netzplan einer Zelle
+
+Bis hierher ging es um das, was der Controller tut. Wer eine Zelle aufbaut, braucht zusätzlich einen Netzplan, und den zeichnen Netzwerk-Architekten in mindestens zwei Sichten: die **physische Topologie** beantwortet, was ausfällt, wenn ein Kabel, ein Switch oder ein Rack ausfällt. Das **logische Netz** beantwortet, wie ein Paket von A nach B kommt und wo es eine Grenze überschreitet. Welche Zonen miteinander sprechen dürfen, zeigt [Teil 4](/blog/cloud-auf-kubernetes-bauen-zero-trust) als Flussmatrix.
+
+Alle Werte in diesem Abschnitt sind ein Beispiel aus Dokumentationsbereichen: IPv4 aus RFC 5737, IPv6 aus RFC 3849, öffentliche AS-Nummern aus RFC 5398 und private aus RFC 6996. Die Muster sind die, die in echten Fabrics üblich sind.
+
+### Physische Topologie
+
+<NetworkPhysical lang="de" />
+
+- **Spine-Leaf mit eBGP.** Zwei Spines, je ein Leaf-Paar pro Rack. Jedes Leaf hängt an beiden Spines. Im Underlay spricht jedes Gerät eBGP mit eigener privater AS-Nummer, das Muster aus RFC 7938. Die Sessions laufen „unnumbered“ über IPv6-Link-Local-Adressen (RFC 8950), es gibt also keine Transfernetze zu planen.
+- **Server an zwei Leaves.** Jeder Server hängt mit 2×25G per LACP an beiden Leaves seines Racks. Die Fabric macht daraus mit EVPN-Multihoming (ESI-LAG) einen logischen Anschluss; fällt ein Leaf aus, läuft der Server mit halber Bandbreite weiter.
+- **Storage auf eigenen Switches.** Ceph-Replikation erzeugt Lastspitzen, die Kundenverkehr nicht ausbremsen sollen, und ein Fehler in der Fabric soll nicht gleichzeitig alle Volumes treffen. Proxmox- und Ceph-Nodes haben deshalb 2×100G zu einem eigenen Switch-Paar mit MTU 9000. Das passt zu [Teil 8](/blog/cloud-auf-kubernetes-bauen-block-storage), wo Ceph vom Hypervisor getrennt wurde.
+- **Out-of-Band auf eigenen Switches.** Die BMCs der Server haben einen eigenen 1G-Switch pro Rack. Wer einen BMC übernimmt, übernimmt den Server samt Firmware. Das OOB-Netz ist deshalb in keine VRF geroutet und nur über das Zugangsgateway aus [Teil 15](/blog/cloud-auf-kubernetes-bauen-operator-access) erreichbar.
+- **Rack A ist anders.** Management-Cluster, Plattform-Dienste und Security-Nodes stehen getrennt von den Compute-Racks. Ein Kunde, der aus seiner VM ausbricht, steht damit auf einem Host, auf dem keine Plattform-Komponente läuft.
+
+### Logisches Netz: VRFs, VNIs und Adressen
+
+<NetworkLogical lang="de" />
+
+Über die Fabric laufen drei Arten von VRFs: `public` für alles, was aus dem Internet erreichbar ist, `mgmt` für die Steuerung und eine VRF pro VPC. Jede VRF ist eine eigene Routing-Tabelle auf jedem Leaf. Deshalb dürfen sich Präfixe überschneiden: Kunde A und Kunde B können beide `10.20.1.0/24` verwenden, und sogar das Management-Netz `10.20.0.0/24` stört sie nicht.
+
+| Bereich | Wert | Woher |
+| --- | --- | --- |
+| Öffentliche AS-Nummer | AS64500 | RIR, hier Dokumentations-AS |
+| Upstreams und IXP | AS64501, AS64502, AS64510 | Verträge |
+| Öffentliches IPv4 | `203.0.113.0/24`, `198.51.100.0/24` | RIR |
+| Öffentliches IPv6 | `2001:db8:100::/40` für Region West | RIR |
+| Spines, Leaf-Paare, Edge | AS4200000100, AS42000011xx, AS4200000200 | privat, 4 Byte |
+| Loopbacks und VTEPs | `10.255.0.0/24` | IPAM |
+| VRF `public` | L3VNI 900001 | IPAM |
+| VRF `mgmt` | L3VNI 900002, `10.20.0.0/24` | IPAM |
+| VRF pro VPC | L3VNI aus 910000–999999 | IPAM, vergeben vom Controller |
+| Network in einer VPC | L2VNI aus 100000–899999, Gateway = erste Adresse | IPAM, CIDR vom Kunden |
+| Storage | `10.30.0.0/24` (VLAN 30), `10.31.0.0/24` (VLAN 31) | IPAM |
+| Out-of-Band | `10.99.0.0/22` | IPAM |
+
+Drei Regeln halten diesen Plan zusammen:
+
+1. **Route-Leaking gibt es nur an der Edge.** Die Edge-Gateways sind Mitglied jeder VRF. Dort werden Public IPs per 1:1-NAT auf die VM übersetzt, NAT-Gateways machen SNAT, und IPv6 wird geroutet, wie in [Teil 10](/blog/cloud-auf-kubernetes-bauen-connectivity) beschrieben. Kein Leaf und kein Hypervisor leitet Routen von einer VRF in eine andere.
+2. **`mgmt` tauscht mit niemandem Routen.** Die Edge leitet aus dem Internet nur Port 443 an den Ingress der Public API weiter. Eine Kunden-VM hat keinen Pfad ins Management-Netz, auch nicht über die Edge.
+3. **Jede Kennung kommt aus dem IPAM.** VNIs, Route Targets, Gateways und Präfixe stehen in NetBox, bevor eine Fabric sie kennt. Das ist dieselbe Regel wie beim Umzug vom Proof of Concept auf die eigene Fabric weiter oben.
 
 ## Mikrosegmentierung mit der Proxmox-Firewall
 

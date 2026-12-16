@@ -20,6 +20,8 @@ updated: 2026-12-16
 ---
 
 import SdnMapping from "../../components/diagrams/sdn-mapping.astro";
+import NetworkPhysical from "../../components/diagrams/network-physical.astro";
+import NetworkLogical from "../../components/diagrams/network-logical.astro";
 
 In [part 1](/blog/kubernetes-controller-golang) we built the control plane, in [part 2](/blog/building-a-cloud-on-kubernetes-hypervisor-driver) a Proxmox adapter that clones, adjusts and tears down machines. One question stayed open: which network do these machines live in? The spec from part 1 does have a field `networkRef`, but nothing behind it. And the controller's role already contains `SDN.Use` and `VM.Config.Network` – nobody has used them so far.
 
@@ -633,6 +635,49 @@ This part uses Proxmox SDN with EVPN zones – exactly right for a proof of conc
 The move itself then happens per VPC. The fabric creates the VRF and VNIs with the same values Proxmox already uses. Because Proxmox speaks EVPN via BGP with FRR, the fabric can peer with the Proxmox hosts over BGP for the duration of the move: both sides know the same VNIs and the same MAC addresses. Then the Proxmox hosts switch this network from the EVPN zone to the VLAN handoff to the leaf, and the Proxmox SDN adapter removes the old zone. The machines keep their address, MAC and gateway. Whether peering with your own fabric works like this depends on the vendor and belongs in a test before you plan it for customers.
 
 Machines are a different matter: there is no live migration between hypervisors. Moving a machine from Proxmox to VMware means converting its disks and restarting it. The network can span platforms – the machine stays on its platform until someone deliberately moves it.
+
+## The network plan of a cell
+
+So far this part has been about what the controller does. Anyone building a cell also needs a network plan, and network architects draw it in at least two views: the **physical topology** answers what fails when a cable, a switch or a rack fails. The **logical network** answers how a packet gets from A to B and where it crosses a boundary. Which zones may talk to each other is shown in [part 4](/blog/building-a-cloud-on-kubernetes-zero-trust) as a flow matrix.
+
+All values in this section are an example from documentation ranges: IPv4 from RFC 5737, IPv6 from RFC 3849, public AS numbers from RFC 5398 and private ones from RFC 6996. The patterns are the ones common in real fabrics.
+
+### Physical topology
+
+<NetworkPhysical lang="en" />
+
+- **Spine-leaf with eBGP.** Two spines, one leaf pair per rack. Every leaf is attached to both spines. In the underlay every device speaks eBGP with a private AS number of its own, the pattern from RFC 7938. The sessions run "unnumbered" over IPv6 link-local addresses (RFC 8950), so there are no transfer networks to plan.
+- **Servers on two leaves.** Every server attaches with 2×25G LACP to both leaves of its rack. The fabric turns that into one logical attachment with EVPN multihoming (ESI-LAG); if a leaf fails, the server keeps running at half the bandwidth.
+- **Storage on switches of its own.** Ceph replication creates load peaks that should not slow down customer traffic, and a fault in the fabric should not hit all volumes at the same time. Proxmox and Ceph nodes therefore have 2×100G to a switch pair of its own with MTU 9000. That matches [part 8](/blog/building-a-cloud-on-kubernetes-block-storage), where Ceph was separated from the hypervisor.
+- **Out-of-band on switches of its own.** The servers' BMCs have a 1G switch per rack. Whoever takes over a BMC takes over the server including its firmware. The OOB network is therefore not routed into any VRF and is reachable only through the access gateway from [part 15](/blog/building-a-cloud-on-kubernetes-operator-access).
+- **Rack A is different.** The management cluster, platform services and security nodes stand apart from the compute racks. A customer who breaks out of a VM lands on a host where no platform component runs.
+
+### Logical network: VRFs, VNIs and addresses
+
+<NetworkLogical lang="en" />
+
+Three kinds of VRFs run over the fabric: `public` for everything reachable from the internet, `mgmt` for control and one VRF per VPC. Every VRF is a routing table of its own on every leaf. That is why prefixes may overlap: customer A and customer B can both use `10.20.1.0/24`, and even the management network `10.20.0.0/24` does not get in their way.
+
+| Range | Value | Source |
+| --- | --- | --- |
+| Public AS number | AS64500 | RIR, here a documentation AS |
+| Upstreams and IXP | AS64501, AS64502, AS64510 | Contracts |
+| Public IPv4 | `203.0.113.0/24`, `198.51.100.0/24` | RIR |
+| Public IPv6 | `2001:db8:100::/40` for region West | RIR |
+| Spines, leaf pairs, edge | AS4200000100, AS42000011xx, AS4200000200 | Private, 4 bytes |
+| Loopbacks and VTEPs | `10.255.0.0/24` | IPAM |
+| VRF `public` | L3VNI 900001 | IPAM |
+| VRF `mgmt` | L3VNI 900002, `10.20.0.0/24` | IPAM |
+| VRF per VPC | L3VNI from 910000–999999 | IPAM, allocated by the controller |
+| Network in a VPC | L2VNI from 100000–899999, gateway = first address | IPAM, CIDR from the customer |
+| Storage | `10.30.0.0/24` (VLAN 30), `10.31.0.0/24` (VLAN 31) | IPAM |
+| Out-of-band | `10.99.0.0/22` | IPAM |
+
+Three rules hold this plan together:
+
+1. **Route leaking happens only at the edge.** The edge gateways are members of every VRF. There, public IPs are translated to the VM with 1:1 NAT, NAT gateways do SNAT, and IPv6 is routed, as described in [part 10](/blog/building-a-cloud-on-kubernetes-connectivity). No leaf and no hypervisor leaks routes from one VRF into another.
+2. **`mgmt` exchanges routes with no one.** From the internet, the edge forwards only port 443 to the ingress of the public API. A customer VM has no path into the management network, not even through the edge.
+3. **Every identifier comes from the IPAM.** VNIs, route targets, gateways and prefixes are in NetBox before any fabric knows them. It is the same rule as for the move from the proof of concept to the own fabric above.
 
 ## Micro-segmentation with the Proxmox firewall
 

@@ -87,9 +87,10 @@ That gives the complete list. It is exhaustive: whatever is not listed here, the
 | `api.example.cloud/request-fingerprint` | Annotation | Public API | VirtualMachine | Idempotency (part 5) |
 | `trace.example.cloud/traceparent` | Annotation | Public API | VPC, Network, VirtualMachine | Correlation hint (part 7) |
 | `compute.example.cloud/restart-policy` | Annotation | Conversion webhook | VirtualMachine, only in `v1alpha1` | Round trip of `restartPolicy` (part 12) |
+| `ops.example.cloud/recovery-decision` | Annotation | Admin tool (its ServiceAccount only) | any platform resource | Decision after a restore: `recreate`, `discard` or `ignore` (part 14) |
 | `compute.example.cloud/cleanup` | Finalizer | IaaS controller | VirtualMachine | Teardown in Proxmox (part 1) |
 | `compute.example.cloud/network-cleanup` | Finalizer | IaaS controller | Network | Teardown of the VNet (part 3) |
-| `metering.example.cloud/flush` | Finalizer | Meter | VirtualMachine, Volume, PublicIP, NATGateway, LoadBalancer | Last usage events (part 5) |
+| `metering.example.cloud/flush` | Finalizer | Meter | VirtualMachine, Volume, PublicIP, NATGateway, LoadBalancer, VolumeBackup | Last usage events (part 5) |
 | `compute.example.cloud/volume-cleanup` | Finalizer | IaaS controller | Volume | Teardown in the Ceph cluster, secure deletion (part 8) |
 | `compute.example.cloud/snapshot-cleanup` | Finalizer | IaaS controller | Snapshot | Teardown of the Ceph snapshot (part 8) |
 | `compute.example.cloud/image-cleanup` | Finalizer | IaaS controller | Image | Teardown of the image (part 8) |
@@ -98,6 +99,11 @@ That gives the complete list. It is exhaustive: whatever is not listed here, the
 | `compute.example.cloud/loadbalancer-cleanup` | Finalizer | IaaS controller | LoadBalancer | Teardown of the load balancer instances (part 10) |
 | `dns.example.cloud/cleanup` | Finalizer | DNS controller | DNSZone, DNSRecord | Teardown in PowerDNS (part 10) |
 | `objectstorage.example.cloud/cleanup` | Finalizer | Object storage controller | Bucket, AccessKey | Teardown in the RADOS Gateway (part 11) |
+| `backup.example.cloud/cleanup` | Finalizer | Backup controller | BackupPolicy, VolumeBackup | Teardown of the backup in the vault (part 14) |
+| `security.example.cloud/evidence` | Finalizer | Quarantine controller | Quarantine | Release evidence only once the WORM archive has confirmed it (part 16) |
+| `access.example.cloud/revoke` | Finalizer | Access controller | AccessRequest | Revoke rights in Kubernetes, OpenBao, Proxmox and Ceph before the request disappears (part 15) |
+| `access.example.cloud/request` | Label | Access controller | RoleBinding, ClusterRoleBinding | Which request created a just-in-time binding (part 15) |
+| `access.example.cloud/expires-at` | Annotation | Access controller | RoleBinding, ClusterRoleBinding | Expiry after which an independent reaper deletes the binding (part 15) |
 
 Two rows need an explanation. `app.kubernetes.io/managed-by` and `app.kubernetes.io/part-of` are among Kubernetes' recommended labels. They state which tool manages an object and which larger application it belongs to. For tenant objects that is the public API; the platform's own deployments carry them anyway, like the `app.kubernetes.io/name` from part 4.
 
@@ -158,12 +164,16 @@ spec:
       - apiGroups: ["dns.example.cloud"]
         apiVersions: ["*"]
         operations: ["CREATE", "UPDATE"]
-        resources: ["dnszones", "dnsrecords"]
+        resources: ["dnszones", "dnsrecords", "healthchecks"]
+      - apiGroups: ["backup.example.cloud"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["backuppolicies", "volumebackups"]
   matchConditions:
     # Namespaces only if they are tenant namespaces or are about to be marked as such.
     - name: tenant-scope
       expression: >-
-        request.resource.group in ['compute.example.cloud', 'objectstorage.example.cloud', 'dns.example.cloud'] ||
+        request.resource.group in ['compute.example.cloud', 'objectstorage.example.cloud', 'dns.example.cloud', 'backup.example.cloud'] ||
         object.metadata.name.startsWith('p-') ||
         object.?metadata.labels['tenant.example.cloud/project'].hasValue()
     # Platform images (part 8) belong to no tenant.
@@ -217,7 +227,7 @@ A few details that hold the policy together:
 
 As a side effect, the policy closes a gap from part 4. The rule `vm-spec-from-public-api` there lets the controller update as long as the spec stays the same – it needs that for finalizers and `ownerReferences`. That would have allowed it to change labels too. Not any more: it may still maintain finalizers and `ownerReferences`, but not tenant labels.
 
-And admins? Even `cluster-admin` can no longer change a tenant label. That is intentional. Whoever must do it anyway, for example after a bug in the API, deletes the binding, corrects the label and recreates the binding. All three steps are in the audit log, and `Audit` in the `validationActions` additionally records every rejected change.
+And admins? Even `cluster-admin` can no longer change a tenant label. That is intentional. If it has to happen anyway, for example after a bug in the API, there are only two ways: through Git and Flux, or with break-glass access from [part 15](/blog/building-a-cloud-on-kubernetes-operator-access). The binding is deleted, the label corrected and the binding recreated. All three steps are in the audit log, and `Audit` in the `validationActions` additionally records every rejected change.
 
 That makes the difference from part 2 clear. Annotations such as the trace context remain freely changeable because nothing depends on them. Tenant labels are admission-protected: exactly one writer, exactly once, consistent with the namespace. Only that makes them a reliable statement about ownership. Evidence of what happened in the hypervisor still belongs in the status – written by whoever observed, not by whoever ordered.
 
@@ -267,6 +277,11 @@ const (
 	FinalizerNATCleanup      = "compute.example.cloud/natgateway-cleanup"   // part 10
 	FinalizerLBCleanup       = "compute.example.cloud/loadbalancer-cleanup" // part 10
 	FinalizerDNSCleanup      = "dns.example.cloud/cleanup"                  // part 10
+	FinalizerBackupCleanup   = "backup.example.cloud/cleanup"               // part 14
+	FinalizerEvidence        = "security.example.cloud/evidence"            // part 16
+	FinalizerAccessRevoke    = "access.example.cloud/revoke"                // part 15
+	LabelAccessRequest       = "access.example.cloud/request"               // part 15
+	AnnotationAccessExpires  = "access.example.cloud/expires-at"            // part 15
 	FinalizerObjectCleanup   = "objectstorage.example.cloud/cleanup"    // part 11
 )
 

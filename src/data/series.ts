@@ -107,6 +107,34 @@ export const series: Series[] = [
                     en: "Day 2 operations: upgrades, scaling and failures",
                 },
             },
+            {
+                part: 13,
+                title: {
+                    de: "Hardening: vom Proof of Concept zum professionellen Betrieb",
+                    en: "Hardening: from proof of concept to professional operations",
+                },
+            },
+            {
+                part: 14,
+                title: {
+                    de: "Backup und Wiederherstellung",
+                    en: "Backup and recovery",
+                },
+            },
+            {
+                part: 15,
+                title: {
+                    de: "Betriebszugriff: was Admins dürfen und was nicht",
+                    en: "Operator access: what admins may and may not do",
+                },
+            },
+            {
+                part: 16,
+                title: {
+                    de: "Security Operations: erkennen und reagieren",
+                    en: "Security operations: detect and respond",
+                },
+            },
         ],
     },
 ];

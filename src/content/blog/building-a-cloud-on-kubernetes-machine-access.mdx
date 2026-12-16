@@ -259,7 +259,7 @@ So the controller splits the platform configuration into three tiers:
 2. **In `meta-data` and `network-config`**: SSH keys, hostname, address and gateway. The user data cannot switch these files off, only override them later.
 3. **In the vendor data**: everything that is a sensible default but that the platform does not depend on, such as mirrors, time zone or the current CA list.
 
-Many providers go one step further and put an init step or agent of their own into the image, which runs independently of cloud-init and maintains the platform configuration after the first boot as well. That also removes a limit of cloud-init: vendor data only acts on first boot, while an agent can roll out a new CA later. But it is a piece of software in every customer VM that has to be maintained, signed and updated, and it only works in the platform's images. For the PoC the three tiers are enough; the agent is the way forward once they are not.
+Many providers go one step further and put an init step or agent of their own into the image, which runs independently of cloud-init and maintains the platform configuration after the first boot as well. That also removes a limit of cloud-init: vendor data only acts on first boot, while an agent can roll out a new CA later. But it is a piece of software in every customer VM that has to be maintained, signed and updated, and it only works in the platform's images. For the PoC the three tiers are enough; the agent is the way forward once they are not. [Part 13](/blog/building-a-cloud-on-kubernetes-hardening) shows what it looks like.
 
 Customers' own images (part 8) have neither tier 1 nor an agent. For them the platform only guarantees what is in `meta-data` and `network-config` – that belongs in the service description.
 
@@ -277,21 +277,13 @@ That results in five rules:
 
 ## A metadata service?
 
-AWS, Azure, GCP and OpenStack offer an **instance metadata service** at `169.254.169.254`. The machine asks it over HTTP for its identity, its keys, its user data and often for short-lived credentials for the cloud API.
-
-The original version at AWS answered every `GET` request from the machine. A web application with a **server-side request forgery**, through which an attacker makes the server fetch a URL, thereby became a path to the instance's credentials – at Capital One in 2019 with the data of more than 100 million customers. IMDSv2 is the answer:
-
-- A session token via `PUT /latest/api/token`, with its lifetime in the header `X-aws-ec2-metadata-token-ttl-seconds` (up to six hours), has to accompany every further request. Most SSRF flaws only allow `GET` without custom headers.
-- The response has a low IP TTL (hop limit) and does not make it past another router.
-- The service rejects token requests carrying `X-Forwarded-For`: a forwarding reverse proxy gives itself away.
-
-Our proof of concept has **no** metadata service. The seed is enough for booting. It only becomes necessary once machines are to receive short-lived credentials, for example for object storage from [part 11](/blog/building-a-cloud-on-kubernetes-object-storage). Three rules then apply: it runs locally on each hypervisor host and identifies the machine by its tap device, never by its source address, which the guest is free to choose. It requires IMDSv2-style tokens from day one, without a fallback. And it serves nothing that is not in the seed anyway.
+AWS, Azure, GCP and OpenStack offer an **instance metadata service** at `169.254.169.254`: the machine asks it for its identity, its keys and often for short-lived credentials. Our proof of concept has **none**; the seed is enough to start with. A metadata service is a rewarding target for attackers, and [part 13](/blog/building-a-cloud-on-kubernetes-hardening) shows how to build one properly, on the step from PoC to professional operations.
 
 ## The emergency console
 
 ### What Proxmox offers
 
-SSH assumes that network, sshd and firewall in the guest work. For when they do not, the customer needs a way in that bypasses the network: the console. Proxmox has three endpoints for it, all requiring `VM.Console` on `/vms/{vmid}`:
+SSH only works as long as the network, sshd and the firewall inside the machine are running correctly. If customers lock themselves out, say with a wrong firewall rule, the only way back is access that does not go through the machine's network: the console. It shows the VM's screen and keyboard, as if you were sitting in front of it. Proxmox has three endpoints for it, all requiring `VM.Console` on `/vms/{vmid}`:
 
 | Call | Purpose |
 | --- | --- |
@@ -507,7 +499,7 @@ A certificate is valid for 15 minutes; whoever leaves the project gets no new on
 - **Console means close to root.** The serial console shows the boot process, and with GRUB access one can set `init=/bin/sh`. Whoever has `can_console` can take over the machine. That is why the permission is a relation of its own and not part of `viewer`.
 - **User data is not confidential.** The rules above prevent mistakes, not intent. Whoever writes secrets into user data has them lying around in plain text in several places.
 - **Certificates and sessions.** The certificate is only checked at login; an open SSH session outlives its expiry. Whoever must end access immediately needs an additional way into the guest or at the network boundary.
-- **CA rotation.** `vendor-data` only takes effect on first boot. A new CA does not reach running machines by itself. `TrustedUserCAKeys` can hold several keys; rotation therefore needs a long lead time with both CAs or a tool in the guest that updates the file.
+- **CA rotation.** `vendor-data` only takes effect on first boot. A new CA does not reach running machines by itself. `TrustedUserCAKeys` can hold several keys; rotation therefore needs a long lead time with both CAs or a tool in the guest that updates the file – the platform agent from [part 13](/blog/building-a-cloud-on-kubernetes-hardening).
 - **Windows.** For Windows guests, Proxmox defaults to ConfigDrive2, the format Cloudbase-Init expects. The adapter needs a second seed format for it, and passwords only go through the agent in plain text there.
 
 ## Compliance

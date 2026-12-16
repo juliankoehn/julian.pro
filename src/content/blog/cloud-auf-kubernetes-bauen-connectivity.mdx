@@ -311,6 +311,16 @@ Die Referenzarchitektur ist OpenStack [Designate](https://docs.openstack.org/des
 
 Knot DNS als Primary wäre die Alternative für Teams, die DNSSEC-Automatik höher gewichten als eine HTTP-API; der Adapter spräche dann den Control-Socket. Hinter dem Port bleibt das revidierbar.
 
+### Und warum nicht CoreDNS?
+
+CoreDNS läuft ohnehin in jedem Cluster und kann auch autoritativ antworten: Das `file`-Plugin liest Zonendateien, `dnssec` signiert Antworten, `transfer` gibt Zonen per AXFR weiter. Naheliegend wäre deshalb, es auch für Kundenzonen zu nehmen. Drei Dinge sprechen dagegen:
+
+- **Keine API für Zonen.** CoreDNS bekommt seine Zonen über das Corefile, Zonendateien oder Plugins. Der Controller müsste Dateien schreiben und Reloads auslösen, statt einen Record-Satz per API atomar zu ersetzen.
+- **DNSSEC ohne Schlüsselverwaltung.** Das `dnssec`-Plugin signiert mit den Schlüsseln, die man ihm gibt. Erzeugen, Rollover und die Abstimmung mit der Parent-Zone blieben vollständig beim Controller.
+- **Gebaut für Service Discovery.** CoreDNS ist für die Namen im Cluster gemacht. Hunderttausende Kundenzonen mit Verteilung über Catalog Zones sind nicht sein Einsatzgebiet.
+
+Eine echte Alternative wäre ein eigenes CoreDNS-Plugin, das `DNSRecord`-Ressourcen direkt aus Kubernetes liest, so wie das `kubernetes`-Plugin Services liest. Elegant, aber dann läge jeder einzelne Record als Objekt in etcd – bei vielen Kunden zu viele für die Größenordnung aus Teil 1 –, und ein öffentlicher Nameserver hinge direkt an der Control Plane. Deshalb bleibt CoreDNS das Cluster-DNS, und Kundenzonen bekommen eigene Server.
+
 ### DNSZone und DNSRecord
 
 DNS bekommt eine eigene API-Gruppe, `dns.example.cloud/v1alpha1`, und einen eigenen Controller mit eigenem ServiceAccount und eigenem OpenBao-Pfad – dieselbe Begründung wie für Object Storage in Teil 11.
@@ -409,6 +419,64 @@ Private Zonen haben ein Problem, das öffentliche nicht haben: Zwei Kunden dürf
 Im Proof of Concept wählen wir den einfacheren Weg: **ein Resolver pro VPC.** Auf den Edge-Gateways läuft pro VPC ein Unbound in einem eigenen Network Namespace an der VRF der VPC – ähnlich wie Neutron dnsmasq pro Netz betreibt. Jede VPC erreicht ihn unter derselben Adresse aus einem Bereich, den die API für VPCs sperrt; die Adresse kommt per cloud-init in die Maschine. Private Zonen liegen als `auth-zone` darin: Der DNS-Controller schreibt die Zonendatei und ruft `unbound-control auth_zone_reload` auf. Alles andere löst Unbound rekursiv auf, mit DNSSEC-Validierung.
 
 Ein Nebeneffekt zählt für die Isolation: Es gibt keinen geteilten Cache, auch keinen Timing-Kanal zwischen VPCs. Der Preis ist ein Prozess pro VPC. Eine gemeinsame Flotte mit Views ist der Weg, wenn die Zahl der VPCs es verlangt und Views stabil sind.
+
+### DNS als Dienst: der Weg zu Route 53
+
+Mit `DNSZone` und `DNSRecord` ist der Kern dessen da, was AWS als Route 53 anbietet: Hosted Zones über eine API, DNSSEC, private Zonen pro VPC und Anycast-Nameserver. Über das Gerüst aus [Teil 11](/blog/cloud-auf-kubernetes-bauen-object-storage) wird daraus ein PaaS-Dienst wie Object Storage. Route 53 kann aber mehr, und nicht alles davon passt gleich gut zu unserer Architektur.
+
+**Health Checks und Failover.** „Zeig auf B, wenn A nicht antwortet“ ist das, wofür die meisten Kunden einen DNS-Dienst mit Health Checks wollen. Es gibt zwei Wege:
+
+- **Dynamische Records im Nameserver.** PowerDNS kann mit [LUA-Records](https://doc.powerdns.com/authoritative/lua-records/) Ziele selbst prüfen und nur erreichbare ausliefern. Das funktioniert aber nur, wo PowerDNS selbst antwortet. Unsere öffentlichen Knot-Secondaries bekommen per Zonentransfer statische Daten, keine Logik.
+- **Health Checker plus Controller.** Ein eigener Dienst prüft die Ziele von mehreren Standorten aus und schreibt das Ergebnis in den Status einer Ressource. Der DNS-Controller schreibt daraufhin das RRset um. Das ist das Muster der ganzen Serie: Der Desired State steht in Kubernetes, der Controller gleicht ab, die Secondaries bleiben dumm und schnell.
+
+Wir nehmen den zweiten Weg. Der Preis ist Zeit: Nach dem Umschreiben halten Resolver die alte Antwort bis zum Ende der TTL. Wer Failover will, wählt eine kurze TTL, und die API erlaubt sie nur für Records mit Health Check.
+
+```yaml
+apiVersion: dns.example.cloud/v1alpha1
+kind: HealthCheck
+metadata:
+  name: hc-shop
+  namespace: p-7f3k2m
+spec:
+  target:
+    address: 203.0.113.7
+    port: 443
+    protocol: HTTPS
+    path: /healthz
+  intervalSeconds: 30
+  failureThreshold: 3
+  # Ein Ziel gilt erst als down, wenn die Mehrheit der Standorte es so sieht.
+  locations: [fra1, ber1, ams1]
+---
+apiVersion: dns.example.cloud/v1alpha1
+kind: DNSRecord
+metadata:
+  name: shop-www-a
+  namespace: p-7f3k2m
+spec:
+  zoneRef: shop-example-com
+  name: www
+  type: A
+  ttl: 60
+  failover:
+    primary:
+      values: [203.0.113.7]
+      healthCheckRef: hc-shop
+    secondary:
+      values: [198.51.100.9]
+```
+
+Zwei Regeln machen das robust. Erstens entscheidet eine Mehrheit der Standorte, nicht ein einzelner Prüfer; sonst schaltet ein Netzproblem zwischen Prüfer und Ziel die Antwort für alle um. Zweitens gilt **fail open**: Sind beide Ziele down oder liefern die Prüfer keine Ergebnisse, bleibt der Primary im RRset. Eine leere Antwort wäre für den Kunden schlimmer als ein vielleicht kaputtes Ziel.
+
+**Alias-Records.** Ein Name, der auf einen Load Balancer oder einen Bucket der Plattform zeigt, auch an der Zonenspitze, wo ein CNAME verboten ist. Statt `values` nennt der Record eine Ressource, etwa `aliasRef: {kind: LoadBalancer, name: lb-shop}`. Der Controller liest deren Adressen aus dem Status und schreibt A- und AAAA-Records. Ändert sich die Adresse, zieht der Record nach. Das passt so gut zu unserem Modell, dass es der erste Ausbau wäre.
+
+**Routing nach Gewicht, Latenz oder Standort.** Gewichtete Antworten gehen mit dem Controller-Weg: Er verteilt die Werte nach Gewicht auf mehrere Antworten. Latenz und Standort sind etwas anderes, denn dann hängt die Antwort davon ab, wer fragt. Das geht nicht mehr mit statischen Zonen auf den Secondaries, sondern nur mit dynamischen Antworten an der Kante, etwa GeoIP-Funktionen in Knot DNS oder dnsdist. Das ist ein eigener, größerer Ausbau, mit eigenen Fragen zu Datenqualität und Caching.
+
+**Resolver-Endpunkte für hybride Netze.** Kunden mit Firmennetz wollen Anfragen zwischen VPC und eigenem DNS weiterleiten. Der Unbound pro VPC kann das bereits; als Dienst fehlen nur eine Ressource für Forwarding-Regeln und eine Adresse in der VPC, die das Firmennetz erreicht.
+
+**Domain-Registrierung.** Route 53 ist auch Registrar. Dafür braucht es eine Akkreditierung bei ICANN oder einen Reseller-Vertrag mit einem Registrar, dazu Prozesse für Whois-Daten, Transfers und Streitfälle. Das ist vor allem Vertrag und Betrieb, kaum Technik, und gehört nicht in diese Serie.
+
+Die Reihenfolge ergibt sich daraus: Alias-Records, dann Health Checks mit Failover, dann gewichtetes Routing. Latenz- und Standort-Routing und Registrierung sind eigene Projekte.
 
 ## Ports und Adapter
 

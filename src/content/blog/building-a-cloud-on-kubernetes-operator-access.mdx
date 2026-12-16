@@ -1,0 +1,573 @@
+---
+language: en
+translationKey: cloud-on-kubernetes-15
+series:
+  id: cloud-on-kubernetes
+  part: 15
+title: "Building a cloud on Kubernetes, part 15: Operator access – what admins may and may not do"
+description: "What the operations team of a cloud may and may not do: roles with separation of duties, no standing rights in production, just-in-time access through an AccessRequest resource with four-eyes approval, short-lived credentials for Kubernetes, OpenBao, Proxmox, Ceph and BMCs, customer data only with the customer's consent, and a break-glass that nobody uses unnoticed."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+  - security
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes logo"
+date: 2026-12-11
+updated: 2026-12-16
+---
+
+import OperatorAccess from "../../components/diagrams/operator-access.astro";
+
+[Part 14](/blog/building-a-cloud-on-kubernetes-backup) built a backup vault that the production admins cannot delete. The sentence behind it was an uncomfortable one: the platform has to protect itself against its own people too – against mistakes, against stolen credentials, against an insider.
+
+So far the series has secured two groups of identities. [Part 4](/blog/building-a-cloud-on-kubernetes-zero-trust) gave machines and services a workload identity: SPIFFE, mTLS, RBAC with least privilege, admission policies. [Part 5](/blog/building-a-cloud-on-kubernetes-public-api) secured customers: OIDC, OpenFGA, quotas. A third group remained open, and it is the most powerful one: the people who run the platform. Part 4 spared them one sentence – a jump host with MFA. That is not enough.
+
+This part answers a simple question: What is our operations team allowed to do at all? Where may admins go, where not, for how long, and who notices?
+
+## The most powerful identities
+
+A platform engineer with `cluster-admin` in a cell, `root@pam` on the Proxmox hosts and Ceph's admin keyring can do everything the series has painstakingly restricted. They can delete the admission policy from part 4, export a customer's volume, open the console of any machine and read the controller's Proxmox token. No attacker needs to find a vulnerability if they have this person's credentials.
+
+Three things make such rights dangerous: mistakes like a `kubectl delete` in the wrong context, stolen credentials – phishing the operations team is the cheapest way into a cloud – and insiders who use legitimate rights for something that is not their job. The same thing helps against all three: rights that do not exist in the normal case, that only come into being for one task and a limited time, and that someone else has approved.
+
+## Principles
+
+Five rules carry this part:
+
+1. **Least privilege.** Every role gets the rights for its task, not for the neighbouring team's task.
+2. **No standing access in production.** In the normal case people may read: metrics, logs, status. Writing, `exec`, console and root exist only just-in-time.
+3. **Separation of duties.** Whoever requests does not approve. Whoever administers production does not administer the vault or the audit archive.
+4. **Changes through Git, API and controllers, not through shells.** The desired state lives in Git or in custom resources. A shell on a host is a tool for diagnosis and emergencies, not for everyday work.
+5. **Every access is attributable.** Personal accounts, no shared `admin`, and for every access a who, what, why and a ticket in the audit archive from [part 7](/blog/building-a-cloud-on-kubernetes-observability).
+
+Rule 4 is the least comfortable one. It follows from the series: a controller corrects drift, GitOps overwrites manual changes. Whoever needs no shell in normal operation cannot lose one either.
+
+## Roles and separation of duties
+
+### Who may do what
+
+Roles describe tasks, not people. One person can hold several roles as long as they are not incompatible.
+
+| Role | Without approval | With just-in-time approval | Never |
+| --- | --- | --- | --- |
+| Platform operations / SRE | Read metrics, logs, status of all platform namespaces, custom resources | `exec` into platform pods, rollouts, `NodeMaintenance`, Proxmox maintenance, SSH to hosts | Customer data without consent, vault, deleting the audit archive |
+| Network | Read fabric and edge configuration, flows | SSH to switches and edge gateways, changes outside Git in an emergency | Customer VMs, OpenBao |
+| Storage | Ceph status, dashboard read-only | Maintenance of OSDs and hosts | Reading customers' volumes or objects, vault |
+| Secrets / PKI | Read OpenBao's audit log | Change policies, auth roles, CAs | Generate a root token alone, customer data |
+| Security / SOC | All logs, SIEM, findings | Quarantine through `soc-responder` (part 16) | Change platform configuration, delete the audit archive |
+| Customer support | A customer's metadata through the admin tool, tickets | – | Kubernetes, Proxmox, consoles |
+| Forensics | – | Evidence bucket from part 16, with four-eyes approval | Change production, cases against themselves |
+| Vault admins | Vault in region East | Restores with four-eyes approval (part 14) | Admin of production |
+| Break-glass custodians | – | Shares of sealed credentials, only in a quorum | Open a credential alone |
+
+Customer support has no technical rights; it sees what the admin tool from part 6 shows and escalates to operations. And consoles of customer VMs are missing from the operations row's "with approval" column, because they need a second approval: the customer's.
+
+### Incompatible combinations
+
+Some roles exclude each other, because one person holding both could bypass a control:
+
+- **Production admin and vault admin.** Otherwise the same person deletes original and copy – the rule from part 14.
+- **Production admin and admin of the audit archive or SIEM.** Otherwise someone manages their own traces – the rule from part 7.
+- **Requester and approver.** Enforced technically, see below.
+- **Author and reviewer** of a change to roles, policies or the access controller itself.
+- **Forensics and the subject of a case.** Whoever is being investigated does not see the evidence.
+- **Two shares of the same break-glass secret.** A quorum one person reaches alone is not a quorum.
+
+Where separation is not possible organisationally – a small team, a night with only one person on call – C5 requires monitoring as compensation in OIS-04. That is exactly what the rules from [part 16](/blog/building-a-cloud-on-kubernetes-security-operations) are for.
+
+The assignment of people to roles lives in the identity provider as groups, the incompatible pairs as a rule next to them. A job checks every night whether a person is in two mutually exclusive groups and reports it as a finding. The vault goes further: it has an identity realm of its own. Whoever has no account there cannot get one by changing a group in region West.
+
+## Just-in-time instead of standing access
+
+A right that does not exist cannot be stolen. Just-in-time means: a person requests a right for a task and a limited time, a second person approves, a controller issues short-lived credentials and takes them away when the time is up. The platform has known this pattern since part 1 – the object was just called `VirtualMachine` so far.
+
+<OperatorAccess lang="en" />
+
+### The AccessRequest resource
+
+A request is a custom resource in a group of its own, `access.example.cloud/v1alpha1`. In every cell it lives in the namespace `access-system`:
+
+```go
+package v1alpha1 // access.example.cloud/v1alpha1
+
+// AccessRequestSpec describes who wants to do what, where, for how long and why.
+// Immutable after creation: a different request is a new request.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(self.breakGlass) || !self.breakGlass || duration(self.duration) <= duration('1h')",message="break-glass for at most 1h"
+type AccessRequestSpec struct {
+	// User name as the API server sees it, e.g. "oidc:jdoe".
+	// The admission policy checks that it is the creator.
+	Requester string `json:"requester"`
+
+	// Role from the catalogue, e.g. k8s-debug, pve-operator, customer-console.
+	Role string `json:"role"`
+
+	Scope AccessScope `json:"scope"`
+
+	// +kubebuilder:validation:MinLength=20
+	Reason string `json:"reason"`
+
+	// No approval without a ticket.
+	// +kubebuilder:validation:Pattern=`^(OPS|INC|SEC)-[0-9]{4}-[0-9]{4,6}$`
+	Ticket string `json:"ticket"`
+
+	// +kubebuilder:validation:XValidation:rule="duration(self) <= duration('4h')",message="at most 4h"
+	Duration metav1.Duration `json:"duration"`
+
+	// Emergency without prior approval, see break-glass.
+	// +optional
+	BreakGlass bool `json:"breakGlass,omitempty"`
+}
+
+type AccessScope struct {
+	Cell string `json:"cell"`
+	// +kubebuilder:validation:Enum=Kubernetes;OpenBao;Proxmox;Ceph;BMC;Network;Tenant
+	System string `json:"system"`
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+	// Project ID, as soon as customer data is involved.
+	// +optional
+	Project string `json:"project,omitempty"`
+	// UID of a machine, volume or bucket.
+	// +optional
+	Target string `json:"target,omitempty"`
+}
+
+// AccessApprovalSpec is a decision about exactly one request.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
+type AccessApprovalSpec struct {
+	RequestRef string `json:"requestRef"`
+	// Who decides. For Peer the creator, for Customer the customer's user.
+	Approver string `json:"approver"`
+	// The approver's groups, checked against the request by the admission policy.
+	// +optional
+	ApproverGroups []string `json:"approverGroups,omitempty"`
+	// +kubebuilder:validation:Enum=Peer;Customer
+	Source string `json:"source"`
+	// +kubebuilder:validation:Enum=Approve;Deny
+	Decision string `json:"decision"`
+}
+```
+
+The approval is an object of its own and not a field in the status. The reason is simple: Kubernetes RBAC knows no fields. Whoever may change a request's status could approve themselves. A separate `AccessApproval` resource, on the other hand, can be granted to a group of approvers through RBAC, and its creator is in the audit log.
+
+The duration is limited to four hours. Whoever needs longer files a new request, and someone looks again. The status records what happened: `Phase` (`Pending`, `AwaitingCustomer`, `Active`, `Expired`, `Denied`, `Revoked`), `expiresAt`, the approvers and a list of the credentials issued.
+
+### Who may request and who may approve
+
+A ValidatingAdmissionPolicy enforces three rules in the API server, without a webhook, following the pattern from part 4: the requester is the creator. Only members of a matching group may request a role. And approvals are signed by their creator – customer approvals come only from the public API.
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: access-requests
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["access.example.cloud"]
+        apiVersions: ["*"]
+        operations: ["CREATE"]
+        resources: ["accessrequests", "accessapprovals"]
+  variables:
+    - name: isRequest
+      expression: "request.resource.resource == 'accessrequests'"
+    - name: isPublicAPI
+      expression: "request.userInfo.username == 'system:serviceaccount:iaas-api:public-api'"
+    - name: groups
+      expression: "request.userInfo.?groups.orValue([])"
+    # Role → groups in the identity provider that may request it
+    - name: requestable
+      expression: >-
+        {'k8s-debug': ['oidc:sre'], 'pve-operator': ['oidc:sre'],
+         'ceph-operator': ['oidc:storage'], 'net-operator': ['oidc:network'],
+         'bao-operator': ['oidc:secrets'], 'customer-console': ['oidc:sre']}
+  validations:
+    - expression: "!variables.isRequest || object.spec.requester == request.userInfo.username"
+      message: "the requester must be the creator"
+    - expression: >-
+        !variables.isRequest || (object.spec.role in variables.requestable &&
+        variables.requestable[object.spec.role].exists(g, g in variables.groups))
+      messageExpression: "'role ' + object.spec.role + ' cannot be requested by ' + request.userInfo.username"
+    - expression: >-
+        variables.isRequest ||
+        (object.spec.source == 'Customer' ? variables.isPublicAPI :
+          object.spec.approver == request.userInfo.username &&
+          object.spec.?approverGroups.orValue([]).all(g, g in variables.groups))
+      message: "peer approvals are signed by their creator, customer approvals come from the public API"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: access-requests
+spec:
+  policyName: access-requests
+  validationActions: [Deny, Audit]
+```
+
+The policy only sees the one object, not the request an approval points to. Whether approver and requester are different people, and whether the approver's groups fit the role, is therefore checked by the controller. The policy makes sure it can rely on `approver` and `approverGroups`. No human gets `update` on either resource; immutability is additionally enforced by the CEL rule in the CRD.
+
+### The controller
+
+The access controller is an ordinary reconciler in the style of the series. It evaluates approvals, issues credentials and schedules its next run for the expiry time:
+
+```go
+func (r *AccessRequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var ar accessv1alpha1.AccessRequest
+	if err := r.Get(ctx, req.NamespacedName, &ar); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	// Deleting means: revoke early. The finalizer holds the object until everything is gone.
+	if !ar.DeletionTimestamp.IsZero() {
+		return r.revokeAll(ctx, &ar)
+	}
+	if controllerutil.AddFinalizer(&ar, meta.FinalizerAccessRevoke) {
+		return ctrl.Result{}, r.Update(ctx, &ar)
+	}
+	if ar.Status.Terminal() {
+		return ctrl.Result{}, nil // Expired, Denied, Revoked: never issue again
+	}
+	role, ok := r.Catalog[ar.Spec.Role]
+	if !ok {
+		return r.finish(ctx, &ar, accessv1alpha1.PhaseDenied, "UnknownRole")
+	}
+
+	// Expired? Then revoke first, nothing else matters.
+	now := r.Clock.Now()
+	if ar.Status.ExpiresAt != nil && !now.Before(ar.Status.ExpiresAt.Time) {
+		if err := r.revokeGrants(ctx, &ar); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.finish(ctx, &ar, accessv1alpha1.PhaseExpired, "DurationElapsed")
+	}
+
+	approvals, err := r.approvalsFor(ctx, &ar)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	d := decide(&ar, role, approvals)
+	switch {
+	case d.Denied:
+		return r.finish(ctx, &ar, accessv1alpha1.PhaseDenied, "Denied")
+	case !d.PeerApproved && !ar.Spec.BreakGlass:
+		return r.setPhase(ctx, &ar, accessv1alpha1.PhasePending, "AwaitingPeer")
+	case role.CustomerData && !d.CustomerApproved && !ar.Spec.BreakGlass:
+		// Ask the customer exactly once; the public API shows it to them.
+		if err := r.Customers.RequestApproval(ctx, &ar); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.setPhase(ctx, &ar, accessv1alpha1.PhaseAwaitingCustomer, "AwaitingCustomer")
+	}
+
+	// The clock starts at activation, not at the request.
+	if ar.Status.ExpiresAt == nil {
+		until := metav1.NewTime(now.Add(ar.Spec.Duration.Duration))
+		ar.Status.ActiveFrom, ar.Status.ExpiresAt = &metav1.Time{Time: now}, &until
+		ar.Status.ApprovedBy = d.Approvers
+	}
+	for _, sys := range role.Systems {
+		rec, err := r.Granters[sys].Grant(ctx, &ar, role, ar.Status.ExpiresAt.Time)
+		if err != nil {
+			return ctrl.Result{}, r.fail(ctx, &ar, "GrantFailed", err)
+		}
+		ar.Status.RecordGrant(rec) // idempotent: same credential, same entry
+	}
+	r.Recorder.Eventf(&ar, nil, corev1.EventTypeNormal, "AccessActive", "Grant",
+		"%s for %s until %s (%s)", ar.Spec.Role, ar.Spec.Requester,
+		ar.Status.ExpiresAt.UTC().Format(time.RFC3339), ar.Spec.Ticket)
+	ar.Status.Phase = accessv1alpha1.PhaseActive
+	return ctrl.Result{RequeueAfter: time.Until(ar.Status.ExpiresAt.Time)}, r.Status().Update(ctx, &ar)
+}
+```
+
+The actual rule lives in `decide`. It is small and therefore easy to test:
+
+```go
+// decide evaluates approvals. Self-approvals never count, a Deny always wins.
+func decide(ar *accessv1alpha1.AccessRequest, role Role, approvals []accessv1alpha1.AccessApproval) decision {
+	var d decision
+	peers := map[string]bool{}
+	for _, a := range approvals {
+		if a.Spec.Approver == ar.Spec.Requester {
+			continue
+		}
+		if a.Spec.Decision == accessv1alpha1.DecisionDeny {
+			d.Denied = true
+			continue
+		}
+		switch a.Spec.Source {
+		case accessv1alpha1.SourcePeer:
+			if role.MayApprove(a.Spec.ApproverGroups) {
+				peers[a.Spec.Approver] = true
+			}
+		case accessv1alpha1.SourceCustomer:
+			d.CustomerApproved = true
+		}
+	}
+	d.PeerApproved = len(peers) >= role.Approvals // usually 1, 2 for OpenBao policies
+	d.Approvers = slices.Sorted(maps.Keys(peers))
+	return d
+}
+```
+
+Three properties make the controller trustworthy – or not:
+
+- **It is itself the most powerful account.** It may create RoleBindings, change OpenBao groups, set Proxmox ACLs. Its rights are therefore as narrow as possible: in Kubernetes it gets `bind` only with `resourceNames` on the catalogue's ClusterRoles. Kubernetes only allows creating a binding if the creator holds the role's permissions itself or has `bind` on exactly that role – so nothing beyond the catalogue is possible.
+- **Catalogue and code change only through Git**, with two reviews and security as CODEOWNER. The catalogue is a file from which the ClusterRoles, the map in the admission policy and the OpenBao policies are generated.
+- **Expiry does not depend on it alone.** If the controller is down, credentials still expire: OpenBao tokens and SSH certificates through their TTL, Proxmox users through `expire`. For RBAC bindings, which know no expiry date, an independent reaper cleans up every five minutes: it deletes every binding with the label `access.example.cloud/request` whose annotation `access.example.cloud/expires-at` lies in the past.
+
+### One granter per system
+
+Like the hypervisors in part 2, the target systems sit behind a port. Each adapter issues credentials in exactly one system and takes them away again:
+
+```go
+// Granter issues credentials in exactly one system. Grant is idempotent:
+// the same request yields the same credential, even after a restart.
+type Granter interface {
+	Grant(ctx context.Context, ar *accessv1alpha1.AccessRequest, role Role, until time.Time) (accessv1alpha1.GrantRecord, error)
+	Revoke(ctx context.Context, g accessv1alpha1.GrantRecord) error
+}
+```
+
+For Kubernetes this is a RoleBinding `jit-<request name>` in the target namespace, pointing to the role's ClusterRole and the requester's user, with the label `access.example.cloud/request` and the annotation `access.example.cloud/expires-at`. The RoleBinding deliberately has no `ownerReference` to the request: the request lives in `access-system`, the binding in the target namespace, and Kubernetes does not allow owners across namespaces. Removal is therefore handled by the finalizer `access.example.cloud/revoke` and the reaper. The other adapters follow in the sections on the layers.
+
+### What already exists
+
+Building it yourself is not the only way:
+
+- **[Teleport](https://goteleport.com/)** provides access requests with approval, short-lived certificates for SSH and Kubernetes and session recording as a product. Since version 16 the Community Edition has been under a commercial licence that limits free use to companies with fewer than 100 employees and less than ten million dollars in annual revenue; the core source code is under AGPLv3.
+- **HashiCorp Boundary** brokers sessions to targets without users seeing credentials. Like the other HashiCorp products it has been under the Business Source License since 2023.
+- **OpenBao** gained **control groups** with version 2.7 (September 2026): a `control_group` block in an ACL policy requires approval by members of an identity group for specific paths, with self-approval off by default. OpenBao does not send notifications for this. For individual, particularly sensitive paths that is a good addition – for Proxmox, Ceph and BMCs it is not enough.
+- **Kubernetes** itself knows no bindings with an expiry date. **Constrained impersonation**, beta and enabled by default since 1.36, does limit what a service may do on behalf of a user. That fits an admin portal acting for people.
+
+We build the controller ourselves because a request here connects four worlds – Kubernetes, OpenBao, Proxmox and a customer's consent through the public API – and because the series already has all the tools for exactly this pattern. For SSH sessions and their recording, an access proxy like Teleport may still be the better choice.
+
+## Layer by layer
+
+### Kubernetes
+
+**People sign in through OIDC, never with certificates.** Client certificates cannot be revoked in Kubernetes. Structured authentication configuration has been GA since Kubernetes 1.34; with it the API server checks tokens from the admin IdP and can put additional conditions on claims:
+
+```yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthenticationConfiguration
+jwt:
+  - issuer:
+      url: https://id.ops.example.cloud/realms/ops
+      audiences: ["kubernetes-cell-a"]
+    claimValidationRules:
+      # Only sign-ins with a phishing-resistant, hardware-bound factor
+      - expression: "claims.acr == 'phrh'"
+        message: "phishing-resistant hardware authenticator required"
+    claimMappings:
+      username:
+        expression: "'oidc:' + claims.preferred_username"
+      groups:
+        expression: "claims.groups.map(g, 'oidc:' + g)"
+```
+
+`phrh` comes from the OpenID Connect EAP ACR Values specification and stands for a phishing-resistant sign-in with a hardware-protected key. The IdP must only set the value after a sign-in with a FIDO2 security key; whether and how it does that is a matter of its configuration.
+
+**No `cluster-admin` for people.** The group `oidc:sre` permanently gets a ClusterRole `platform-read`: read in the platform namespaces, no secrets, no `pods/exec`, no `nodes/proxy`. `nodes/proxy` is missing on purpose, because the path through the kubelet can also lead into containers. Since Kubernetes 1.35, `exec` over websockets also requires `create` on `pods/exec` rather than just `get` – old roles that relied on the opposite should be checked.
+
+Just-in-time adds three ClusterRoles, always as a RoleBinding into a namespace: `platform-operate` (restart deployments, create `NodeMaintenance`), `platform-debug` (`create` on `pods/exec` and `pods/portforward`) and `platform-secrets` (read secrets, with a separate approval by security). A ClusterRoleBinding is only created for roles without a namespace, such as reading nodes.
+
+The admission policies from parts 4 and 6 keep applying to everyone: a JIT role cannot change tenant labels or create a `VirtualMachine` either. Part 6 said an admin could delete the policy's binding, correct things and create it again. More precisely: only Flux may do that, through a commit in Git, or a break-glass credential – and both stand out.
+
+kubeadm's admin kubeconfig is not an everyday tool. Since Kubernetes 1.29, kubeadm separates `admin.conf` from `super-admin.conf`, which is in `system:masters` and thus bypasses RBAC. Both belong off the nodes after installation and into the break-glass envelope.
+
+### OpenBao
+
+People sign in through the OIDC auth method. The role requires the same `acr` value through `bound_claims`, tokens live 15 minutes (`token_ttl=15m`, `token_max_ttl=1h`), and the only policy is `ops-default`. `ops-default` allows almost nothing: the own token, the own entity. Rights come through internal identity groups such as `jit-bao-operator` or `jit-pve-operator`. The OpenBao granter writes their member list – derived completely from all active requests for that role, not as adding and removing individual entries. That is level-based like every reconciler in the series: if the controller misses an event, the list is still right on the next run. OpenBao evaluates policies on identity groups on every request; whoever drops out of the group loses the rights immediately, not when their token expires.
+
+Three rules for the most sensitive things:
+
+- **Never a root token in everyday work.** The token from `bao operator init` is revoked after setup. A new one is only created with `bao operator generate-root` and a quorum of the unseal or recovery keys from part 14 – several people, in several places. Merely starting this operation is an alert.
+- **No person reads the platform's secrets.** The Proxmox token under `secret/iaas/proxmox/*` is read only by `iaas-system/iaas-controller`. If someone does have to see it, a control group requires the approval of a second member of `secrets`, in addition to the JIT request.
+- **Changes to policies and auth roles** go through Git and a job with a workload identity of its own. The `bao-operator` role is for diagnosis and emergencies, with two approvals.
+
+**SSH to platform hosts** comes from the same SSH secrets engine as in part 9 – but from a **separate CA**. The customer CA from part 9 (`ssh-cell-a`) and the operations CA (`ssh-ops-cell-a`) share nothing. Customer VMs never trust the operations CA, platform hosts never trust the customer CA.
+
+```bash
+bao write ssh-ops-cell-a/roles/pve-operator - <<'EOF'
+{
+  "key_type": "ca",
+  "allow_user_certificates": true,
+  "allowed_users": "pve-operator",
+  "default_user": "pve-operator",
+  "key_id_format": "{{token_display_name}}-{{role_name}}",
+  "default_extensions": { "permit-pty": "" },
+  "ttl": "15m",
+  "max_ttl": "1h"
+}
+EOF
+```
+
+Only the policy of the group `jit-pve-operator` allows the path `ssh-ops-cell-a/sign/pve-operator`. On the hosts the principal is listed in `/etc/ssh/principals/ops`, `PermitRootLogin` is closed for people, and `sudo` allows the user `ops` a short list of commands. The key ID in sshd's log names the person, OpenBao's audit log the signature.
+
+### Proxmox
+
+Proxmox gets an OpenID Connect realm against the admin IdP. Users are created on first login (`autocreate`) and have no rights. What the Proxmox granter does for an approval would look like this on the command line:
+
+```bash
+# Once: a role of its own for maintenance – migrate, power on and off, no console
+pveum role add OpsOperator -privs "VM.Audit VM.Migrate VM.PowerMgmt Sys.Audit"
+
+# Per approval
+pveum user modify jdoe@ops --expire 1797001200    # end of the approval, Unix seconds
+pveum acl modify /pool/iaas -user jdoe@ops -role OpsOperator
+```
+
+So there are two locks: the controller removes the ACL on expiry, and `expire` locks the user even if the controller no longer manages to. We deliberately do not use the realm's group mapping (`groups-claim`) for rights – it would be permanent, that is, standing access.
+
+`OpsOperator` has no `VM.Console`: the console of a customer VM is access to customer data and runs only through the console gateway from part 9. Likewise `VM.GuestAgent.*`, `VM.Backup` and everything under `Datastore` are missing.
+
+`root@pam` cannot be deleted in Proxmox and, according to the documentation, can always log in through the PAM realm. Its password is long, random and sits in the break-glass envelope. Between the nodes of a cluster, Proxmox uses SSH as root, for example for migrations. A `Match Address` in sshd's configuration therefore limits root logins to the addresses of the cluster nodes and allows only keys there. Every login of `root@pam` in the UI or at the API is an alert in part 16.
+
+### Ceph
+
+The `client.admin` keyring lives on the monitor hosts and nowhere else. Just-in-time, people get a cephx key of their own, which the controller creates and removes again with `ceph auth rm` on expiry:
+
+```bash
+# ceph-auditor: read only
+ceph auth get-or-create client.jit-ar-7k2m mon 'allow r' mgr 'allow r'
+
+# ceph-operator: OSD maintenance, without access to data and without user management
+ceph auth get-or-create client.jit-ar-9q4x \
+    mon 'allow r, allow command "osd set", allow command "osd unset", allow command "osd out", allow command "osd in"' \
+    mgr 'allow r'
+```
+
+Two things are missing on purpose. First, `osd` caps: whoever takes OSDs out and in does not need to read objects, and without `osd` caps nobody can export a customer's RBD image. Second, `mon 'allow *'` and anything that allows `auth` commands. Whoever may create users gives themselves any cap – that would be `cluster-admin` through the back door. For work that needs more, such as deleting a pool, the role does not exist; that is a change with its own process.
+
+None of this reaches the vault in region East: its own Ceph cluster, its own IdP realm, its own access controller, its own approvers (part 14).
+
+### BMCs, switches and the edge
+
+**BMCs** have been in their own out-of-band network since part 13, reachable only from the jump host. The jump host only lets in SSH certificates with the principal `bmc-operator`, and that exists only just-in-time. On the BMC itself there are the usual Redfish roles Administrator, Operator and ReadOnly. Where a BMC supports LDAP or Active Directory, people sign in personally, with Operator as the highest role. Where not, there is one functional account per role whose password lives in OpenBao, is readable only through the JIT group and is rotated after every approval. Administrator on the BMC is break-glass.
+
+**Switches** authenticate people via TACACS+ (RFC 8907) against a central server. TACACS+ separates authentication, authorisation of individual commands and accounting: every command on a switch is logged with person and time. The configuration comes from Git; in everyday work people read. The **edge gateways** from part 10 are Linux with FRR and nftables; their agent fetches the configuration over mTLS. For people the same applies as for Proxmox hosts: an SSH certificate from the operations CA, principal `net-operator`, just-in-time.
+
+### Git
+
+If changes go through Git, Git is the actual admin console. Hence: protected branches without force pushes and without direct commits to `main`; `CODEOWNERS` that require security for the role catalogue, admission policies and the access controller, with two reviews there not counting the author; signed commits with keys of the admin identity. Only Flux writes into the clusters – exactly the exception the Sigma rule from part 16 knows. A manual emergency change requires suspending the Kustomization, otherwise Flux overwrites it. The suspension is an event the SIEM is waiting for.
+
+## Customer data
+
+### Metadata yes, contents no
+
+Operations need metadata to work: names, sizes, states, placement, metrics, flows, audit entries. In the normal case they need no **contents**: a volume's blocks, objects in a bucket, a console's output, a machine's memory, the user data. The roles above draw exactly this line. No default right opens any content.
+
+### Access only with consent
+
+Sometimes a look inside is necessary: a customer reports their machine does not boot, and the console shows why. C5 covers this in IDM-07. The basic criterion requires informing the customer when the provider's employees access their data – with cause, time, duration, type and scope, at the latest after 72 hours. The additional criterion requires the **prior consent** of an authorised department of the customer.
+
+We build the additional criterion. Large providers have the same pattern: Microsoft calls it Customer Lockbox, Google Cloud calls it Access Approval, complemented by Access Transparency for the logs.
+
+The flow has six steps:
+
+1. **Request.** An SRE files an `AccessRequest` with role `customer-console`, `scope.project`, and `scope.target` set to the machine's UID, plus ticket and reason.
+2. **Four eyes.** A colleague approves. The request moves to `AwaitingCustomer`.
+3. **The customer decides.** The public API shows the request under `GET /v1/organizations/{org}/operator-access-requests`, with reason, ticket, role, machine and duration. Whoever has the relation `can_approve_operator_access` in OpenFGA may decide – in the model from part 5, `define can_approve_operator_access: admin`. The API then creates an `AccessApproval` with `source: Customer`; the admission policy allows only the API to do that.
+4. **Access.** The controller activates the approval. The access itself is not a Proxmox right but a session through the console gateway from part 9, which checks before opening whether there is an active request for exactly this machine and this person.
+5. **Recording.** The gateway always records sessions of employees, as defined in part 9.
+6. **Report.** Every step ends up as an event in the customer's audit log, available through the audit log API from part 16 (`GET /v1/organizations/{org}/audit-events`), with types like `operator.access.requested`, `operator.access.approved`, `operator.session.started` and `operator.session.ended`.
+
+Volumes and buckets get no path of their own for people. Whoever needs a volume's contents needs them as evidence, and that is the path through the quarantine and the forensics bucket from part 16 – also with approval and report.
+
+### Emergencies
+
+If the customer cannot be reached while their machine is attacking others, there is no consent, but there is a duty to act. Then break-glass from the next section applies: an alert at the same moment, and a report to the customer within the 72 hours from IDM-07. Often a quarantine from part 16 is enough anyway, and it needs no look inside the machine.
+
+### Where the staff sit
+
+Customers also ask who can access their data from where. C5 requires in PSS-12 that customers can specify the locations of processing and storage contractually, and in the view of the European data protection authorities, remote access from a third country can already be a transfer under the GDPR. Roles that touch customer data therefore get a condition on location: the admin IdP sets a claim like `staff_region` from the employment contract, not from the IP address, and the catalogue allows `customer-console` only with `eu`. Whether that suffices for a given customer is for the contract and the legal department to decide.
+
+## Break-glass
+
+There are situations in which just-in-time does not work: the IdP is down, the access controller has stopped, the cell is in observe mode after a restore. For these situations there are two levels.
+
+**Level 1: break-glass in the system.** The IdP sign-in works, but no second person can be reached, and something is on fire. An `AccessRequest` with `breakGlass: true` activates immediately, without approval, for at most one hour, and also skips the customer's consent. At the same moment it triggers a `critical` alert, as part 16 provides for every use, legitimate ones included. A retrospective approval by security within 24 hours is mandatory.
+
+**Level 2: sealed credentials.** When the platform itself no longer responds, only credentials that do not depend on it help:
+
+- `super-admin.conf` of every cell,
+- the `root@pam` password of every Proxmox cluster,
+- the Administrator accounts of the BMCs,
+- a local account on every switch,
+- OpenBao's unseal or recovery keys.
+
+These credentials are stored encrypted and offline, split with Shamir and distributed to several custodians in different teams – following the same pattern as the crown jewels in part 14. No custodian reaches the quorum alone.
+
+The same rules apply to both levels:
+
+- **Alert on use.** Logins as `root@pam`, requests with the certificate from `super-admin.conf` (user `kubernetes-super-admin`), Administrator logins on BMCs: each of these is a Sigma rule with `level: critical`.
+- **Postmortem.** Every use gets a postmortem: why, what was done, why just-in-time was not enough.
+- **Rotation.** An opened envelope is used up. Afterwards the credential is renewed, split anew and redistributed.
+- **Drills.** Twice a year in the staging cell, as a game day as in part 12. A custodian who cannot find their share is noticed during the drill and not in an emergency.
+
+## Admin identities
+
+Everything above assumes that `oidc:jdoe` really is jdoe.
+
+- **Separate admin accounts** in a realm of their own in the IdP (`ops`), without federation with the corporate directory. The account for email and chat is not the account for the platform.
+- **Phishing-resistant MFA.** FIDO2/WebAuthn with hardware keys, two keys per person, no TOTP, no SMS, no push. NIST SP 800-63B-4 requires phishing-resistant authenticators with a non-exportable key for AAL3; C5 requires at least two factors for access to production in IDM-09. Through the `acr` value, the API server and OpenBao check this themselves.
+- **Privileged access workstations.** Admin access comes from dedicated, managed devices without private use and without a mail client. The jump host requires a device certificate over mTLS that only these devices have.
+- **Short sessions.** OIDC tokens and SSH certificates live 15 minutes, a refresh at most one working day.
+- **Access reviews.** Every quarter, team leads confirm every group membership in the `ops` realm. C5 requires yearly reviews in IDM-05, and half-yearly ones for privileged rights. The completed `AccessRequest` objects show who needed a role how often. Whoever never needs it does not need it.
+- **Joiner, mover, leaver.** The HR system is the source, the IdP follows via SCIM. Whoever leaves or moves loses groups the same day; C5 allows at most 48 hours for privileged rights. For custodians, a leaver also means: split the break-glass secret anew.
+- **Background checks** are required by C5 in HR-01 within the applicable law. What is permissible in Germany, and how far recordings of employees are subject to co-determination, is for the legal department and the works council to settle.
+
+## Audit
+
+Every step leaves traces, and all of them end up in the audit archive from part 7, on a cluster with separate administration: the Kubernetes audit log with the creator of every `AccessRequest` and `AccessApproval` and every action under `oidc:…`, events and status of the requests, OpenBao's audit log with logins, group changes and SSH signatures, sshd and auditd on the hosts, the Proxmox journal, TACACS+ accounting and the console gateway's sessions.
+
+The key across all systems is the pair of person and time window: every action of a person must fall into an active window of an `AccessRequest` with a ticket. What [part 16](/blog/building-a-cloud-on-kubernetes-security-operations) detects from this follows directly:
+
+- a writing action by a person without a matching active request,
+- a RoleBinding or ClusterRoleBinding to a person without the label `access.example.cloud/request`,
+- a binding that has outlived its `expires-at` by more than ten minutes – then the reaper is down,
+- any use of break-glass, `generate-root`, `root@pam` or `kubernetes-super-admin`,
+- a sign-in without `acr` equal to `phrh`, for example through a forgotten second path,
+- a suspended Flux Kustomization.
+
+For customers, the same data stream is the basis of the report under IDM-07: filtered to their organisation, request, consent, session and end appear in their audit log API.
+
+## Limits
+
+- **Root stays root.** Whoever is root on a hypervisor through break-glass can read the memory of every machine there and forge the host's logs before they leave it. Controls make this visible and less likely, not impossible. Only confidential computing protects against the operator itself, with the limits from part 13.
+- **Open sessions outlive approvals.** An SSH certificate is only checked at login, and according to the documentation an expired Proxmox user does not end running terminal sessions. On expiry the controller therefore actively ends sessions: it terminates the user's sessions on the hosts, for example with `loginctl terminate-user`, and closes them in the console gateway. That is code that has to be tested.
+- **User data is content.** Part 9 puts the user data into `spec.access.userData` of the `VirtualMachine`. Whoever may read machines reads it too – RBAC knows no fields. It only becomes clean when user data moves into a resource of its own that `platform-read` does not cover. Until then, read access to `virtualmachines` is an exception to the principle "metadata yes, contents no", and it should be documented as such.
+- **The access controller is a crown jewel.** Whoever takes it over issues credentials to themselves. Its rights are narrow, its code goes through two reviews, but it remains a target. It gets the same treatment as OpenBao: its own namespace, no people with `exec`, its own rules in the SIEM.
+- **Approvals wear out.** Whoever approves twenty requests a day stops reading at some point. Well-cut roles and automated routine cases help more than a third approval.
+- **Small teams.** Four eyes require two people. In a night with one person on call, break-glass level 1 remains – with an alert, retrospective approval and the monitoring OIS-04 provides for this case.
+- **Organisation beats technology.** A controller cannot replace a background check, involve a works council or create a culture in which someone refuses an approval.
+
+## Compliance
+
+| Measure | ISO/IEC 27001:2022, Annex A | BSI C5:2020 |
+| --- | --- | --- |
+| Roles with incompatible combinations, approver ≠ requester, separate administration of vault and archive | 5.3 Segregation of duties | OIS-04, IDM-01 |
+| Personal admin accounts in a realm of their own, lifecycle from the HR system | 5.16 Identity management | IDM-02, IDM-04 |
+| Read-only by default, role catalogue in Git, admission policies for admins too | 5.15 Access control, 8.3 Information access restriction | IDM-01 |
+| Just-in-time with four-eyes approval, at most four hours, expiry in every system | 8.2 Privileged access rights, 5.18 Access rights | IDM-06 |
+| Quarterly access reviews from IdP and completed requests | 5.18 | IDM-05 |
+| FIDO2 with `acr` equal to `phrh`, short sessions, privileged access workstations | 8.5 Secure authentication, 8.1 User endpoint devices | IDM-09 |
+| Customer data only with the customer's consent, recording, report through the audit log API | 8.3, 8.15 Logging | IDM-07, PSS-04 |
+| Break-glass sealed, quorum, rotation after use, drills | 8.2, 5.17 Authentication information | IDM-06, IDM-08 |
+| Every action of a person mapped to a request with a ticket, detection in the SIEM | 8.15, 8.16 Monitoring activities | IDM-06, OPS-15 |
+| Staff location as a condition in the role catalogue | – | PSS-12 |
+| Background checks and end of employment | 6.1 Screening, 6.5 Responsibilities after termination or change of employment | HR-01, HR-05 |
+
+Three notes on C5:2020. IDM-06 requires privileged rights to be personalised and limited in time, and their use to be logged and automatically monitored for misuse – just-in-time covers the first part, part 16 the second. This design meets IDM-07 in its additional criterion, prior consent; the basic criterion, information within 72 hours, remains necessary for break-glass. And where separation is not possible, OIS-04 requires monitoring as compensation. C5:2026 reorganises the criteria; the measures stay the same.
+
+## What comes next
+
+Operations now have rules that the technology enforces: everyday work is reading, writing goes through Git and controllers, and every right beyond that comes into being for one task, one time window and with a second signature. Customer data is opened only by someone the customer has agreed to. What remains is the question of who notices when someone bypasses these rules – or when an attacker does not need them in the first place.
+
+- **[Part 16](/blog/building-a-cloud-on-kubernetes-security-operations)** closes the series with security operations: detection on hosts, in the network and at runtime, a SIEM with rules in Git – including the rules for the access paths from this part –, abuse from customer VMs, response through the controller, forensics, AI and the obligations under NIS2.

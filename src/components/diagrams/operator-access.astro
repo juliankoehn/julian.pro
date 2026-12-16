@@ -1,0 +1,242 @@
+---
+/**
+ * Betriebszugriff (Serie „Eine Cloud auf Kubernetes bauen“, Teil 15).
+ * Ein Admin stellt eine AccessRequest, ein Kollege und bei Kundendaten der Kunde geben frei,
+ * der Access-Controller stellt kurzlebige Zugänge pro System aus, alles landet im Audit-Archiv.
+ */
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "Betriebszugriff: Anfrage, Freigabe, kurzlebige Zugänge pro Schicht, Audit",
+        desc: "Oben links steht der Admin an einer Privileged Access Workstation, angemeldet mit FIDO2 im eigenen Realm des Identity Providers. Er legt eine AccessRequest in der API-Gruppe access.example.cloud an, mit Rolle, Scope, Grund, Ticket und Dauer. Rechts daneben stehen die Freigaben als AccessApproval: die Vier-Augen-Freigabe eines Kollegen und, wenn Kundendaten betroffen sind, die Zustimmung des Kunden. Die Zustimmung des Kunden kommt über die Public API, die ihm die Anfrage zeigt und ihm später berichtet. Unter der Anfrage steht der Access-Controller, der Fokus dieses Teils. Er prüft Freigaben, startet die Uhr und stellt über einen Granter pro System kurzlebige Zugänge aus: in Kubernetes eine RoleBinding mit Ablauf, in OpenBao eine Gruppenmitgliedschaft und SSH-Zertifikate mit 15 Minuten Laufzeit, in Proxmox eine ACL und ein Ablaufdatum am Benutzer, in Ceph einen eigenen cephx-Schlüssel, für BMCs und Netz den Zugang über den Jump-Host und TACACS+. Zum Ablauf nimmt er alles wieder weg. Links neben dem Controller steht Break-Glass: versiegelte Zugänge nach Shamir, nur im Quorum, mit Alarm bei jeder Nutzung; sie umgehen den Controller und führen direkt zu den Systemen. Alle Systeme schreiben Logs und Sitzungsaufzeichnungen in das unveränderliche Audit-Archiv aus Teil 7. Von dort lesen das SIEM aus Teil 16 und die Audit-Log-API für Kunden.",
+        admin: "Admin",
+        adminSub: "PAW · FIDO2 · Realm ops",
+        req: "AccessRequest",
+        reqSub: "Rolle · Scope · Ticket",
+        appr: "AccessApproval",
+        apprSub: "Vier Augen · Kunde",
+        bg: "Break-Glass",
+        bgSub: "versiegelt · Quorum",
+        ctrl: "Access-Controller",
+        ctrlSub: "prüfen · ausstellen · entziehen",
+        cust: "Public API",
+        custSub: "Zustimmung · Bericht",
+        k8s: "Kubernetes",
+        k8sSub: "RoleBinding · TTL",
+        bao: "OpenBao",
+        baoSub: "Gruppe · SSH-Zert.",
+        pve: "Proxmox VE",
+        pveSub: "ACL · expire",
+        ceph: "Ceph",
+        cephSub: "cephx-Key",
+        oob: "BMC · Netz",
+        oobSub: "Jump-Host · TACACS+",
+        audit: "Audit-Archiv (Teil 7)",
+        auditSub: "wer · was · warum · Ticket",
+        siem: "SIEM (Teil 16)",
+        siemSub: "Regeln · Audit-API",
+        lWatch: "Watch",
+        lCust: "Kundendaten",
+        lTtl: "kurzlebig, läuft ab",
+        lLogs: "Logs · Aufzeichnungen",
+    },
+    en: {
+        title: "Operator access: request, approval, short-lived credentials per layer, audit",
+        desc: "At the top left is the admin at a privileged access workstation, signed in with FIDO2 in a dedicated realm of the identity provider. They create an AccessRequest in the API group access.example.cloud, with role, scope, reason, ticket and duration. To the right are the approvals as AccessApproval objects: the four-eyes approval of a colleague and, if customer data is involved, the customer's consent. The customer's consent comes through the public API, which shows them the request and later reports to them. Below the request is the access controller, the focus of this part. It checks approvals, starts the clock and issues short-lived credentials through one granter per system: in Kubernetes a RoleBinding with an expiry, in OpenBao a group membership and SSH certificates valid for 15 minutes, in Proxmox an ACL and an expiry date on the user, in Ceph a cephx key of its own, for BMCs and the network access via the jump host and TACACS+. When the time is up, it takes everything away again. To the left of the controller is break-glass: sealed credentials split with Shamir, only in a quorum, with an alert on every use; they bypass the controller and lead directly to the systems. All systems write logs and session recordings into the immutable audit archive from part 7. The SIEM from part 16 and the audit log API for customers read from there.",
+        admin: "Admin",
+        adminSub: "PAW · FIDO2 · realm ops",
+        req: "AccessRequest",
+        reqSub: "role · scope · ticket",
+        appr: "AccessApproval",
+        apprSub: "four eyes · customer",
+        bg: "Break-glass",
+        bgSub: "sealed · quorum",
+        ctrl: "Access controller",
+        ctrlSub: "check · grant · revoke",
+        cust: "Public API",
+        custSub: "consent · report",
+        k8s: "Kubernetes",
+        k8sSub: "RoleBinding · TTL",
+        bao: "OpenBao",
+        baoSub: "group · SSH cert",
+        pve: "Proxmox VE",
+        pveSub: "ACL · expire",
+        ceph: "Ceph",
+        cephSub: "cephx key",
+        oob: "BMC · network",
+        oobSub: "jump host · TACACS+",
+        audit: "Audit archive (part 7)",
+        auditSub: "who · what · why · ticket",
+        siem: "SIEM (part 16)",
+        siemSub: "rules · audit API",
+        lWatch: "Watch",
+        lCust: "Customer data",
+        lTtl: "short-lived, expires",
+        lLogs: "Logs · recordings",
+    },
+}[lang];
+
+const id = `opa-${lang}`;
+const arrow = (x1: number, y1: number, x2: number, y2: number, dashed = false) => ({ x1, y1, x2, y2, dashed });
+
+// Fünf Zielsysteme in einer Reihe: x, Mitte
+const systems = [
+    { x: 20, cx: 99, title: t.k8s, sub: t.k8sSub },
+    { x: 193, cx: 272, title: t.bao, sub: t.baoSub },
+    { x: 366, cx: 445, title: t.pve, sub: t.pveSub },
+    { x: 539, cx: 618, title: t.ceph, sub: t.cephSub },
+    { x: 712, cx: 791, title: t.oob, sub: t.oobSub },
+];
+
+const arrows = [
+    // Admin zur Anfrage, Freigabe zur Anfrage
+    arrow(280, 54, 311, 54),
+    arrow(610, 54, 579, 54),
+    // Anfrage zum Controller
+    arrow(445, 92, 445, 146),
+    // Kunde über die Public API zur Freigabe
+    arrow(740, 150, 740, 96),
+    // Controller über den Verteiler zu den Systemen
+    ...systems.map((s) => arrow(s.cx, 253, s.cx, 280)),
+    // Break-Glass am Controller vorbei zu den Systemen
+    arrow(150, 226, 150, 249, true),
+    // Systeme über den Sammler ins Archiv
+    arrow(297, 387, 297, 414),
+    // Archiv zum SIEM
+    arrow(575, 458, 606, 458),
+];
+
+// Linien ohne Pfeil: Verteiler unter dem Controller, Sammler über dem Archiv
+const buses = [
+    { x1: 445, y1: 226, x2: 445, y2: 253 },
+    { x1: 99, y1: 253, x2: 791, y2: 253 },
+    ...systems.map((s) => ({ x1: s.cx, y1: 360, x2: s.cx, y2: 387 })),
+    { x1: 99, y1: 387, x2: 791, y2: 387 },
+];
+---
+
+<figure class="diagram" lang={lang}>
+    <div class="diagram-scroll" tabindex="0" role="region" aria-label={t.title}>
+        <svg viewBox="0 0 890 512" role="img" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+            <title id={`${id}-t`}>{t.title}</title>
+            <desc id={`${id}-d`}>{t.desc}</desc>
+            <defs>
+                <marker id={`${id}-a`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                    <path d="M0 0L10 5L0 10Z" fill="var(--ink)"></path>
+                </marker>
+            </defs>
+
+            <g font-family="inherit" fill="var(--ink)">
+                <!-- Admin -->
+                <rect x="20" y="16" width="260" height="76" rx="6" fill="var(--wash)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="150" y="48" text-anchor="middle" font-size="19" font-weight="800">{t.admin}</text>
+                <text x="150" y="75" text-anchor="middle" font-size="14" fill="var(--slate)">{t.adminSub}</text>
+
+                <!-- AccessRequest -->
+                <rect x="315" y="16" width="260" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="445" y="48" text-anchor="middle" font-size="19" font-weight="800">{t.req}</text>
+                <text x="445" y="75" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.reqSub}</text>
+
+                <!-- AccessApproval -->
+                <rect x="610" y="16" width="260" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="740" y="48" text-anchor="middle" font-size="19" font-weight="800">{t.appr}</text>
+                <text x="740" y="75" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.apprSub}</text>
+
+                <!-- Break-Glass -->
+                <rect x="20" y="150" width="260" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5" stroke-dasharray="8 6"></rect>
+                <text x="150" y="182" text-anchor="middle" font-size="19" font-weight="800">{t.bg}</text>
+                <text x="150" y="208" text-anchor="middle" font-size="14" fill="var(--slate)">{t.bgSub}</text>
+
+                <!-- Access-Controller (Fokus dieses Teils) -->
+                <rect x="315" y="150" width="260" height="76" rx="6" fill="var(--signal)" stroke="var(--ink)" stroke-width="3"></rect>
+                <text x="445" y="182" text-anchor="middle" font-size="19" font-weight="800">{t.ctrl}</text>
+                <text x="445" y="208" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.ctrlSub}</text>
+
+                <!-- Public API / Kunde -->
+                <rect x="610" y="150" width="260" height="76" rx="6" fill="var(--wash)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="740" y="182" text-anchor="middle" font-size="19" font-weight="800">{t.cust}</text>
+                <text x="740" y="208" text-anchor="middle" font-size="14" fill="var(--slate)">{t.custSub}</text>
+
+                <!-- Zielsysteme -->
+                {
+                    systems.map((s) => (
+                        <g>
+                            <rect x={s.x} y="284" width="158" height="76" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                            <text x={s.cx} y="316" text-anchor="middle" font-size="17" font-weight="800">{s.title}</text>
+                            <text x={s.cx} y="341" text-anchor="middle" font-size="12" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{s.sub}</text>
+                        </g>
+                    ))
+                }
+
+                <!-- Audit-Archiv -->
+                <rect x="20" y="418" width="555" height="80" rx="6" fill="var(--ink)"></rect>
+                <text x="297" y="450" text-anchor="middle" font-size="19" font-weight="800" fill="var(--paper)">{t.audit}</text>
+                <text x="297" y="477" text-anchor="middle" font-size="13" font-weight="700" fill="var(--paper)" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.auditSub}</text>
+
+                <!-- SIEM -->
+                <rect x="610" y="418" width="260" height="80" rx="6" fill="var(--paper)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                <text x="740" y="450" text-anchor="middle" font-size="19" font-weight="800">{t.siem}</text>
+                <text x="740" y="477" text-anchor="middle" font-size="13" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">{t.siemSub}</text>
+
+                {
+                    buses.map((b) => (
+                        <line x1={b.x1} y1={b.y1} x2={b.x2} y2={b.y2} stroke="var(--ink)" stroke-width="2.5"></line>
+                    ))
+                }
+
+                {
+                    arrows.map((a) => (
+                        <line
+                            x1={a.x1}
+                            y1={a.y1}
+                            x2={a.x2}
+                            y2={a.y2}
+                            stroke="var(--ink)"
+                            stroke-width={a.dashed ? 2 : 2.5}
+                            stroke-dasharray={a.dashed ? "6 5" : undefined}
+                            marker-end={`url(#${id}-a)`}
+                        ></line>
+                    ))
+                }
+
+                <!-- Beschriftungen -->
+                <text x="455" y="124" font-size="14" font-weight="700">{t.lWatch}</text>
+                <text x="750" y="128" font-size="14" font-weight="700">{t.lCust}</text>
+                <text x="455" y="243" font-size="14" font-weight="700">{t.lTtl}</text>
+                <text x="307" y="408" font-size="14" font-weight="700">{t.lLogs}</text>
+            </g>
+        </svg>
+    </div>
+    <figcaption>{t.title}</figcaption>
+</figure>
+
+<style>
+    .diagram {
+        margin: 2.5rem 0;
+    }
+
+    .diagram-scroll {
+        overflow-x: auto;
+    }
+
+    .diagram svg {
+        display: block;
+        width: 100%;
+        min-width: 40rem;
+        height: auto;
+        max-width: 46rem;
+        margin-inline: auto;
+    }
+
+    .diagram figcaption {
+        margin-top: 0.75rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+</style>

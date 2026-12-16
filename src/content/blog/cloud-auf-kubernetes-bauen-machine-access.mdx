@@ -259,7 +259,7 @@ Deshalb teilt der Controller die Plattform-Konfiguration in drei Stufen:
 2. **In `meta-data` und `network-config`**: SSH-Schlüssel, Hostname, Adresse und Gateway. Diese Dateien kann die User Data nicht abschalten, nur nachträglich überschreiben.
 3. **In der Vendor Data**: alles, was ein sinnvoller Standard ist, auf den die Plattform aber nicht angewiesen ist, etwa Spiegel, Zeitzone oder die aktuelle CA-Liste.
 
-Viele Anbieter gehen einen Schritt weiter und bringen einen eigenen Init-Schritt oder Agent ins Image, der unabhängig von cloud-init läuft und die Plattform-Konfiguration auch nach dem ersten Start pflegt. Das löst nebenbei eine Grenze von cloud-init: Vendor Data wirkt nur beim ersten Start, ein eigener Agent kann eine neue CA auch später verteilen. Er ist aber ein Stück Software in jeder Kunden-VM, das gepflegt, signiert und aktualisiert werden muss, und er funktioniert nur in Images der Plattform. Für den PoC reichen die drei Stufen; der Agent ist der Weg, wenn sie nicht mehr reichen.
+Viele Anbieter gehen einen Schritt weiter und bringen einen eigenen Init-Schritt oder Agent ins Image, der unabhängig von cloud-init läuft und die Plattform-Konfiguration auch nach dem ersten Start pflegt. Das löst nebenbei eine Grenze von cloud-init: Vendor Data wirkt nur beim ersten Start, ein eigener Agent kann eine neue CA auch später verteilen. Er ist aber ein Stück Software in jeder Kunden-VM, das gepflegt, signiert und aktualisiert werden muss, und er funktioniert nur in Images der Plattform. Für den PoC reichen die drei Stufen; der Agent ist der Weg, wenn sie nicht mehr reichen. Wie er aussieht, zeigt [Teil 13](/blog/cloud-auf-kubernetes-bauen-hardening).
 
 Eigene Images der Kunden (Teil 8) haben weder Stufe 1 noch einen Agent. Für sie garantiert die Plattform nur, was in `meta-data` und `network-config` steht – das gehört in die Leistungsbeschreibung.
 
@@ -277,21 +277,13 @@ Daraus werden fünf Regeln:
 
 ## Ein Metadata Service?
 
-AWS, Azure, GCP und OpenStack bieten unter `169.254.169.254` einen **Instance Metadata Service** an. Die Maschine fragt dort per HTTP nach ihrer Identität, ihren Schlüsseln, ihrer User Data und oft nach kurzlebigen Zugangsdaten für die Cloud-API.
-
-Die ursprüngliche Version bei AWS beantwortete jede `GET`-Anfrage aus der Maschine. Eine Webanwendung mit einer **Server-Side Request Forgery**, über die ein Angreifer den Server eine URL abrufen lässt, wurde damit zum Weg zu den Zugangsdaten der Instanz – bei Capital One 2019 mit Daten von über 100 Millionen Kunden. IMDSv2 ist die Antwort darauf:
-
-- Ein Session-Token per `PUT /latest/api/token`, mit Laufzeit im Header `X-aws-ec2-metadata-token-ttl-seconds` (bis sechs Stunden), muss jede weitere Anfrage begleiten. Die meisten SSRF-Lücken erlauben nur `GET` ohne eigene Header.
-- Die Antwort hat ein niedriges IP-TTL (Hop Limit) und kommt über einen weiteren Router nicht hinaus.
-- Token-Anfragen mit `X-Forwarded-For` lehnt der Dienst ab: Ein weiterleitender Reverse Proxy verrät sich.
-
-Unser Proof of Concept hat **keinen** Metadata Service. Für den Start reicht das Seed. Nötig wird er erst, wenn Maschinen kurzlebige Zugangsdaten bekommen sollen, etwa für Object Storage aus [Teil 11](/blog/cloud-auf-kubernetes-bauen-object-storage). Dann gelten drei Regeln: Er läuft lokal auf jedem Hypervisor-Host und erkennt die Maschine an ihrem Tap-Device, nie an der Quelladresse, die der Gast frei wählt. Er verlangt von Anfang an Tokens im Stil von IMDSv2, ohne Fallback. Und er liefert nichts aus, was nicht ohnehin im Seed steht.
+AWS, Azure, GCP und OpenStack bieten unter `169.254.169.254` einen **Instance Metadata Service** an: Die Maschine fragt dort nach ihrer Identität, ihren Schlüsseln und oft nach kurzlebigen Zugangsdaten. Unser Proof of Concept hat **keinen**; für den Start reicht das Seed. Ein Metadata Service ist ein lohnendes Ziel für Angreifer, und wie man ihn richtig baut, zeigt [Teil 13](/blog/cloud-auf-kubernetes-bauen-hardening) beim Schritt vom PoC zum professionellen Betrieb.
 
 ## Die Notfall-Konsole
 
 ### Was Proxmox anbietet
 
-SSH setzt voraus, dass Netz, sshd und Firewall im Gast funktionieren. Für den Fall, dass nicht, braucht der Kunde einen Zugang am Netz vorbei: die Konsole. Proxmox hat dafür drei Endpunkte, alle mit dem Recht `VM.Console` auf `/vms/{vmid}`:
+SSH funktioniert nur, solange in der Maschine Netz, sshd und Firewall richtig laufen. Hat sich der Kunde ausgesperrt, etwa mit einer falschen Firewall-Regel, hilft nur ein Zugang, der nicht über das Netz der Maschine geht: die Konsole. Sie zeigt Bildschirm und Tastatur der VM, so als säße man davor. Proxmox hat dafür drei Endpunkte, alle mit dem Recht `VM.Console` auf `/vms/{vmid}`:
 
 | Aufruf | Zweck |
 | --- | --- |
@@ -507,7 +499,7 @@ Ein Zertifikat gilt 15 Minuten; wer das Projekt verlässt, bekommt kein neues, e
 - **Konsole heißt Root-Nähe.** Über die serielle Konsole sieht man den Boot-Prozess, und mit GRUB-Zugriff lässt sich `init=/bin/sh` setzen. Wer `can_console` hat, kann die Maschine übernehmen. Das Recht ist deshalb eine eigene Relation und nicht in `viewer` enthalten.
 - **User Data sind nicht vertraulich.** Die Regeln oben verhindern Versehen, keine Absicht. Wer Geheimnisse in User Data schreibt, hat sie an mehreren Stellen im Klartext liegen.
 - **Zertifikate und Sitzungen.** Das Zertifikat wird nur bei der Anmeldung geprüft; eine offene SSH-Sitzung überdauert seinen Ablauf. Wer Zugriffe sofort beenden muss, braucht zusätzlich einen Weg in den Gast oder an der Netzgrenze.
-- **CA-Rotation.** `vendor-data` wirkt nur beim ersten Start. Eine neue CA erreicht laufende Maschinen nicht von selbst. `TrustedUserCAKeys` kann mehrere Schlüssel enthalten; die Rotation braucht deshalb lange Vorlaufzeit mit beiden CAs oder ein Werkzeug im Gast, das die Datei aktualisiert.
+- **CA-Rotation.** `vendor-data` wirkt nur beim ersten Start. Eine neue CA erreicht laufende Maschinen nicht von selbst. `TrustedUserCAKeys` kann mehrere Schlüssel enthalten; die Rotation braucht deshalb lange Vorlaufzeit mit beiden CAs oder ein Werkzeug im Gast, das die Datei aktualisiert – den Plattform-Agent aus [Teil 13](/blog/cloud-auf-kubernetes-bauen-hardening).
 - **Windows.** Für Windows-Gäste wählt Proxmox standardmäßig ConfigDrive2, das Format, das Cloudbase-Init erwartet. Der Adapter braucht dafür ein zweites Seed-Format, und Passwörter gehen dort nur im Klartext durch den Agent.
 
 ## Compliance

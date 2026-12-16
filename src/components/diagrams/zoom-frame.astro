@@ -1,0 +1,297 @@
+---
+/**
+ * Rahmen für große Diagramme: zoom- und verschiebbar über Buttons, Tastatur,
+ * Strg/⌘ + Mausrad, Ziehen und zwei Finger, dazu Vollbild.
+ * Das SVG kommt als Slot; Kästen mit .bp-link/.bp-box/.bp-chip bekommen Fokus- und Hover-Stile.
+ */
+interface Props {
+    lang: "de" | "en";
+    caption: string;
+    hint: string;
+    region: string;
+    toolbar: string;
+}
+
+const { lang, caption, hint, region, toolbar } = Astro.props;
+
+const t = {
+    de: { zoomIn: "Vergrößern", zoomOut: "Verkleinern", reset: "Einpassen", full: "Vollbild", exitFull: "Vollbild beenden" },
+    en: { zoomIn: "Zoom in", zoomOut: "Zoom out", reset: "Fit", full: "Full screen", exitFull: "Exit full screen" },
+}[lang];
+---
+
+<figure class="bigpicture" data-bigpicture lang={lang}>
+    <div class="bp-toolbar" role="toolbar" aria-label={toolbar}>
+        <button type="button" class="target bp-btn" data-zoom="in" aria-label={t.zoomIn} title={t.zoomIn}>+</button>
+        <button type="button" class="target bp-btn" data-zoom="out" aria-label={t.zoomOut} title={t.zoomOut}>−</button>
+        <button type="button" class="target" data-zoom="reset">{t.reset}</button>
+        <button type="button" class="target" data-full data-label-on={t.full} data-label-off={t.exitFull} hidden>{t.full}</button>
+    </div>
+    <div class="bp-viewport" tabindex="0" role="region" aria-label={region}>
+        <slot />
+    </div>
+    <p class="bp-hint">{hint}</p>
+    <figcaption>{caption}</figcaption>
+</figure>
+
+<style>
+    .bigpicture {
+        margin: 2.5rem 0;
+    }
+
+    .bp-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        margin-bottom: 0.75rem;
+    }
+
+    .bp-btn {
+        min-width: 2.75rem;
+        justify-content: center;
+        font-size: 1.25rem;
+    }
+
+    .bp-viewport {
+        position: relative;
+        overflow: hidden;
+        border: var(--border-sign) solid var(--ink);
+        border-radius: var(--radius-sign);
+        background: var(--paper);
+        cursor: grab;
+        touch-action: pan-y;
+    }
+
+    .bp-viewport[data-zoomed] {
+        touch-action: none;
+    }
+
+    .bp-viewport:active {
+        cursor: grabbing;
+    }
+
+    .bp-viewport:focus-visible {
+        outline: 3px solid var(--ink);
+        outline-offset: 3px;
+    }
+
+    .bp-viewport :global(svg) {
+        display: block;
+        width: 100%;
+        height: auto;
+        transform-origin: 0 0;
+        user-select: none;
+    }
+
+    .bigpicture :global(a),
+    .bigpicture :global(text) {
+        text-decoration: none;
+    }
+
+    .bigpicture :global(.bp-chip) {
+        text-decoration: underline;
+    }
+
+    .bigpicture :global(.bp-link:focus-visible .bp-box) {
+        stroke-width: 5;
+        stroke: var(--ink);
+    }
+
+    .bigpicture :global(.bp-link:hover .bp-box) {
+        stroke-width: 4;
+    }
+
+    .bp-hint {
+        margin-top: 0.6rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+    }
+
+    .bigpicture figcaption {
+        margin-top: 0.25rem;
+        font-size: 0.9375rem;
+        color: var(--slate);
+        text-align: center;
+    }
+
+    .bigpicture:fullscreen {
+        width: 100%;
+        margin: 0;
+        padding: 1rem;
+        background: var(--paper);
+        display: flex;
+        flex-direction: column;
+    }
+
+    .bigpicture:fullscreen .bp-viewport {
+        flex: 1;
+        display: flex;
+        align-items: center;
+    }
+
+    .bigpicture:fullscreen .bp-viewport :global(svg) {
+        max-height: 100%;
+    }
+
+    .bigpicture:fullscreen figcaption,
+    .bigpicture:fullscreen .bp-hint {
+        display: none;
+    }
+</style>
+
+<script>
+    const MIN = 1;
+    const MAX = 5;
+
+    for (const fig of document.querySelectorAll<HTMLElement>("[data-bigpicture]")) {
+        const vp = fig.querySelector<HTMLElement>(".bp-viewport")!;
+        const svg = vp.querySelector<SVGSVGElement>("svg")!;
+        let s = 1;
+        let x = 0;
+        let y = 0;
+
+        const size = () => ({ w: svg.clientWidth, h: svg.clientHeight, vw: vp.clientWidth, vh: vp.clientHeight });
+
+        const clamp = () => {
+            const { w, h, vw, vh } = size();
+            x = Math.min(0, Math.max(vw - w * s, x));
+            y = Math.min(0, Math.max(vh - h * s, y));
+            if (w * s <= vw) x = (vw - w * s) / 2;
+            if (h * s <= vh) y = (vh - h * s) / 2;
+        };
+
+        const apply = () => {
+            clamp();
+            svg.style.transform = `translate(${x}px, ${y}px) scale(${s})`;
+            vp.toggleAttribute("data-zoomed", s > 1);
+        };
+
+        const zoomAt = (factor: number, cx: number, cy: number) => {
+            const ns = Math.min(MAX, Math.max(MIN, s * factor));
+            x = cx - ((cx - x) * ns) / s;
+            y = cy - ((cy - y) * ns) / s;
+            s = ns;
+            apply();
+        };
+
+        const center = () => ({ cx: vp.clientWidth / 2, cy: vp.clientHeight / 2 });
+
+        const reset = () => {
+            s = 1;
+            x = 0;
+            y = 0;
+            apply();
+        };
+
+        fig.querySelector("[data-zoom='in']")?.addEventListener("click", () => zoomAt(1.4, center().cx, center().cy));
+        fig.querySelector("[data-zoom='out']")?.addEventListener("click", () => zoomAt(1 / 1.4, center().cx, center().cy));
+        fig.querySelector("[data-zoom='reset']")?.addEventListener("click", reset);
+
+        // Mausrad nur mit Strg/⌘ oder im Vollbild, damit die Seite normal scrollt.
+        vp.addEventListener(
+            "wheel",
+            (e) => {
+                if (!(e.ctrlKey || e.metaKey || document.fullscreenElement === fig)) return;
+                e.preventDefault();
+                const r = vp.getBoundingClientRect();
+                zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX - r.left, e.clientY - r.top);
+            },
+            { passive: false },
+        );
+
+        vp.addEventListener("keydown", (e) => {
+            const step = 80;
+            const { cx, cy } = center();
+            const keys: Record<string, () => void> = {
+                ArrowLeft: () => (x += step),
+                ArrowRight: () => (x -= step),
+                ArrowUp: () => (y += step),
+                ArrowDown: () => (y -= step),
+                "+": () => zoomAt(1.4, cx, cy),
+                "=": () => zoomAt(1.4, cx, cy),
+                "-": () => zoomAt(1 / 1.4, cx, cy),
+                "0": reset,
+            };
+            const fn = keys[e.key];
+            if (!fn || (e.target !== vp && e.key.startsWith("Arrow"))) return;
+            e.preventDefault();
+            fn();
+            apply();
+        });
+
+        // Ziehen mit einem Zeiger, Zoomen mit zwei (Touch).
+        const pointers = new Map<number, { x: number; y: number }>();
+        let moved = 0;
+        let pinch = 0;
+
+        vp.addEventListener("pointerdown", (e) => {
+            if (e.pointerType === "mouse" && e.button !== 0) return;
+            pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            moved = 0;
+            if (pointers.size === 2) {
+                const [a, b] = [...pointers.values()];
+                pinch = Math.hypot(a.x - b.x, a.y - b.y);
+            }
+        });
+
+        vp.addEventListener("pointermove", (e) => {
+            const prev = pointers.get(e.pointerId);
+            if (!prev) return;
+            const next = { x: e.clientX, y: e.clientY };
+            pointers.set(e.pointerId, next);
+            if (pointers.size === 2) {
+                const [a, b] = [...pointers.values()];
+                const dist = Math.hypot(a.x - b.x, a.y - b.y);
+                const r = vp.getBoundingClientRect();
+                if (pinch > 0) zoomAt(dist / pinch, (a.x + b.x) / 2 - r.left, (a.y + b.y) / 2 - r.top);
+                pinch = dist;
+                moved += 10;
+                return;
+            }
+            if (s === 1 && e.pointerType !== "mouse") return; // Seite scrollen lassen
+            const dx = next.x - prev.x;
+            const dy = next.y - prev.y;
+            moved += Math.abs(dx) + Math.abs(dy);
+            if (moved > 4) vp.setPointerCapture(e.pointerId);
+            x += dx;
+            y += dy;
+            apply();
+        });
+
+        const end = (e: PointerEvent) => {
+            pointers.delete(e.pointerId);
+            if (pointers.size < 2) pinch = 0;
+        };
+        vp.addEventListener("pointerup", end);
+        vp.addEventListener("pointercancel", end);
+
+        // Nach einem Zug keinen Link öffnen.
+        vp.addEventListener(
+            "click",
+            (e) => {
+                if (moved > 4) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                }
+            },
+            true,
+        );
+
+        const full = fig.querySelector<HTMLButtonElement>("[data-full]");
+        if (full && document.fullscreenEnabled) {
+            full.hidden = false;
+            full.addEventListener("click", () => {
+                if (document.fullscreenElement === fig) document.exitFullscreen();
+                else fig.requestFullscreen();
+            });
+            document.addEventListener("fullscreenchange", () => {
+                const on = document.fullscreenElement === fig;
+                full.textContent = on ? full.dataset.labelOff! : full.dataset.labelOn!;
+                requestAnimationFrame(reset);
+            });
+        }
+
+        new ResizeObserver(apply).observe(vp);
+        apply();
+    }
+</script>

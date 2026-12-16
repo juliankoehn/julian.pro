@@ -1,0 +1,489 @@
+---
+language: de
+translationKey: cloud-on-kubernetes-13
+series:
+  id: cloud-on-kubernetes
+  part: 13
+title: "Eine Cloud auf Kubernetes bauen, Teil 13: Hardening – vom Proof of Concept zum professionellen Betrieb"
+description: "Was die Serie bewusst aufgeschoben hat: ein Metadata Service im Stil von IMDSv2 mit signierten Identity-Dokumenten und kurzlebigen Zugangsdaten für Object Storage, ein Agent in der VM, Secure Boot und vTPM, eine Lieferkette mit SBOMs, etcd-Verschlüsselung über KMS v2 mit OpenBao, Isolation zwischen Tenants und der Weg zu Pentests, security.txt und Audits."
+topics:
+  - kubernetes
+  - golang
+  - cloud
+  - architecture
+  - security
+author: "Julian Köhn"
+image:
+  url: "../../assets/images/kubernetes.jpg"
+  alt: "Kubernetes-Logo"
+date: 2026-11-24
+updated: 2026-12-16
+---
+
+import Hardening from "../../components/diagrams/hardening.astro";
+
+Zwölf Teile lang ist eine Cloud entstanden: Control Plane und Controller ([Teil 1](/blog/cloud-auf-kubernetes-bauen-control-plane)), Proxmox als Adapter ([Teil 2](/blog/cloud-auf-kubernetes-bauen-hypervisor-driver)), Netze, Zero Trust, Public API, Storage, Zugang zur Maschine, Verbindung nach außen, Object Storage als erster PaaS-Dienst und zuletzt der Betrieb in [Teil 12](/blog/cloud-auf-kubernetes-bauen-day-2-operations).
+
+Gut, jetzt haben wir was – und jetzt ab zum professionellen Cloud-Betrieb, zum Hardening. Mehrere Teile haben Dinge bewusst auf später verschoben: Teil 9 hatte keinen Metadata Service und keine Antwort darauf, wie eine neue SSH-CA in laufende Maschinen kommt. Teil 8 signiert Images, sagt aber nicht, was in ihnen steckt. Teil 1 hat Encryption at Rest für etcd zur Pflicht erklärt, ohne sie zu bauen. Und die Compliance-Tabellen zeigen Kontrollen, die erst ein Prüfer bestätigt.
+
+Dieser Teil sammelt das ein, und zwar die Seite der **Vorbeugung**: was verhindert, dass etwas passiert. Wie die Plattform Angriffe erkennt und darauf reagiert, ist Thema von [Teil 16](/blog/cloud-auf-kubernetes-bauen-security-operations), Backup und Wiederherstellung von [Teil 14](/blog/cloud-auf-kubernetes-bauen-backup), wer im Betrieb was darf, von [Teil 15](/blog/cloud-auf-kubernetes-bauen-operator-access). Der Schwerpunkt liegt auf dem Metadata Service, weil an ihm die meisten anderen Themen hängen: die Identität einer Maschine, kurzlebige Zugangsdaten und der Agent in der VM. Danach geht es von unten nach oben durch den Stack – Firmware, Images, Plattform, Tenants – und zum Schluss um die Frage, wer das alles prüft.
+
+## Was bisher offen blieb
+
+| Thema | Wo aufgeschoben | Hier |
+| --- | --- | --- |
+| Metadata Service, Identität der Maschine | Teil 9 | eigener Dienst pro Host, Tokens, signierte Dokumente |
+| CA-Rotation in laufenden Maschinen | Teil 9, Grenzen | Plattform-Agent |
+| Kurzlebige S3-Zugangsdaten für Maschinen | Teil 11 | Identity Token → STS |
+| Was in Images steckt | Teil 8 | SBOM, Scans, Attestations |
+| Encryption at Rest für etcd | Teil 1, Teil 12 | KMS v2 mit OpenBao |
+| Vertrauen in den Gateway-Host, „Secret Zero“ | Teil 4, Grenzen | Measured Boot, TPM |
+| Nachweis der Kontrollen | alle Compliance-Tabellen | Pentests, Disclosure, Audits |
+
+<Hardening lang="de" />
+
+## Der Metadata Service
+
+### Was AWS 2019 gelernt hat
+
+AWS, Azure, GCP und OpenStack bieten unter `169.254.169.254` einen **Instance Metadata Service** an. Die Maschine fragt dort per HTTP nach ihrer Identität, ihren Schlüsseln, ihrer User Data und oft nach kurzlebigen Zugangsdaten für die Cloud-API.
+
+Die ursprüngliche Version bei AWS beantwortete jede `GET`-Anfrage aus der Maschine. Eine Webanwendung mit einer **Server-Side Request Forgery** (SSRF), über die ein Angreifer den Server eine URL abrufen lässt, wurde damit zum Weg zu den Zugangsdaten der Instanz – bei Capital One 2019 mit Daten von über 100 Millionen Kunden. IMDSv2 ist die Antwort darauf:
+
+- Ein Session-Token per `PUT /latest/api/token`, mit Laufzeit im Header `X-aws-ec2-metadata-token-ttl-seconds` (bis 21.600 Sekunden, also sechs Stunden), muss jede weitere Anfrage begleiten. Die meisten SSRF-Lücken erlauben nur `GET` ohne eigene Header. Das Token gilt nur auf der Instanz, auf der es entstanden ist.
+- Die Antwort auf das `PUT` hat standardmäßig ein IP-TTL (Hop Limit) von 1 und kommt über einen weiteren Router nicht hinaus – etwa aus einem Container mit eigenem Netz-Namespace.
+- `PUT`-Anfragen mit `X-Forwarded-For` lehnt der Dienst ab. Ein weiterleitender Reverse Proxy verrät sich.
+
+GCP und Azure lösen dasselbe Problem mit einem Pflicht-Header (`Metadata-Flavor: Google` beziehungsweise `Metadata: true`), den ein einfacher SSRF ebenfalls nicht setzen kann. Für eine neue Plattform ist die Lehre eindeutig: **kein Modus ohne Token, von Anfang an.**
+
+### Wo er läuft
+
+Ein Metadata Service muss zwei Dinge können. Er muss für jede Maschine unter derselben link-lokalen Adresse erreichbar sein, und er muss wissen, **wer** fragt – ohne dem Gast etwas zu glauben.
+
+Die Netze aus [Teil 3](/blog/cloud-auf-kubernetes-bauen-netzwerke) geben die Antwort auf die erste Frage vor. Jede VPC ist eine EVPN-Zone mit eigener VRF auf jedem Host, und das Anycast-Gateway liegt lokal auf dem Host der Maschine. Der Metadata Service läuft deshalb **auf jedem Hypervisor-Host** und lauscht in jeder VRF des Hosts auf `169.254.169.254`, gebunden an das VRF-Device. Anfragen verlassen den Host nie, ein Ausfall trifft nur die Maschinen dieses Hosts, und die Last wächst mit der Zahl der Hosts. OpenStack geht mit dem OVN-Metadata-Agent denselben Weg: ein Agent pro Compute-Host, ein Namespace pro Netz.
+
+Die Alternative ist ein zentraler Dienst pro VRF an der Edge aus [Teil 10](/blog/cloud-auf-kubernetes-bauen-connectivity). Er hat weniger Instanzen, aber einen längeren Weg, und er sieht nicht mehr, aus welchem Tap-Device ein Paket kam. Für Maschinen aus anderen Hypervisoren, die über die Fabric in dasselbe Netz hängen, ist er trotzdem der einzige Weg – dann aber nur, wenn deren vSwitch Spoofing genauso verhindert wie Proxmox.
+
+### Wer fragt?
+
+Der Metadata Service erkennt eine Maschine an zwei Werten: an der VRF, in der die Anfrage ankommt, und an der Quelladresse. Die Quelladresse wählt der Gast selbst. Belastbar wird sie erst durch die Firewall aus Teil 3: Mit `ipfilter=1` und dem MAC-Filter am Tap-Device verwirft Proxmox jedes Paket, dessen Absender nicht zur Karte gehört. Die Identität hängt also am Tap-Device; VRF und Adresse sind nur der Weg, sie im Paket wiederzufinden. Ohne diese Filter wäre der Metadata Service eine offene Tür für jede Maschine im selben Netz.
+
+Woher kommt die Zuordnung? **Nie vom Gast und nie aus DHCP-Leases.** Der Controller kennt UID, Host (seit Teil 12 im `providerID`), Projekt und Organisation, das IPAM aus Teil 3 Adresse und MAC. Daraus entsteht pro Host eine kleine Tabelle mit genau den Maschinen, die dort laufen. Der Metadata Service holt sie über eine interne API der Zelle, per mTLS mit der SPIFFE-ID des Hosts aus [Teil 4](/blog/cloud-auf-kubernetes-bauen-zero-trust). Er braucht keinen Zugriff auf die Kubernetes-API und sieht keine Maschine eines anderen Hosts.
+
+### Tokens wie bei IMDSv2
+
+Das Protokoll übernimmt IMDSv2 fast unverändert, weil SDKs und Werkzeuge es kennen:
+
+1. `PUT /v1/token` mit `X-Metadata-Token-TTL-Seconds` liefert ein Session-Token. Es ist ein HMAC über UID und Ablaufzeit, mit einem Schlüssel, der den Prozess nie verlässt. Gültig ist es nur für die Maschine, die es geholt hat.
+2. Jede weitere Anfrage trägt es in `X-Metadata-Token`. Ohne gültiges Token: `401`.
+3. Die Antwort auf das `PUT` hat ein IP-TTL von 1 (IPv6: Hop Limit 1). Anfragen mit `X-Forwarded-For` oder `Forwarded` lehnt der Dienst ab.
+
+Hinzu kommt eine eigene Regel: Der Dienst liefert keine Header, die ein Browser interpretieren würde, und antwortet nur mit `text/plain` oder `application/json`. Eine Seite im Browser eines Nutzers in der VM soll aus einer Antwort keine Seite machen können.
+
+### Das Identity Document
+
+AWS liefert unter `/latest/dynamic/instance-identity/document` ein JSON mit Instanz-ID, Region und Image, dazu eine Signatur. Damit kann eine Maschine gegenüber Dritten belegen, wer sie ist. GCP liefert unter `…/service-accounts/default/identity?audience=…` ein signiertes JWT für eine bestimmte Audience.
+
+Wir nehmen die zweite Form, weil sie direkt zu OIDC passt. Das Token enthält:
+
+```json
+{
+  "iss": "https://imds.cell-a.example.cloud",
+  "sub": "vm:3f1c9a2e-7b44-4c1e-9d6a-0c2b8e5f1a77",
+  "aud": "objectstorage-7f3k2m",
+  "iat": 1797436800,
+  "exp": 1797437100,
+  "org": "o-4h8q1z",
+  "project": "7f3k2m",
+  "image": "debian-13-20261201"
+}
+```
+
+`sub` ist die UID – der stabile Key seit Teil 1. Die Laufzeit ist fünf Minuten. Signiert wird mit einem Schlüssel pro Zelle in der Transit-Engine von OpenBao (`ecdsa-p256`, mit `marshaling_algorithm=jws` für das JWS-Format). Der private Schlüssel verlässt OpenBao nie. Die öffentlichen Schlüssel veröffentlicht ein kleiner OIDC-Issuer unter `/.well-known/openid-configuration` und als JWKS, mit allen noch gültigen Versionen, damit eine Rotation der Transit-Keys keine laufenden Tokens bricht.
+
+Entscheidend ist, **wer** signieren darf. Hätte jeder Host direkt Zugriff auf `transit/sign`, könnte ein übernommener Host Tokens für jede Maschine der Zelle ausstellen. Deshalb signiert nicht der Host, sondern ein **Identity-Signer** in der Zelle. Der Host fragt dort mit seiner SPIFFE-ID an, und der Signer prüft, ob die Maschine laut Control Plane auf genau diesem Host läuft. Ein übernommener Host kann damit Tokens für seine eigenen Maschinen erzeugen – deren Speicher er ohnehin kontrolliert –, aber für keine andere.
+
+### Kurzlebige Zugangsdaten für Object Storage
+
+[Teil 11](/blog/cloud-auf-kubernetes-bauen-object-storage) hat das RGW mit `AssumeRoleWithWebIdentity` vorbereitet: Ein Workload legt ein OIDC-Token vor und bekommt temporäre S3-Zugangsdaten. Dort kamen die Tokens vom Identity-Service für Menschen und Service Accounts. Mit dem Metadata Service kommt ein zweiter Issuer hinzu: `imds.cell-a.example.cloud`, im Account des Projekts als OIDC-Provider registriert. Die Trust Policy einer Rolle bindet sie an eine Maschine oder an das ganze Projekt:
+
+```json
+"Condition": {
+  "StringEquals": {
+    "imds.cell-a.example.cloud:app_id": "objectstorage-7f3k2m",
+    "imds.cell-a.example.cloud:sub": "vm:3f1c9a2e-7b44-4c1e-9d6a-0c2b8e5f1a77"
+  }
+}
+```
+
+In der Maschine reicht dann, was AWS-SDKs ohnehin können: `AWS_ROLE_ARN` und `AWS_WEB_IDENTITY_TOKEN_FILE`. Der Agent (siehe unten) oder ein kleiner Timer schreibt das Token alle paar Minuten in die Datei. Ein statischer S3-Schlüssel in der User Data – Regel 1 aus Teil 9 verbietet ihn ohnehin – ist damit auch nicht mehr nötig.
+
+Die erlaubten Audiences stehen in der Spec der Maschine. Die Public API prüft beim Setzen per OpenFGA, dass das Projekt die Audience besitzt; eine Maschine aus Projekt A bekommt nie ein Token für Projekt B.
+
+### Die Spec
+
+```go
+// MetadataServiceSpec steuert den Metadata Service für eine Maschine.
+type MetadataServiceSpec struct {
+	// Disabled: Der Dienst antwortet dieser Maschine nicht. Auch der Agent geht dann nicht.
+	// +kubebuilder:validation:Enum=Enabled;Disabled
+	// +kubebuilder:default=Enabled
+	Mode string `json:"mode,omitempty"`
+	// Audiences für Identity Tokens, z. B. "objectstorage-7f3k2m".
+	// +kubebuilder:validation:MaxItems=10
+	// +optional
+	Audiences []string `json:"audiences,omitempty"`
+	// Endpunkte für den Plattform-Agent unter /v1/agent.
+	// +kubebuilder:validation:Enum=Enabled;Disabled
+	// +kubebuilder:default=Enabled
+	Agent string `json:"agent,omitempty"`
+}
+```
+
+Anders als `access` aus Teil 9 sind diese Felder veränderlich: Ein Opt-out greift sofort, ohne Neustart. Wer `Mode: Disabled` setzt, verliert Identity Tokens und Agent, behält aber alles aus dem Seed.
+
+### Der Handler
+
+Der Kern passt in wenige Funktionen. `Directory` ist die Tabelle des Hosts, `Signer` der Client zum Identity-Signer:
+
+```go
+package imds
+
+// Machine ist, was der Dienst über eine Maschine weiß – aus der Control Plane, nie vom Gast.
+type Machine struct {
+	UID, Organization, Project, Image string
+	Audiences                         []string
+	Disabled, AgentDisabled           bool
+}
+
+type Directory interface {
+	// Lookup kennt nur Maschinen auf diesem Host.
+	Lookup(vrf string, src netip.Addr) (*Machine, bool)
+}
+
+type Signer interface {
+	// SignIdentity signiert in der Zelle; der Signer prüft Host und Maschine selbst.
+	SignIdentity(ctx context.Context, uid, audience string) (string, error)
+}
+
+// Server bedient genau eine VRF; der Listener ist an ihr VRF-Device gebunden.
+type Server struct {
+	VRF      string
+	Dir      Directory
+	Signer   Signer
+	key      []byte   // HMAC-Schlüssel, beim Start aus crypto/rand
+	limiters sync.Map // UID -> *rate.Limiter
+}
+
+type connKey struct{}
+
+// ConnContext gehört in http.Server.ConnContext: Der Handler braucht die Verbindung für das TTL.
+func ConnContext(ctx context.Context, c net.Conn) context.Context {
+	return context.WithValue(ctx, connKey{}, c)
+}
+
+func (s *Server) caller(w http.ResponseWriter, r *http.Request) (*Machine, bool) {
+	ap, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return nil, false
+	}
+	m, ok := s.Dir.Lookup(s.VRF, ap.Addr().Unmap())
+	if !ok || m.Disabled {
+		http.Error(w, "not found", http.StatusNotFound) // keine Auskunft, warum
+		return nil, false
+	}
+	l, _ := s.limiters.LoadOrStore(m.UID, rate.NewLimiter(10, 50))
+	if !l.(*rate.Limiter).Allow() {
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
+		return nil, false
+	}
+	return m, true
+}
+
+// PutToken gibt ein Session-Token aus: nur per PUT, nie über einen Proxy, nie über einen Router.
+func (s *Server) PutToken(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "" {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	m, ok := s.caller(w, r)
+	if !ok {
+		return
+	}
+	ttl, err := strconv.Atoi(r.Header.Get("X-Metadata-Token-TTL-Seconds"))
+	if err != nil || ttl < 1 || ttl > 21600 {
+		http.Error(w, "invalid ttl", http.StatusBadRequest)
+		return
+	}
+	if c, ok := r.Context().Value(connKey{}).(net.Conn); ok {
+		_ = ipv4.NewConn(c).SetTTL(1) // bei IPv6: ipv6.NewConn(c).SetHopLimit(1)
+	}
+	exp := time.Now().Add(time.Duration(ttl) * time.Second)
+	w.Header().Set("Content-Type", "text/plain")
+	io.WriteString(w, s.mint(m.UID, exp))
+}
+
+// IdentityToken liefert ein JWT für genau eine erlaubte Audience.
+func (s *Server) IdentityToken(w http.ResponseWriter, r *http.Request) {
+	m, ok := s.caller(w, r)
+	if !ok {
+		return
+	}
+	if !s.valid(r.Header.Get("X-Metadata-Token"), m.UID) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	aud := r.URL.Query().Get("audience")
+	if !slices.Contains(m.Audiences, aud) {
+		http.Error(w, "audience not allowed", http.StatusForbidden)
+		return
+	}
+	jwt, err := s.Signer.SignIdentity(r.Context(), m.UID, aud)
+	if err != nil {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain")
+	io.WriteString(w, jwt)
+}
+```
+
+`mint` und `valid` sind ein HMAC-SHA256 über UID und Ablaufzeit mit `hmac.Equal` beim Prüfen. `valid` vergleicht die UID im Token mit der des Aufrufers – ein Token aus einer anderen Maschine nützt nichts, selbst wenn es jemand abfängt. Startet der Dienst neu, entsteht ein neuer Schlüssel, und alle Tokens werden ungültig. Das ist gewollt: Clients holen ein neues, wie bei einem abgelaufenen.
+
+Fehler sind hier bewusst schlichter Text statt Problem Details aus dem `platform-kit`. Der Gast ist kein Kunde der Public API, und jede Auskunft mehr hilft eher einem Angreifer in der Maschine als ihrem Besitzer. Telemetrie gibt es trotzdem: `telemetry.Setup(ctx, "imds")`, Feldnamen aus `logfields`, Tokens als `logfields.Secret`.
+
+### Rate Limits
+
+Ein Metadata Service ist ein Dienst, den jeder Kunde aus jeder Maschine ohne weitere Hürde erreicht. Drei Grenzen gehören dazu: ein Token-Bucket pro Maschine wie oben (AWS drosselt ebenfalls pro Instanz), ein Cache für signierte Tokens pro Maschine und Audience bis kurz vor ihrem Ablauf, damit eine Schleife im Gast nicht OpenBao belastet, und ein globales Limit des Signers pro Host. Wer drosselt, liefert `429`; die SDKs kennen das.
+
+### OpenStack, VMware und Proxmox
+
+Die Adapter aus Teil 3 machen sich hier wieder bemerkbar:
+
+- **Proxmox** hat keinen Metadata Service. Der Dienst aus diesem Teil ist der einzige.
+- **OpenStack** bringt einen mit: Nova liefert die Daten, der Neutron- oder OVN-Metadata-Agent leitet die Anfrage weiter und weist sie mit `X-Instance-ID` und einer HMAC-Signatur über ein gemeinsames Geheimnis aus. Er kennt aber kein Session-Token nach IMDSv2 und keine Identity Tokens für unseren Issuer. Für OpenStack-Maschinen gibt es zwei Wege: den eigenen Dienst per Firewall-Regel vor den von Nova schalten oder die Identität über das dynamische Vendordata von Nova (`DynamicJSON`) einspeisen, das einen externen Dienst beim Start fragt.
+- **VMware** hat keinen Metadata Service im Netz; guestinfo aus Teil 9 ist ein Kanal über den Hypervisor. Hier bleibt nur der zentrale Dienst an der Edge.
+
+### User Data und Vendor Data später
+
+In Teil 9 stand für diesen Dienst die Regel, er liefere nichts aus, was nicht ohnehin im Seed steht. Identity Tokens sind die erste bewusste Ausnahme; für alles andere gilt die Regel weiter. User Data über den Metadata Service anzubieten, hätte einen Vorteil – ein neues Seed-Volume pro Maschine entfiele – und einen Preis: Jeder Prozess in der Maschine, der HTTP spricht, liest sie dann. cloud-init kennt Datasources mit Token-Protokoll, etwa die für EC2; eine eigene müsste die Plattform pflegen. Für die erste Ausbaustufe bleibt das Seed der Weg für den ersten Start, und der Metadata Service liefert Identität. **Dynamische Vendor Data** sind der naheliegende zweite Schritt: Beim ersten Start fragt cloud-init nach einem Einmal-Token, mit dem sich die Maschine etwa bei einem Konfigurationsmanagement registriert – so, wie es Nova mit `DynamicJSON` vormacht.
+
+## Ein Agent in der Maschine
+
+Teil 9 endete mit einer offenen Stelle: Vendor Data wirkt nur beim ersten Start. Eine neue SSH-CA erreicht laufende Maschinen nicht, und für den Passwort-Reset braucht die Plattform ein Proxmox-Token mit `VM.GuestAgent.Unrestricted` – dasselbe Recht, das beliebige Befehle als Root im Gast ausführt.
+
+Ein **Plattform-Agent** löst beides. Er ist ein kleiner Dienst in den Images der Plattform und spricht nur mit dem Metadata Service auf `169.254.169.254`, nicht mit dem Internet. Damit funktioniert er auch in VPCs ohne NAT-Gateway, und er braucht keine eigene Firewall-Regel nach außen.
+
+| Aufgabe | Wie | Was es ersetzt |
+| --- | --- | --- |
+| CA-Rotation | holt `/v1/agent/ssh-ca`, schreibt `TrustedUserCAKeys` mit alter und neuer CA | lange Übergangsfristen aus Teil 9 |
+| Passwort-Reset | holt einen angeforderten Hash ab und setzt ihn lokal | `VM.GuestAgent.Unrestricted` für diesen Zweck |
+| Gast-Metriken | Speicher, Dateisysteme, Prozesse an `/v1/agent/metrics` | Schätzungen von außen |
+| Identity Token | schreibt das JWT für `AWS_WEB_IDENTITY_TOKEN_FILE` | statische S3-Schlüssel |
+
+Der Unterschied zum Guest Agent ist die Richtung. Der QEMU Guest Agent führt aus, was der Hypervisor schickt. Der Plattform-Agent **holt** sich Aufgaben ab, und er kennt nur diese vier. Ein übernommenes Proxmox-Token führt damit keinen Befehl mehr in Kundenmaschinen aus.
+
+**Authentisierung.** Der Agent holt wie jeder andere Client ein Session-Token und ein Identity Token mit der Audience `platform-agent`. Der Metadata Service prüft beides, bevor er eine Anfrage unter `/v1/agent` an die Zelle weiterreicht. Der Agent selbst speichert kein Geheimnis.
+
+**Signierte Updates.** Der Agent ist Code der Plattform, der in jeder Kunden-VM als Root läuft – das wertvollste Ziel der ganzen Lieferkette. Er kommt deshalb als Paket aus dem Spiegel der Region, signiert wie jedes Distributionspaket, und zusätzlich mit cosign signiert wie die Images aus Teil 8. Neue Versionen rollen in Wellen aus: erst interne Projekte, dann ein Prozent der Maschinen, dann alle. Der Agent aktualisiert sich nie selbst aus einer Antwort des Metadata Service, sondern nur über den Paketmanager.
+
+**Opt-out.** `spec.metadataService.agent: Disabled` schaltet die Endpunkte ab, der Kunde kann das Paket entfernen. Beides steht in der Leistungsbeschreibung: Ohne Agent gibt es keine CA-Rotation und keinen Passwort-Reset ohne Neustart.
+
+**Nur in Plattform-Images.** Der Agent muss zu Distribution, init-System und Härtung passen, und die Plattform muss ihn für jedes Image testen und patchen. Für eigene Images der Kunden gibt es das Paket zum Selbst-Installieren, aber keine Zusage.
+
+## Secure Boot, Measured Boot und Confidential Computing
+
+### Secure Boot und vTPM für Kunden-VMs
+
+Die Hardware einer Maschine kommt seit Teil 8 aus der Vorlage. Für Secure Boot braucht sie OVMF, eine EFI-Disk mit vorinstallierten Schlüsseln und für ein vTPM eine eigene kleine Disk für dessen Zustand:
+
+```bash
+qm set 9000 --bios ovmf --machine q35 \
+  --efidisk0 ceph-ssd:1,efitype=4m,pre-enrolled-keys=1 \
+  --tpmstate0 ceph-ssd:1,version=v2.0
+```
+
+`pre-enrolled-keys=1` lädt die Schlüssel der Distributionen und von Microsoft und schaltet Secure Boot ein. Ein Detail ist 2026 akut: Die ursprünglichen Microsoft-Zertifikate von 2011 sind im Juni 2026 abgelaufen. Eine EFI-Disk, die nur sie kennt, lehnt Bootloader ab, die mit den Zertifikaten von 2023 signiert sind. Neue EFI-Disks bekommen mit aktuellem `pve-edk2-firmware` beide und die Markierung `ms-cert=2023k`. Bestehende Maschinen brauchen `qm enroll-efi-keys` – bei gestoppter VM. Das ist ein Fall für die geplanten Neustarts mit `restartPolicy` aus Teil 12.
+
+Ein vTPM gibt dem Gast Measured Boot, versiegelte Schlüssel etwa für LUKS und eine Grundlage für Windows-Features wie BitLocker. Die Proxmox-Dokumentation sagt aber auch klar, wogegen es **nicht** schützt: Sein Zustand liegt auf einem gewöhnlichen Volume, und wer darauf zugreifen kann, kann ihn ändern. Ein vTPM schützt den Gast vor Angreifern im Gast, nicht vor dem Betreiber.
+
+OpenStack bietet dasselbe mit `os_secure_boot=required` am Image und vTPM über `hw:tpm_version`, mit den Geheimnissen in Barbican. vSphere verlangt für ein vTPM einen Key Provider, etwa den Native Key Provider. Die `MachineClass` aus Teil 3 weist aus, was eine Klasse kann.
+
+### Measured Boot für die Hypervisoren
+
+Teil 4 hat in den Grenzen „Secret Zero“ benannt: Irgendwo beginnt jedes Vertrauen, besonders heikel beim Gateway-Host. Der Identity-Signer verschärft das, weil er Tokens auf Grund der SPIFFE-ID eines Hosts ausstellt. Die Antwort ist dieselbe für alle Hosts der Plattform – Hypervisoren, Gateways, Edge:
+
+- **UEFI Secure Boot auf dem Host.** Proxmox VE unterstützt das seit Version 8.1 mit signiertem Shim und Kernel.
+- **Ein TPM 2.0 im Host**, das die Boot-Kette misst.
+- **Remote Attestation** mit [Keylime](https://keylime.dev/) oder über die TPM-Attestation von SPIRE: Ein Host bekommt seine SPIFFE-ID nur, wenn seine Messwerte zu einer freigegebenen Firmware- und Kernel-Version passen.
+
+Damit hängt das Token einer Kunden-VM an einer Kette: geprüfte Firmware → geprüfter Kernel → SPIFFE-ID des Hosts → Prüfung im Signer → Signatur in OpenBao.
+
+### Confidential Computing
+
+Secure Boot und vTPM schützen den Gast vor Manipulation beim Start. Gegen den Betreiber selbst schützen sie nicht. Das ist das Versprechen von **Confidential Computing**: AMD SEV-SNP und Intel TDX verschlüsseln den Speicher einer VM mit einem Schlüssel, den der Hypervisor nicht kennt, und erlauben dem Kunden per Attestation nachzuprüfen, was gestartet wurde.
+
+Der Stand im Dezember 2026, vorsichtig formuliert:
+
+| | AMD SEV-SNP | Intel TDX |
+| --- | --- | --- |
+| QEMU/KVM | unterstützt | seit QEMU 10.1, Host-Kernel ab 6.16 |
+| Proxmox VE | `amd-sev` mit `type=snp`, laut Doku „sehr experimentell“: keine EFI-Disk, keine Snapshots und keine Live-Migration mit Speicher, Reboot im Gast fährt die VM herunter | Option `intel-tdx` in der Entwicklung seit Ende 2025; Attestation laut Entwicklerdoku noch in Arbeit, keine Live-Migration |
+| OpenStack Nova | seit 2026.2 (Nova 34) mit `hw:mem_encryption_model=amd-sev-snp`, ohne Live-Migration | nicht in einem Release gefunden |
+
+Für ein Produkt reicht das noch nicht. Live-Migration fehlt überall – die Wartung aus Teil 12 beruht aber darauf. Die Kombination mit Secure Boot über eine EFI-Disk geht unter Proxmox mit SNP nicht. Und die Attestation, also der eigentliche Nachweis für den Kunden, muss die Plattform als eigenen Dienst bauen. Dazu kommt das Bedrohungsmodell: 2025 haben die Angriffe Battering RAM, WireTap und TEE.fail gezeigt, dass ein Angreifer mit physischem Zugriff und einem Interposer am Speicherbus SEV-SNP und TDX aushebeln kann. AMD und Intel erklären physische Angriffe für außerhalb ihres Modells. Für eine Cloud heißt das: Confidential Computing ist eine Option für eine eigene `MachineClass` auf ausgewählter Hardware, mit klarer Beschreibung, wogegen es schützt – kein Standard.
+
+## Die Lieferkette der Images
+
+Teil 8 hat die Pipeline gebaut: Packer, Tests, cosign, Import mit Prüfung der Signatur. Die Signatur beweist, **wer** ein Image gebaut hat. Was darin steckt, sagt sie nicht. Drei Ergänzungen schließen die Lücke:
+
+```bash
+# 1. SBOM aus dem fertigen Image, schreibgeschützt eingehängt
+guestmount -a image.qcow2 -i --ro /mnt/img
+syft scan dir:/mnt/img -o spdx-json=sbom.spdx.json
+guestunmount /mnt/img
+
+# 2. Bekannte Schwachstellen: Build bricht ab ab "high"
+grype sbom:sbom.spdx.json --fail-on high
+
+# 3. SBOM als signierte Attestation an genau dieses Image binden
+cosign attest-blob --predicate sbom.spdx.json --type spdxjson \
+  --bundle sbom.sigstore.json image.qcow2
+```
+
+Der Import-Job aus Teil 8 prüft dann zwei Bundles: die Signatur des Images und die Attestation der SBOM, beide an dieselbe Pipeline-Identität gebunden (`cosign verify-blob-attestation`). Eine Provenance nach SLSA kommt auf demselben Weg dazu, mit `--type slsaprovenance1`.
+
+Der größere Gewinn liegt nach dem Build. Weil jede Image-Version eine SBOM hat, lässt sich **täglich** neu prüfen, ohne neu zu bauen: Ein CronJob scannt die SBOMs aller Images im Katalog gegen die aktuelle Schwachstellen-Datenbank. Taucht eine kritische Lücke auf, setzt er an der `Image`-Ressource eine Condition `Vulnerable` mit den CVE-Nummern und stößt den Neubau an. Die Public API zeigt Kunden, welche ihrer Maschinen aus einem betroffenen Image stammen. Das ist genau das, was C5 in PSS-03 verlangt: ein täglich aktualisiertes Register bekannter Schwachstellen in dem, was die Plattform Kunden bereitstellt.
+
+Die **Patch-Kadenz** aus Teil 8 wird damit konkret: monatlicher Neubau, kritische Lücken mit bekanntem Exploit innerhalb von 72 Stunden, „high“ innerhalb von 14 Tagen. Die Zahlen sind eine Zusage an Kunden und gehören in die Leistungsbeschreibung – C5 verlangt in OPS-18 definierte Fristen, nennt aber keine. Dasselbe Verfahren gilt für die Container-Images der Plattform aus Teil 4 und für das Paket des Agents.
+
+## Die Plattform selbst härten
+
+### etcd: Encryption at Rest mit KMS v2
+
+Teil 1 hat Encryption at Rest zur Pflicht erklärt, Teil 12 hat gezeigt, dass ein etcd-Snapshot ohne sie alle Secrets enthält. Seit Teil 9 steht zudem die User Data jeder Maschine in etcd. Der Weg dafür ist **KMS v2**, stabil seit Kubernetes 1.29: Der API-Server verschlüsselt jedes Objekt mit einem eigenen Data Encryption Key, den er aus einem Seed ableitet; nur der Seed wird über ein KMS-Plugin mit einem Key Encryption Key verschlüsselt, der das KMS nie verlässt. KMS v1 ist seit 1.29 standardmäßig abgeschaltet.
+
+```yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources:
+      - secrets
+      - virtualmachines.compute.example.cloud # User Data, Teil 9
+    providers:
+      - kms:
+          apiVersion: v2
+          name: openbao-cell-a
+          endpoint: unix:///var/run/kmsplugin/socket.sock
+          timeout: 3s
+      - identity: {} # nur zum Lesen alter, unverschlüsselter Objekte
+```
+
+Das Plugin läuft auf jedem Control-Plane-Node und bildet die gRPC-Schnittstelle von KMS v2 auf die Transit-Engine von OpenBao ab. Ein offizielles Plugin von OpenBao gibt es bisher nicht, wohl aber Community-Projekte dafür; das Gegenstück von HashiCorp verlangt eine Enterprise-Lizenz. Wer eines davon einsetzt, prüft es wie eigenen Code.
+
+Zwei Folgen sind wichtig. Erstens darf das OpenBao, das den KEK hält, **nicht** in der Zelle laufen, die es verschlüsselt: Ohne KMS startet der API-Server nicht, ohne API-Server kein OpenBao in Kubernetes. Teil 4 hatte OpenBao in die Zelle gelegt; für den KEK braucht es eine eigene Instanz außerhalb, mit eigenem Unseal und eigenem Notfallplan. Zweitens verschlüsselt eine neue Konfiguration nur, was neu geschrieben wird. Bestehende Objekte erfasst erst die Storage Version Migration aus Teil 12; danach kann `identity` aus der Liste.
+
+### Audit, CIS und Pod Security
+
+Das Audit-Log des API-Servers aus [Teil 7](/blog/cloud-auf-kubernetes-bauen-observability) protokolliert Änderungen an Maschinen mit vollem Body. Seit die User Data darin steht, ist das Audit-Archiv so schutzbedürftig wie etcd selbst – mit derselben Zugriffsbeschränkung und Verschlüsselung.
+
+Für die Konfiguration der Cluster gibt es einen Maßstab von außen: den **CIS Kubernetes Benchmark**, prüfbar mit [kube-bench](https://github.com/aquasecurity/kube-bench) als Job in jeder Zelle. Er findet Dinge wie einen anonymen Zugang zum kubelet oder fehlende Audit-Konfiguration. Nicht jede Empfehlung passt, aber jede Abweichung braucht eine dokumentierte Begründung – genau das verlangt C5 in OPS-23 für die Härtung aller Systemkomponenten.
+
+Pod Security „restricted“ gilt seit Teil 4 für die Namespaces der Plattform. Neu ist die Gegenrichtung: Namespaces, die Ausnahmen brauchen – SPIRE-Agent, CSI-Driver, CNI –, stehen in einer kurzen, versionierten Liste, und eine ValidatingAdmissionPolicy verhindert, dass jemand das Label `pod-security.kubernetes.io/enforce` an anderen Namespaces lockert.
+
+### Hypervisoren, BMC und Firmware
+
+Die Hypervisoren sind die wertvollsten Systeme der Plattform: Wer einen Host übernimmt, hat den Speicher aller Maschinen darauf.
+
+- **Minimaler Host.** Proxmox VE 9 basiert auf Debian 13. Auf den Hosts läuft nur, was Proxmox, Ceph-Client, FRR, der Metadata Service und das Monitoring brauchen. Kein SSH mit Passwort, Zugang nur über den Jump-Host mit MFA aus Teil 4, jeder Login im zentralen Log. Die Konfiguration kommt aus Git und wird gegen eine Baseline geprüft, etwa die CIS-Empfehlungen für Debian.
+- **KSM aus.** Proxmox schaltet Kernel Samepage Merging standardmäßig ein und weist in der eigenen Dokumentation darauf hin, dass es Side Channels zwischen VMs öffnen kann. In einer Multi-Tenant-Cloud gehört `ksmtuned` abgeschaltet und mit `echo 2 > /sys/kernel/mm/ksm/run` bestehendes Merging aufgehoben.
+- **BMC in einem eigenen Netz.** IPMI und Redfish-Interfaces (iDRAC, iLO, XClarity) sind vollwertige Fernsteuerungen mit eigener Firmware und einer langen Liste bekannter Lücken. Sie hängen in einem eigenen Out-of-Band-Netz, getrennt vom Management-Netz aus Teil 4, erreichbar nur vom Jump-Host. Standardpasswörter ab Werk, IPMI über LAN und ungenutzte Dienste sind vor der Inbetriebnahme abgeschaltet.
+- **Firmware als Patch-Thema.** BIOS, BMC, NIC- und Platten-Firmware sowie CPU-Microcode bekommen dieselbe Kadenz wie Kernel-Updates. Sie laufen über die Wartung aus Teil 12: `NodeMaintenance`, Drain, Update, Messwerte für die Attestation neu freigeben.
+
+## Isolation zwischen Tenants
+
+Netze trennt die VRF pro VPC, Storage die Pools und cephx-Rechte aus Teil 8, die Control Plane die Namespaces. Was bleibt, sind die Ressourcen, die sich Kunden auf einem Host teilen.
+
+**Noisy Neighbours.** Ein Kunde mit einem Benchmark soll andere nicht spüren. Pro Maschine setzt der Adapter Grenzen, die der Drift-Check überwacht: `cpuunits` für die Gewichtung, `cpulimit` für Klassen mit geteilten Kernen, die Disk-Limits aus Teil 8 und `rate` an der Netzwerkkarte. RAM wird nicht überbucht und nicht per Ballooning zurückgeholt. Überbuchung von CPU ist eine Eigenschaft der `MachineClass` – „shared“ mit Faktor, „dedicated“ ohne – und gehört mit Zahl in die Leistungsbeschreibung.
+
+**Side Channels.** Spectre, MDS, L1TF und ihre Nachfolger leben davon, dass zwei Tenants dieselben CPU-Strukturen nutzen. Die Grundlage sind aktueller Microcode, ein Kernel mit Standard-Mitigations und keine geteilten physischen Kerne zwischen Tenants: Zwei Hyperthreads eines Kerns gehören zur selben Maschine. Linux bietet dafür seit 5.14 Core Scheduling; einfacher ist es, Klassen mit dedizierten Kernen immer in ganzen Kernen zu vergeben und für die geteilten Klassen SMT abzuschalten. Beides kostet Kapazität, und die Rechnung gehört in die Preisgestaltung.
+
+**Dedicated Hosts.** Manche Kunden – Behörden, Banken, Gesundheitswesen – wollen keine fremde Maschine auf derselben Hardware. Das ist ein Placement-Thema: eine `MachineClass` mit `tenancy: Dedicated`, die nur auf einem Pool von Hosts platziert, der einer Organisation gehört. Die Platzierung aus Teil 3 filtert nach dieser Zuordnung, der Controller prüft sie bei jeder Live-Migration erneut, und der Wartungscontroller aus Teil 12 darf Maschinen nur innerhalb des Pools verschieben. Ein dedizierter Host braucht deshalb immer einen zweiten, sonst gibt es keine Wartung ohne Ausfall.
+
+## Prüfen lassen
+
+Alles bis hierher sind Maßnahmen. Ob sie wirken, entscheidet nicht das Team, das sie gebaut hat.
+
+### Penetrationstests
+
+C5 verlangt in OPS-19 mindestens einmal jährlich Penetrationstests durch qualifiziertes Personal nach dokumentierter Methodik, mit bewerteten Befunden und Fristen für mittlere und hohe. Für diese Plattform heißt das: nicht „die Website“ testen lassen, sondern einen Scope, der die Architektur kennt.
+
+- **Aus einer Kunden-VM:** Metadata Service (Tokens, Spoofing, Fremd-Audiences), andere VPCs, Management-Netz, BMC-Netz, Ausbruch über virtio-Geräte.
+- **Mit einem Kunden-Account:** Public API (fremde Projekte, Quotas, Idempotency-Keys), Console-Gateway aus Teil 9, S3-Policies aus Teil 11, Bucket-Namen anderer Kunden.
+- **Mit einem übernommenen Pod:** Was erreicht ein Pod im Namespace der Public API? Greifen Network Policies und Admission Policies?
+
+Getestet wird in einer Staging-Zelle mit echter Hardware, nicht in Produktion, und die Befunde werden Tests in der CI oder Szenarien für die Game Days aus Teil 12.
+
+### Vulnerability Disclosure und security.txt
+
+Irgendwann findet jemand außerhalb etwas. Dann muss klar sein, wohin damit. [RFC 9116](https://www.rfc-editor.org/rfc/rfc9116) definiert dafür eine Datei unter `/.well-known/security.txt`, mit `Contact` und `Expires` als Pflichtfeldern:
+
+```text
+Contact: mailto:security@example.cloud
+Contact: https://example.cloud/security/report
+Expires: 2027-12-31T23:00:00.000Z
+Encryption: https://example.cloud/.well-known/pgp-key.txt
+Policy: https://example.cloud/security/disclosure-policy
+Preferred-Languages: de, en
+Canonical: https://example.cloud/.well-known/security.txt
+```
+
+Wichtiger als die Datei ist die Policy, auf die sie zeigt: was getestet werden darf, was nicht (keine Daten anderer Kunden, kein DoS), eine Zusage, keine rechtlichen Schritte gegen gutgläubige Forschung einzuleiten, und Fristen für Antwort und Behebung. Ein bezahltes **Bug-Bounty-Programm** lohnt erst, wenn der Prozess dahinter Meldungen in Tagen bearbeitet; vorher erzeugt es vor allem Rauschen. Für Cloud-Anbieter in der EU gilt zudem NIS2, in Deutschland seit dem 6. Dezember 2025 im neuen BSIG umgesetzt; was daraus für Meldungen und Reaktion folgt, behandelt [Teil 16](/blog/cloud-auf-kubernetes-bauen-security-operations).
+
+### Red Teaming
+
+Ein Pentest prüft einen Scope in einer Zeitbox. Ein **Red Team** spielt einen Angreifer mit Ziel, etwa „Zugangsdaten eines Kunden-Buckets“, und darf alle Wege nutzen, die vereinbart sind, auch Phishing gegen das Betriebsteam. Ob die Verteidigung es bemerkt, ist dabei die zweite Hälfte des Ergebnisses; Erkennung und Reaktion sind Thema von [Teil 16](/blog/cloud-auf-kubernetes-bauen-security-operations). Für eine junge Plattform reicht anfangs eine „Purple Team“-Übung, bei der Angreifer und Verteidiger gemeinsam Szenario für Szenario durchgehen.
+
+### Audits: C5 und ISO 27001
+
+Die Compliance-Tabellen dieser Serie zeigen, wo im System Nachweise entstehen. Ein Testat entsteht erst im Audit. Für ein **C5-Testat** prüft ein Wirtschaftsprüfer nach ISAE 3000 – als Typ 1 die Angemessenheit zu einem Stichtag, als Typ 2 die Wirksamkeit über einen Zeitraum, meist zwölf Monate. **ISO/IEC 27001** zertifiziert dagegen das Managementsystem: Risikoanalyse, Erklärung zur Anwendbarkeit, interne Audits, Managementbewertung.
+
+Für die Architektur folgt daraus eine Anforderung, die man früh einplanen muss: **Nachweise über Zeit.** Ein Typ-2-Prüfer will nicht sehen, dass Tokens rotieren, sondern Belege für jede Rotation der letzten zwölf Monate. Die Audit-Logs, Events und Traces aus Teil 7, die Signaturen in Rekor und die Condition-Historie der Images sind genau diese Belege – vorausgesetzt, sie sind so lange aufbewahrt und für Prüfer abfragbar. Mit C5:2026 gibt es inzwischen den Nachfolger des Katalogs; wer heute beginnt, plant direkt darauf.
+
+## Grenzen
+
+- **Der Metadata Service ist neue Angriffsfläche.** Er ist aus jeder Maschine erreichbar und stellt Identitäten aus. Ein Fehler in der Zuordnung von Adresse zu Maschine gibt einem Kunden die Identität eines anderen. Er braucht dieselbe Sorgfalt wie die Public API: Fuzzing, eigene Pentest-Szenarien, Contract-Tests gegen die Firewall-Filter jeder Proxmox-Version.
+- **Die Identität hängt an Filtern im Hypervisor.** Ohne `ipfilter` und MAC-Filter ist die Quelladresse wertlos. Ein Drift-Check auf `firewall=1` und die Filter gehört deshalb zu jeder Maschine, und eine Maschine ohne sie bekommt keine Tokens.
+- **Der Agent ist Code der Plattform in fremden Maschinen.** Ein Fehler im Agent ist ein Fehler in jeder Kunden-VM. Wellen beim Rollout und das Opt-out mildern das, beseitigen es nicht.
+- **vTPM ist kein Schutz vor dem Betreiber**, und Confidential Computing ist es nur gegen Angreifer ohne physischen Zugang – und heute ohne Live-Migration.
+- **KMS v2 verschiebt das Problem.** etcd ist verschlüsselt, aber der API-Server hält die entschlüsselten DEKs im Speicher, und wer den API-Server übernimmt, liest alles. Der Gewinn liegt bei Snapshots, Backups und ausgebauten Platten.
+- **Scans finden bekannte Lücken.** Eine SBOM ohne Lücke ist kein sicheres Image. Und ein Image, das heute sauber ist, ist es morgen vielleicht nicht – daher der tägliche Scan.
+- **Prüfungen sind Momentaufnahmen.** Ein Pentest im März sagt nichts über ein Release im April. Das Testat bestätigt Prozesse, keine Fehlerfreiheit.
+
+## Compliance
+
+| Maßnahme | ISO/IEC 27001:2022, Anhang A | BSI C5:2020 |
+| --- | --- | --- |
+| Metadata Service nur mit Session-Token, Identität aus der Control Plane, Signatur in der Zelle | 8.5 Sichere Authentifizierung | IDM-09 |
+| Kurzlebige S3-Zugangsdaten über Identity Token und STS statt statischer Schlüssel | 5.17 Informationen zur Authentifizierung | PSS-05 |
+| SBOM, täglicher Scan, Condition `Vulnerable`, Register für Kunden | 8.8 Handhabung von technischen Schwachstellen | OPS-22, PSS-03 |
+| Patch-Kadenz mit Fristen nach Schweregrad | 8.8 | OPS-18 |
+| Gehärtete Plattform-Images mit Changelog, Secure Boot, Signatur und Prüfung beim Import | 8.9 Konfigurationsmanagement, 5.21 Informationssicherheit in der IKT-Lieferkette | PSS-11 |
+| CIS-Benchmarks, minimale Hosts, KSM aus, dokumentierte Abweichungen | 8.9 | OPS-23 |
+| etcd-Verschlüsselung mit KMS v2, KEK in OpenBao außerhalb der Zelle | 8.24 Verwendung von Kryptographie | CRY-03, CRY-04 |
+| BMC im eigenen Out-of-Band-Netz | 8.22 Trennung von Netzwerken | COS-05 |
+| Keine geteilten Kerne zwischen Tenants, Dedicated Hosts | 8.22 | OPS-24 |
+| Jährliche Pentests mit Scope der Architektur, Fristen für Befunde | 8.8, 8.34 Schutz der Informationssysteme während Tests im Rahmen von Audits | OPS-19 |
+| security.txt, Disclosure Policy, Meldewege | 5.5 Kontakt mit Behörden, 6.8 Meldung von Informationssicherheitsereignissen | SIM-01 |
+| Unabhängige Prüfung: C5-Testat, ISO-Zertifizierung, interne Audits | 5.35 Unabhängige Überprüfung der Informationssicherheit | COM-03 |
+
+Zwei Hinweise. PSS-11 verlangt im Zusatzkriterium eine Integritätsprüfung von VM-Images beim Start und zur Laufzeit, die Manipulationen dem Kunden meldet. Secure Boot und Measured Boot sind der Anfang davon; die Meldung an den Kunden muss die Plattform noch bauen. Und OPS-22 verlangt die automatische Prüfung auf bekannte Schwachstellen mindestens monatlich – der tägliche Scan der SBOMs übererfüllt das, aber nur für Images; die Hosts brauchen denselben Prozess. Mit C5:2026 ändern sich die Nummern, nicht die Maßnahmen.
+
+## Wie es weitergeht
+
+Die Plattform ist jetzt gehärtet: Maschinen haben eine prüfbare Identität ohne statische Schlüssel, Images eine SBOM, etcd einen Schlüssel außerhalb der Zelle, und die Hosts weisen nach, was auf ihnen läuft. Das meiste davon besteht aus Bausteinen, die es schon gab. Vorbeugung allein reicht aber nicht.
+
+- **[Teil 14](/blog/cloud-auf-kubernetes-bauen-backup)** behandelt Backup und Wiederherstellung: was gesichert werden muss, wohin, in welcher Reihenfolge wiederhergestellt wird, wie Backups einem Ransomware-Angriff standhalten und wie Kunden Backup als Dienst bekommen.
+- **[Teil 15](/blog/cloud-auf-kubernetes-bauen-operator-access)** regelt den Betriebszugriff: Rollen, Just-in-Time-Zugriff mit Freigabe, Break-Glass und Zugriff auf Kundendaten nur mit Zustimmung des Kunden.
+- **[Teil 16](/blog/cloud-auf-kubernetes-bauen-security-operations)** schließt die Serie mit Security Operations: Erkennung auf Hosts, im Netz und zur Laufzeit, SIEM, Missbrauch aus Kunden-VMs, Reaktion über den Controller, Forensik und die Pflichten aus NIS2.

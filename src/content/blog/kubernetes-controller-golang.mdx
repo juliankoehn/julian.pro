@@ -21,6 +21,7 @@ updated: 2026-12-16
 
 import IaasArchitecture from "../../components/diagrams/iaas-architecture.astro";
 import BigPicture from "../../components/diagrams/big-picture.astro";
+import Deployment from "../../components/diagrams/deployment.astro";
 
 If you want to run your own cloud today – as a data centre, a systems integrator or for your own public administration – there is no shortage of hypervisors. Proxmox VE has just shipped version 9.3 and is the first choice for many. OpenStack has been running large clouds for years. Underneath, it is almost always KVM. Each of them is good in its own way.
 
@@ -35,6 +36,14 @@ This first part describes the architecture and builds the core: an IaaS controll
 Before going into detail, a look at where the series is heading. The picture shows the finished platform across two regions: the global services at the top, below them Region West in detail with edge, control plane, ports and one cell of hypervisors, fabric and Ceph. Region East is built the same way and shown dashed as the next expansion. Every box with a part number leads to the part that describes it. This first part builds the yellow box: the IaaS controller.
 
 <BigPicture lang="en" />
+
+### What runs where
+
+The big picture shows which building blocks there are. The second view shows where they run and how they are connected: which systems stand in a region and which networks they are attached to. Separating the networks is a security decision. Customer VMs only see their tenant VRF, control runs over a management network of its own with mTLS, storage traffic stays on switches of its own, and the servers' BMCs are reachable only through an isolated out-of-band network – for admins only with just-in-time approval.
+
+<Deployment lang="en" />
+
+This view is an overview on purpose. The detailed views, the way network architects draw them, are where the topic is covered: physical topology and logical network with address plan, VNIs and AS numbers in [part 3](/blog/building-a-cloud-on-kubernetes-networks), security zones and flow matrix in [part 4](/blog/building-a-cloud-on-kubernetes-zero-trust).
 
 ## The architecture
 

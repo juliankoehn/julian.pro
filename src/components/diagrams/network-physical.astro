@@ -1,0 +1,239 @@
+---
+/**
+ * Physische Topologie einer Zelle (Serie „Eine Cloud auf Kubernetes bauen“, Teil 3).
+ * Upstreams, Edge-Gateways, Spines, Leaf-Paare, Racks, eigenes Storage-Switch-Paar und Out-of-Band-Netz.
+ * Alles ist mindestens doppelt; die Leitungsstile zeigen die Netzklasse.
+ */
+import ZoomFrame from "./zoom-frame.astro";
+
+interface Props {
+    lang: "de" | "en";
+}
+
+const { lang } = Astro.props;
+
+const t = {
+    de: {
+        title: "Physische Topologie einer Zelle: Spine-Leaf, eigenes Storage-Netz, Out-of-Band",
+        desc: "Oben zwei Upstream-Provider mit AS64501 und AS64502 und ein IXP mit Route-Servern, AS64510. Sie sind über eBGP mit zwei Edge-Gateways verbunden, die nach außen als AS64500 auftreten. Die Edge-Gateways hängen am Border-Leaf-Paar. Zwei Spines mit AS4200000100 verbinden alle Leaf-Paare mit je 100G und eBGP unnumbered. Unter den Leaf-Paaren vier Racks: Rack A für Management und Plattform mit drei Control-Plane-Nodes, Plattform-Nodes, getrennten Security-Nodes und dem Just-in-Time-Zugangsgateway. Rack B und C mit Proxmox-Hosts. Rack S mit Ceph-Nodes für OSDs, MON und MGR sowie RGW. Jeder Server hängt mit 2×25G per LACP an beiden Leaves seines Racks (EVPN-Multihoming). Proxmox- und Ceph-Nodes haben zusätzlich 2×100G zu einem eigenen Storage-Switch-Paar mit MTU 9000, das nicht Teil der Fabric ist. Jedes Rack hat einen eigenen 1G-Switch für die BMCs; diese Switches bilden das Out-of-Band-Netz, das nicht geroutet wird und nur über das Zugangsgateway erreichbar ist.",
+        hint: "Ziehen zum Verschieben · Strg/⌘ + Mausrad, Buttons oder Plus/Minus zum Zoomen",
+        toolbar: "Physische Topologie steuern",
+        region: "Physische Topologie, zoombar. Pfeiltasten verschieben, Plus und Minus zoomen, Null passt ein.",
+        upA: ["Upstream A", "AS64501 · 2×100G"],
+        upB: ["Upstream B", "AS64502 · 2×100G"],
+        ixp: ["IXP", "Route-Server AS64510"],
+        edge1: ["Edge 1", "FRR · nftables"],
+        edge2: ["Edge 2", "FRR · nftables"],
+        spine1: ["Spine 1", "AS4200000100"],
+        spine2: ["Spine 2", "AS4200000100"],
+        leafBorder: ["Border-Leaf-Paar", "Übergabe an die Edge"],
+        leafA: ["Leaf-Paar A", "EVPN-Multihoming"],
+        leafB: ["Leaf-Paar B", "EVPN-Multihoming"],
+        leafC: ["Leaf-Paar C", "EVPN-Multihoming"],
+        leafS: ["Leaf-Paar S", "EVPN-Multihoming"],
+        rackA: "Rack A · Management",
+        rackB: "Rack B · Compute",
+        rackC: "Rack C · Compute",
+        rackS: "Rack S · Storage",
+        srvA: ["Control Plane ×3", "Plattform-Dienste ×3", "Security & SIEM ×3", "Zugangsgateway ×2"],
+        srvB: ["Proxmox-Host", "Proxmox-Host", "Proxmox-Host", "… bis ×n"],
+        srvS: ["Ceph OSD-Node ×n", "Ceph MON · MGR ×3", "Ceph RGW ×3", "… bis ×n"],
+        oobSw: "OOB-Switch 1G",
+        stor: ["Storage-Switch-Paar", "2×100G je Node · MTU 9000 · nicht in der Fabric"],
+        oob: ["Out-of-Band-Netz", "BMCs · 10.99.0.0/22 · nicht geroutet"],
+        ebgp: "eBGP",
+        fabricLink: "je 100G · eBGP unnumbered",
+        serverLink: "2×25G LACP an beide Leaves",
+        jit: "nur über das Zugangsgateway",
+        legend: "Verbindungen",
+        leg: ["Upstream · Internet", "Fabric 100G", "Server 2×25G", "Storage 2×100G", "Out-of-Band 1G"],
+        note: "Alles ist doppelt: zwei Upstreams, zwei Edges, zwei Spines, Leaf-Paare, ein Storage-Switch-Paar. Fällt ein Gerät aus, sinkt die Kapazität, die Verbindung bleibt.",
+    },
+    en: {
+        title: "Physical topology of a cell: spine-leaf, separate storage network, out-of-band",
+        desc: "At the top two upstream providers with AS64501 and AS64502 and an IXP with route servers, AS64510. They connect via eBGP to two edge gateways, which appear externally as AS64500. The edge gateways are attached to the border leaf pair. Two spines with AS4200000100 connect all leaf pairs at 100G each with eBGP unnumbered. Below the leaf pairs four racks: rack A for management and platform with three control plane nodes, platform nodes, separate security nodes and the just-in-time access gateway. Racks B and C with Proxmox hosts. Rack S with Ceph nodes for OSDs, MON and MGR, and RGW. Every server attaches with 2×25G LACP to both leaves of its rack (EVPN multihoming). Proxmox and Ceph nodes additionally have 2×100G to a separate storage switch pair with MTU 9000, which is not part of the fabric. Every rack has its own 1G switch for the BMCs; these switches form the out-of-band network, which is not routed and reachable only through the access gateway.",
+        hint: "Drag to pan · Ctrl/⌘ + wheel, buttons or plus/minus to zoom",
+        toolbar: "Physical topology controls",
+        region: "Physical topology, zoomable. Arrow keys pan, plus and minus zoom, zero fits.",
+        upA: ["Upstream A", "AS64501 · 2×100G"],
+        upB: ["Upstream B", "AS64502 · 2×100G"],
+        ixp: ["IXP", "Route servers AS64510"],
+        edge1: ["Edge 1", "FRR · nftables"],
+        edge2: ["Edge 2", "FRR · nftables"],
+        spine1: ["Spine 1", "AS4200000100"],
+        spine2: ["Spine 2", "AS4200000100"],
+        leafBorder: ["Border leaf pair", "Handover to the edge"],
+        leafA: ["Leaf pair A", "EVPN multihoming"],
+        leafB: ["Leaf pair B", "EVPN multihoming"],
+        leafC: ["Leaf pair C", "EVPN multihoming"],
+        leafS: ["Leaf pair S", "EVPN multihoming"],
+        rackA: "Rack A · management",
+        rackB: "Rack B · compute",
+        rackC: "Rack C · compute",
+        rackS: "Rack S · storage",
+        srvA: ["Control plane ×3", "Platform services ×3", "Security & SIEM ×3", "Access gateway ×2"],
+        srvB: ["Proxmox host", "Proxmox host", "Proxmox host", "… up to ×n"],
+        srvS: ["Ceph OSD node ×n", "Ceph MON · MGR ×3", "Ceph RGW ×3", "… up to ×n"],
+        oobSw: "OOB switch 1G",
+        stor: ["Storage switch pair", "2×100G per node · MTU 9000 · not in the fabric"],
+        oob: ["Out-of-band network", "BMCs · 10.99.0.0/22 · not routed"],
+        ebgp: "eBGP",
+        fabricLink: "100G each · eBGP unnumbered",
+        serverLink: "2×25G LACP to both leaves",
+        jit: "only via the access gateway",
+        legend: "Links",
+        leg: ["Upstream · internet", "Fabric 100G", "Server 2×25G", "Storage 2×100G", "Out-of-band 1G"],
+        note: "Everything is doubled: two upstreams, two edges, two spines, leaf pairs, a storage switch pair. If a device fails, capacity drops and connectivity stays.",
+    },
+}[lang];
+
+type Line = { width: number; dash?: string; cap?: "round" };
+const L: Record<"up" | "fab" | "srv" | "stor" | "oob", Line> = {
+    up: { width: 4 },
+    fab: { width: 3 },
+    srv: { width: 2, dash: "10 5" },
+    stor: { width: 5, dash: "0.1 9", cap: "round" },
+    oob: { width: 2, dash: "16 5 3 5" },
+};
+
+interface Box {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    text: string[];
+    dark?: boolean;
+    small?: boolean;
+}
+
+// Spalten: Border, A, B, C, S
+const colX = [60, 360, 660, 960, 1260];
+const colW = 260;
+const cx = (i: number) => colX[i] + colW / 2;
+
+const leafY = 380;
+const leafH = 76;
+const rackY = 520;
+const rackH = 330;
+
+const boxes: Box[] = [
+    { x: 60, y: 40, w: 180, h: 76, text: t.upA },
+    { x: 260, y: 40, w: 180, h: 76, text: t.upB },
+    { x: 460, y: 40, w: 180, h: 76, text: t.ixp },
+    { x: 60, y: 220, w: 120, h: 76, text: t.edge1, small: true },
+    { x: 200, y: 220, w: 120, h: 76, text: t.edge2, small: true },
+    { x: 700, y: 220, w: 330, h: 76, text: t.spine1, dark: true },
+    { x: 1110, y: 220, w: 330, h: 76, text: t.spine2, dark: true },
+    { x: colX[0], y: leafY, w: colW, h: leafH, text: t.leafBorder },
+    { x: colX[1], y: leafY, w: colW, h: leafH, text: t.leafA },
+    { x: colX[2], y: leafY, w: colW, h: leafH, text: t.leafB },
+    { x: colX[3], y: leafY, w: colW, h: leafH, text: t.leafC },
+    { x: colX[4], y: leafY, w: colW, h: leafH, text: t.leafS },
+    { x: 660, y: 920, w: 860, h: 76, text: t.stor },
+    { x: 60, y: 1040, w: 560, h: 76, text: t.oob },
+];
+
+const racks = [
+    { i: 1, title: t.rackA, srv: t.srvA, stor: false },
+    { i: 2, title: t.rackB, srv: t.srvB, stor: true },
+    { i: 3, title: t.rackC, srv: t.srvB, stor: true },
+    { i: 4, title: t.rackS, srv: t.srvS, stor: true },
+];
+
+const id = `np-${lang}`;
+const lineProps = (l: Line) => ({
+    stroke: "var(--ink)",
+    "stroke-width": l.width,
+    "stroke-dasharray": l.dash,
+    "stroke-linecap": l.cap ?? "butt",
+});
+---
+
+<ZoomFrame lang={lang} caption={t.title} hint={t.hint} region={t.region} toolbar={t.toolbar}>
+    <svg viewBox="0 0 1600 1240" aria-labelledby={`${id}-t ${id}-d`} xmlns="http://www.w3.org/2000/svg">
+        <title id={`${id}-t`}>{t.title}</title>
+        <desc id={`${id}-d`}>{t.desc}</desc>
+
+        <g font-family="inherit" fill="var(--ink)">
+            <!-- Upstreams zu den Edges: jede Edge an jeden Upstream -->
+            {
+                [150, 350, 550].flatMap((ux) =>
+                    [120, 260].map((ex) => <line x1={ux} y1="118" x2={ex} y2="218" {...lineProps(L.up)}></line>),
+                )
+            }
+            <text x="330" y="176" font-size="14" font-weight="700" paint-order="stroke" stroke="var(--paper)" stroke-width="6">{t.ebgp}</text>
+
+            <!-- Edges zum Border-Leaf-Paar -->
+            {[120, 260].map((ex) => <line x1={ex} y1="298" x2={ex} y2={leafY - 2} {...lineProps(L.fab)}></line>)}
+
+            <!-- Jedes Leaf-Paar an beide Spines -->
+            {
+                colX.flatMap((x, i) =>
+                    [865, 1275].map((sx, k) => <line x1={x + colW / 2 + (k ? 30 : -30)} y1={leafY - 2} x2={sx + (i - 2) * 24} y2="298" {...lineProps(L.fab)}></line>),
+                )
+            }
+            <text x="1068" y="340" text-anchor="middle" font-size="14" font-weight="700" paint-order="stroke" stroke="var(--paper)" stroke-width="6">{t.fabricLink}</text>
+
+            <!-- Racks -->
+            {
+                racks.map((r) => {
+                    const x = colX[r.i];
+                    return (
+                        <g>
+                            <line x1={cx(r.i) - 30} y1={leafY + leafH} x2={cx(r.i) - 30} y2={rackY} {...lineProps(L.srv)}></line>
+                            <line x1={cx(r.i) + 30} y1={leafY + leafH} x2={cx(r.i) + 30} y2={rackY} {...lineProps(L.srv)}></line>
+                            <rect x={x} y={rackY} width={colW} height={rackH} rx="8" fill="var(--wash)" stroke="var(--ink)" stroke-width="2.5"></rect>
+                            <text x={x + 16} y={rackY + 30} font-size="16" font-weight="800">{r.title}</text>
+                            {r.srv.map((s, k) => (
+                                <g>
+                                    <rect x={x + 16} y={rackY + 48 + k * 52} width={colW - 32} height="42" rx="4" fill="var(--paper)" stroke="var(--ink)" stroke-width="2"></rect>
+                                    <text x={cx(r.i)} y={rackY + 75 + k * 52} text-anchor="middle" font-size="14.5" font-weight={k === 3 && r.i > 1 ? 400 : 700}>{s}</text>
+                                </g>
+                            ))}
+                            <rect x={x + 16} y={rackY + rackH - 66} width={colW - 32} height="44" rx="4" fill="var(--paper)" stroke="var(--ink)" stroke-width="2" stroke-dasharray="16 5 3 5"></rect>
+                            <text x={cx(r.i)} y={rackY + rackH - 38} text-anchor="middle" font-size="14" font-weight="700">{t.oobSw}</text>
+                            {r.stor && <line x1={cx(r.i) + 60} y1={rackY + rackH} x2={cx(r.i) + 60} y2="918" {...lineProps(L.stor)}></line>}
+                            <line x1={cx(r.i) - 60} y1={rackY + rackH} x2={cx(r.i) - 60} y2="1000" {...lineProps(L.oob)}></line>
+                        </g>
+                    );
+                })
+            }
+            <text x={cx(2)} y={rackY - 72} text-anchor="middle" font-size="13.5" font-weight="700" paint-order="stroke" stroke="var(--paper)" stroke-width="6">{t.serverLink}</text>
+
+            <!-- OOB-Sammelleitung -->
+            <line x1={cx(1) - 60} y1="1000" x2={cx(4) - 60} y2="1000" {...lineProps(L.oob)}></line>
+            <polyline points={`${cx(1) - 60},1000 ${cx(1) - 60},1020 400,1020 400,1038`} fill="none" {...lineProps(L.oob)}></polyline>
+            <text x="640" y="1080" font-size="14" font-weight="700">{t.jit}</text>
+
+            <!-- Kästen -->
+            {
+                boxes.map((b) => (
+                    <g>
+                        <rect x={b.x} y={b.y} width={b.w} height={b.h} rx="6" fill={b.dark ? "var(--ink)" : "var(--paper)"} stroke={b.dark ? "none" : "var(--ink)"} stroke-width="2.5"></rect>
+                        <text x={b.x + b.w / 2} y={b.y + 32} text-anchor="middle" font-size={b.small ? 15 : 18} font-weight="800" fill={b.dark ? "var(--paper)" : "var(--ink)"}>
+                            {b.text[0]}
+                        </text>
+                        <text x={b.x + b.w / 2} y={b.y + 56} text-anchor="middle" font-size={b.small ? 12.5 : 14} fill={b.dark ? "var(--paper)" : "var(--slate)"}>
+                            {b.text[1]}
+                        </text>
+                    </g>
+                ))
+            }
+
+            <!-- Legende -->
+            <g transform="translate(700 40)">
+                <text x="0" y="0" font-size="16" font-weight="800">{t.legend}</text>
+                {
+                    (["up", "fab", "srv", "stor", "oob"] as const).map((k, n) => (
+                        <g transform={`translate(${(n % 3) * 280} ${24 + Math.floor(n / 3) * 34})`}>
+                            <line x1="0" y1="10" x2="52" y2="10" {...lineProps(L[k])}></line>
+                            <text x="64" y="15" font-size="14">{t.leg[n]}</text>
+                        </g>
+                    ))
+                }
+            </g>
+
+            <text x="60" y="1170" font-size="15" fill="var(--slate)">{t.note}</text>
+        </g>
+    </svg>
+</ZoomFrame>
